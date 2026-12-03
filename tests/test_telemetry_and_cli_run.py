@@ -5,8 +5,10 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from src.adapters.base import LakehousePaths
@@ -19,6 +21,7 @@ from src.adapters.model_adapter import (
     TurnRequest,
     TurnResponse,
 )
+from src.cli import main as cli_main
 from src.core.context import (
     CheckpointStore,
     IncidentInput,
@@ -29,6 +32,7 @@ from src.core.context import (
 from src.core.loop import HarnessLoop
 from src.core.policy import load_policies
 from src.core.promotion import PromotionService
+from src.core.runner import reconstruct_loop_for_resume
 from src.core.shadow_verifier import ShadowOverlayVerifier
 from src.core.telemetry import JsonlTraceExporter, OtelSpan
 from src.core.worktree import RunWorktreeManager
@@ -484,3 +488,510 @@ def test_jsonl_trace_exporter_skips_corrupt_trailing_lines(tmp_path: Path) -> No
 
     # Sanity check: CheckpointStore state remains intact when run_started is untouched.
     _ = CheckpointStore
+
+
+def _cli_executable() -> str:
+    cand = Path(sys.executable).parent / "dataops-harness"
+    if cand.is_file():
+        return str(cand)
+    found = shutil.which("dataops-harness")
+    assert found is not None, "dataops-harness console script is not installed in .venv/bin"
+    return found
+
+
+def _write_replay_script(path: Path, turns: list[TurnResponse]) -> Path:
+    path.write_text(
+        json.dumps([t.model_dump(mode="json") for t in turns], indent=2),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _mini_repo_total_usd(repo: Path) -> float:
+    con = duckdb.connect(str(repo / "warehouse.duckdb"), read_only=True)
+    try:
+        row = con.execute("SELECT ROUND(COALESCE(SUM(total_usd), 0), 2) FROM fct_sales").fetchone()
+        return float(row[0]) if row else 0.0
+    finally:
+        con.close()
+
+
+def test_cli_console_entrypoint_help(tmp_path: Path) -> None:
+    """Installed dataops-harness console script exposes run, status, and resume subcommands."""
+    exe = _cli_executable()
+    proc = subprocess.run(
+        [exe, "--help"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "run" in proc.stdout
+    assert "status" in proc.stdout
+    assert "resume" in proc.stdout
+
+
+def test_cli_run_external_dbt_diagnosis_only_converges_signals_and_traces(
+    tmp_path: Path,
+) -> None:
+    """Subprocess `dataops-harness run` ingests OL+dbt+text alerts, enforces hooks, and writes RCA + traces."""
+    repo = _create_mini_dbt_repo(tmp_path, inject_bug=True)
+    (repo / "dataops-harness.yaml").unlink()  # Manifest-less repo defaults to diagnosis_only.
+    (repo / "openlineage").mkdir()
+    ol_path = repo / "openlineage" / "fail_events.jsonl"
+    ol_event = {
+        "eventType": "FAIL",
+        "eventTime": datetime.now(UTC).isoformat(),
+        "run": {
+            "runId": "ol-raw-sales-1",
+            "facets": {
+                "errorMessage": {
+                    "message": "Duplicate load detected in raw_sales",
+                    "programmingLanguage": "SQL",
+                }
+            },
+        },
+        "job": {"namespace": "duckdb://mini_shop", "name": "load_raw_sales"},
+        "inputs": [],
+        "outputs": [{"namespace": "duckdb://mini_shop", "name": "main.raw_sales"}],
+    }
+    ol_path.write_text(json.dumps(ol_event) + "\n", encoding="utf-8")
+
+    replay_file = _write_replay_script(
+        tmp_path / "diag_script.json",
+        [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="diag-blocked-sql",
+                        name="run_sql_readonly",
+                        arguments={"sql": "SELECT * FROM fct_sales LIMIT 10"},
+                    ),
+                    ToolCall(
+                        id="diag-ok-sql",
+                        name="run_sql_readonly",
+                        arguments={
+                            "sql": "SELECT sale_date, total_usd FROM fct_sales WHERE sale_date = '2026-11-01'"
+                        },
+                    ),
+                ]
+            ),
+            TurnResponse(
+                content=_sales_rca_json("INC-DIAG-CLI", patched_files=[]),
+            ),
+        ],
+    )
+
+    runs_dir = tmp_path / "runs"
+    exe = _cli_executable()
+    proc = subprocess.run(
+        [
+            exe,
+            "run",
+            "--workspace",
+            str(repo),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "run-cli-diag",
+            "--provider",
+            "fake_replay",
+            "--replay-script",
+            str(replay_file),
+            "--alert",
+            str(ol_path),
+            "--alert",
+            str(repo / "target" / "run_results.json"),
+            "--alert",
+            "Finance sees 2x total_usd on fct_sales",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    summary = json.loads(proc.stdout)
+    assert summary["run_id"] == "run-cli-diag"
+    assert summary["status"] == "DIAGNOSED"
+    assert summary["resolution_mode"] == "diagnosis_only"
+    assert summary["has_approval_packet"] is False
+    assert "fct_sales" in summary["affected_assets"]
+    assert "raw_sales" in summary["affected_assets"]
+    assert "raw_sales" in summary["shared_ancestors"]
+
+    rca_path = Path(summary["rca_report_path"])
+    assert rca_path.is_file()
+    assert json.loads(rca_path.read_text(encoding="utf-8"))["incident_id"] == "INC-DIAG-CLI"
+    assert Path(summary["runtime_path"]).is_file()
+
+    spans = JsonlTraceExporter(runs_dir, "run-cli-diag").read_spans()
+    assert any(
+        s.name == "dataops.tool.run_sql_readonly"
+        and s.status.code == "ERROR"
+        and s.attributes.get("hook.blocked") is True
+        and s.attributes.get("hook.block_name") == "SqlGuardHook"
+        for s in spans
+    )
+    assert abs(_mini_repo_total_usd(repo) - 300.0) <= 0.01
+
+
+def test_cli_run_fix_closed_loop_resume_reject_and_approve_e2e(tmp_path: Path) -> None:
+    """End-to-end CLI subprocess flow: run -> status -> closed-loop resume --reject -> resume --approve."""
+    repo = _create_mini_dbt_repo(tmp_path, inject_bug=True)
+    assert abs(_mini_repo_total_usd(repo) - 300.0) <= 0.01
+
+    replay_file = _write_replay_script(
+        tmp_path / "fix_script.json",
+        [
+            # Turn 1: SqlGuardHook blocks unpartitioned query, then agent patches fct_sales.sql.
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="fix-sql-block",
+                        name="run_sql_readonly",
+                        arguments={"sql": "SELECT * FROM fct_sales LIMIT 5"},
+                    ),
+                    ToolCall(
+                        id="fix-apply",
+                        name="apply_patch",
+                        arguments={"patch": _fix_sales_patch()},
+                    ),
+                ]
+            ),
+            # Turn 2: valid RCA JSON -> Shadow Overlay passes -> AWAITING_APPROVAL.
+            TurnResponse(content=_sales_rca_json("INC-FIX-CLI")),
+            # Turn 3 (consumed after resume --reject via replay_offset=2): updated RCA JSON.
+            TurnResponse(
+                content=json.dumps(
+                    {
+                        "incident_id": "INC-FIX-CLI",
+                        "root_cause_summary": (
+                            "Removed 2x multiplier in fct_sales.sql and confirmed raw_sales parity."
+                        ),
+                        "affected_assets": ["fct_sales"],
+                        "evidence": ["Shadow dbt test and raw_sales parity passed."],
+                        "engine": "dbt",
+                        "proposed_fix_summary": "Removed * 2.0 factor and verified raw_sales totals.",
+                        "patched_files": ["models/marts/fct_sales.sql"],
+                        "confidence": "high",
+                    }
+                )
+            ),
+        ],
+    )
+
+    runs_dir = tmp_path / "runs"
+    exe = _cli_executable()
+
+    # 1. Subprocess `dataops-harness run` enters AWAITING_APPROVAL without mutating prod.
+    run_proc = subprocess.run(
+        [
+            exe,
+            "run",
+            "--workspace",
+            str(repo),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "run-cli-fix",
+            "--provider",
+            "fake_replay",
+            "--replay-script",
+            str(replay_file),
+            "--dbt-run-results",
+            str(repo / "target" / "run_results.json"),
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_proc.returncode == 0, run_proc.stderr or run_proc.stdout
+    run_out = json.loads(run_proc.stdout)
+    assert run_out["status"] == "AWAITING_APPROVAL"
+    assert run_out["turn"] == 2
+    assert run_out["max_turns"] == 20
+    assert run_out["has_approval_packet"] is True
+    assert run_out["patched_files"] == ["models/marts/fct_sales.sql"]
+    assert abs(_mini_repo_total_usd(repo) - 300.0) <= 0.01
+
+    # 2. Subprocess `dataops-harness status`.
+    status_proc = subprocess.run(
+        [exe, "status", "run-cli-fix", "--runs-dir", str(runs_dir)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert status_proc.returncode == 0, status_proc.stderr
+    status_out = json.loads(status_proc.stdout)
+    assert status_out["status"] == "AWAITING_APPROVAL"
+    assert status_out["has_approval_packet"] is True
+    assert Path(status_out["trace_path"]).is_file()
+
+    # 3. Subprocess closed-loop `dataops-harness resume --reject` reconstructs loop/worktree/replay_offset.
+    reject_proc = subprocess.run(
+        [
+            exe,
+            "resume",
+            "run-cli-fix",
+            "--runs-dir",
+            str(runs_dir),
+            "--reject",
+            "--reason",
+            "Confirm raw_sales parity in the RCA summary.",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert reject_proc.returncode == 0, reject_proc.stderr or reject_proc.stdout
+    reject_out = json.loads(reject_proc.stdout)
+    assert reject_out["status"] == "AWAITING_APPROVAL"
+    assert reject_out["turn"] == 3
+    assert reject_out["max_turns"] == 28
+    assert reject_out["rejection_count"] == 1
+    assert reject_out["has_approval_packet"] is True
+    assert "raw_sales" in json.loads(
+        (runs_dir / "run-cli-fix" / "rca_report.json").read_text(encoding="utf-8")
+    )["root_cause_summary"]
+
+    # 4. Subprocess `dataops-harness resume --approve` heals production warehouse and git.
+    approve_proc = subprocess.run(
+        [
+            exe,
+            "resume",
+            "run-cli-fix",
+            "--runs-dir",
+            str(runs_dir),
+            "--approve",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert approve_proc.returncode == 0, approve_proc.stderr or approve_proc.stdout
+    approve_out = json.loads(approve_proc.stdout)
+    assert approve_out["status"] == "RESOLVED"
+    assert approve_out["dbt_run_ok"] is True
+    assert approve_out["dbt_test_ok"] is True
+    assert abs(_mini_repo_total_usd(repo) - 150.0) <= 0.01
+
+    spans = JsonlTraceExporter(runs_dir, "run-cli-fix").read_spans()
+    assert len({sp.trace_id for sp in spans}) == 1
+    assert len([sp for sp in spans if sp.name == "dataops.run"]) == 2
+    assert any(
+        sp.name == "dataops.tool.run_sql_readonly"
+        and sp.attributes.get("hook.blocked") is True
+        and sp.attributes.get("hook.block_name") == "SqlGuardHook"
+        for sp in spans
+    )
+    assert any(sp.name == "dataops.hitl.reject" and sp.status.code == "OK" for sp in spans)
+    assert any(
+        sp.name == "dataops.hitl.promote"
+        and sp.status.code == "OK"
+        and sp.attributes.get("dbt_test_ok") is True
+        for sp in spans
+    )
+
+
+def test_cli_role_clamping_manifestless_override_and_legacy_resume_fallbacks(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify DA mode clamping, manifestless fallback/override, --no-execute, and legacy resume."""
+    repo = _create_mini_dbt_repo(tmp_path, inject_bug=True)
+    runs_dir = tmp_path / "runs"
+
+    # 1. --role da --mode fix clamps cleanly to diagnosis_only.
+    da_script = _write_replay_script(
+        tmp_path / "da_script.json",
+        [TurnResponse(content=_sales_rca_json("INC-DA-CLAMP", patched_files=[]))],
+    )
+    assert (
+        cli_main(
+            [
+                "run",
+                "--workspace",
+                str(repo),
+                "--runs-dir",
+                str(runs_dir),
+                "--run-id",
+                "run-da-clamp",
+                "--role",
+                "da",
+                "--mode",
+                "fix",
+                "--provider",
+                "fake_replay",
+                "--replay-script",
+                str(da_script),
+                "--alert",
+                "Investigate fct_sales",
+            ]
+        )
+        == 0
+    )
+    da_out = json.loads(capsys.readouterr().out)
+    assert da_out["resolution_mode"] == "diagnosis_only"
+    assert da_out["status"] == "DIAGNOSED"
+
+    # 2. Manifestless repo clamps --mode fix to diagnosis_only unless --allow-manifestless-fix is set.
+    (repo / "dataops-harness.yaml").unlink()
+    assert (
+        cli_main(
+            [
+                "run",
+                "--workspace",
+                str(repo),
+                "--runs-dir",
+                str(runs_dir),
+                "--run-id",
+                "run-ml-clamp",
+                "--role",
+                "de",
+                "--mode",
+                "fix",
+                "--provider",
+                "fake_replay",
+                "--replay-script",
+                str(da_script),
+                "--alert",
+                "Investigate fct_sales",
+            ]
+        )
+        == 0
+    )
+    ml_out = json.loads(capsys.readouterr().out)
+    assert ml_out["resolution_mode"] == "diagnosis_only"
+    assert ml_out["status"] == "DIAGNOSED"
+
+    fix_script = _write_replay_script(
+        tmp_path / "ml_fix_script.json",
+        [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="ml-p1",
+                        name="apply_patch",
+                        arguments={"patch": _fix_sales_patch()},
+                    )
+                ]
+            ),
+            TurnResponse(content=_sales_rca_json("INC-ML-FIX")),
+        ],
+    )
+    assert (
+        cli_main(
+            [
+                "run",
+                "--workspace",
+                str(repo),
+                "--runs-dir",
+                str(runs_dir),
+                "--run-id",
+                "run-ml-fix",
+                "--role",
+                "de",
+                "--mode",
+                "fix",
+                "--allow-manifestless-fix",
+                "--provider",
+                "fake_replay",
+                "--replay-script",
+                str(fix_script),
+                "--alert",
+                "Investigate fct_sales",
+            ]
+        )
+        == 0
+    )
+    ml_fix_out = json.loads(capsys.readouterr().out)
+    assert ml_fix_out["resolution_mode"] == "fix"
+    assert ml_fix_out["status"] == "AWAITING_APPROVAL"
+
+    # 3. --no-execute records metadata-only rejection without invoking the loop.
+    assert (
+        cli_main(
+            [
+                "resume",
+                "run-ml-fix",
+                "--runs-dir",
+                str(runs_dir),
+                "--reject",
+                "--no-execute",
+                "--reason",
+                "Deferred re-run",
+            ]
+        )
+        == 0
+    )
+    noexec_out = json.loads(capsys.readouterr().out)
+    assert noexec_out["status"] == "RUNNING"
+    assert noexec_out["max_turns"] == 28
+    assert noexec_out["rejection_count"] == 1
+
+    # 4. Legacy checkpoint without runtime metadata returns None for reconstruct_loop_for_resume,
+    #    while explicit --provider fake_replay without --replay-script raises ValueError.
+    wt_legacy = RunWorktreeManager.create(repo, runs_dir, "run-legacy")
+    verifier = ShadowOverlayVerifier(repo, runs_dir)
+    legacy_loop = HarnessLoop(
+        model_adapter=FakeReplayModelAdapter(
+            [
+                TurnResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="leg-p1",
+                            name="apply_patch",
+                            arguments={"patch": _fix_sales_patch()},
+                        )
+                    ]
+                ),
+                TurnResponse(content=_sales_rca_json("INC-LEG")),
+            ]
+        ),
+        tool_registry=ToolRegistry(workspace_dir=wt_legacy, skills_dir=SKILLS_DIR),
+        hooks=HookPipeline(
+            stop_hooks=[StopGateHook(verifier=verifier, worktree_dir=wt_legacy, runs_dir=runs_dir)]
+        ),
+        runs_dir=runs_dir,
+    )
+    leg_state = legacy_loop.run(
+        IncidentInput(incident_id="INC-LEG", title="Legacy", summary="Legacy checkpoint"),
+        UserContext(role="de", resolution_mode="fix"),
+        run_id="run-legacy",
+    )
+    assert leg_state.status == "AWAITING_APPROVAL"
+    assert reconstruct_loop_for_resume("run-legacy", workspace=repo, runs_dir=runs_dir) is None
+    with pytest.raises(ValueError, match="requires --replay-script"):
+        reconstruct_loop_for_resume(
+            "run-legacy",
+            workspace=repo,
+            runs_dir=runs_dir,
+            provider="fake_replay",
+        )
+    assert (
+        cli_main(
+            [
+                "resume",
+                "run-legacy",
+                "--workspace",
+                str(repo),
+                "--runs-dir",
+                str(runs_dir),
+                "--reject",
+                "--reason",
+                "Legacy metadata reject",
+            ]
+        )
+        == 0
+    )
+    leg_rej_out = json.loads(capsys.readouterr().out)
+    assert leg_rej_out["status"] == "RUNNING"
+    assert leg_rej_out["max_turns"] == 28
+    assert leg_rej_out["rejection_count"] == 1
+

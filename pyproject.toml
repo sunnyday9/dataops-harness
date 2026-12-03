@@ -31,6 +31,9 @@ dev = [
     "ruff>=0.6.0",
 ]
 
+[project.scripts]
+dataops-harness = "src.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["src*", "benchmarks*"]
 

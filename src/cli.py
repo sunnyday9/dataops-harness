@@ -8,7 +8,16 @@ from pathlib import Path
 
 from src.core.context import CheckpointStore
 from src.core.loop import HarnessLoop
+from src.core.policy import load_policies
 from src.core.promotion import PromotionService
+from src.core.runner import (
+    RunLaunchRequest,
+    reconstruct_loop_for_resume,
+    resolve_resume_workspace,
+    run_cli_request,
+    write_rca_report_artifact,
+)
+from src.core.telemetry import JsonlTraceExporter
 
 LoopFactory = Callable[[Path, Path], HarnessLoop]
 
@@ -16,9 +25,64 @@ LoopFactory = Callable[[Path, Path], HarnessLoop]
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dataops-harness",
-        description="CLI for inspecting Run checkpoints and executing HiTL resume approvals/rejections.",
+        description=(
+            "CLI for running DataOps-Harness troubleshooting Runs, inspecting checkpoints, "
+            "and executing HiTL resume approvals/rejections."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Discover repository metadata, ingest failure alerts, and execute a Run.",
+    )
+    run_parser.add_argument("--workspace", type=Path, default=Path("."))
+    run_parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    run_parser.add_argument("--provider", type=str, default=None)
+    run_parser.add_argument(
+        "--role",
+        choices=["de", "da", "sre"],
+        default="de",
+    )
+    run_parser.add_argument(
+        "--mode",
+        choices=["fix", "diagnosis_only"],
+        default=None,
+    )
+    run_parser.add_argument(
+        "--alert",
+        action="append",
+        default=[],
+        help="Failure alert text or path to OpenLineage/dbt run_results JSON/JSONL file.",
+    )
+    run_parser.add_argument(
+        "--openlineage",
+        action="append",
+        type=Path,
+        default=[],
+        help="Path to an OpenLineage JSON/JSONL event file or directory.",
+    )
+    run_parser.add_argument(
+        "--dbt-run-results",
+        type=Path,
+        default=None,
+        help="Path to dbt target/run_results.json.",
+    )
+    run_parser.add_argument(
+        "--dbt-manifest",
+        type=Path,
+        default=None,
+        help="Path to dbt target/manifest.json.",
+    )
+    run_parser.add_argument("--asset", type=str, default=None)
+    run_parser.add_argument("--run-id", type=str, default=None)
+    run_parser.add_argument("--max-turns", type=int, default=20)
+    run_parser.add_argument("--user-id", type=str, default="cli-user")
+    run_parser.add_argument("--models-config", type=Path, default=None)
+    run_parser.add_argument("--policies-config", type=Path, default=None)
+    run_parser.add_argument("--skills-dir", type=Path, default=None)
+    run_parser.add_argument("--replay-script", type=Path, default=None)
+    run_parser.add_argument("--allow-manifestless-fix", action="store_true")
 
     status_parser = subparsers.add_parser("status", help="Show latest checkpoint status of a Run.")
     status_parser.add_argument("run_id", help="Run identifier.")
@@ -28,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
         "resume", help="Approve (promote) or reject (re-run) a Run awaiting approval."
     )
     resume_parser.add_argument("run_id", help="Run identifier.")
-    resume_parser.add_argument("--workspace", type=Path, default=Path("workspace"))
+    resume_parser.add_argument("--workspace", type=Path, default=None)
     resume_parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
 
     action_group = resume_parser.add_mutually_exclusive_group(required=True)
@@ -48,6 +112,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Rejection feedback reason (required with --reject).",
     )
+    resume_parser.add_argument("--provider", type=str, default=None)
+    resume_parser.add_argument("--models-config", type=Path, default=None)
+    resume_parser.add_argument("--policies-config", type=Path, default=None)
+    resume_parser.add_argument("--skills-dir", type=Path, default=None)
+    resume_parser.add_argument("--replay-script", type=Path, default=None)
+    resume_parser.add_argument(
+        "--no-execute",
+        action="store_true",
+        help="Record rejection metadata without reconstructing and resuming the loop.",
+    )
     return parser
 
 
@@ -56,14 +130,41 @@ def main(
     *,
     loop_factory: LoopFactory | None = None,
 ) -> int:
-    """Entrypoint for HiTL status and resume CLI operations."""
+    """Entrypoint for `dataops-harness` run, status, and HiTL resume CLI operations."""
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "run":
+            request = RunLaunchRequest(
+                workspace=args.workspace,
+                runs_dir=args.runs_dir,
+                provider=args.provider,
+                role=args.role,
+                resolution_mode=args.mode,
+                models_config=args.models_config,
+                policies_config=args.policies_config,
+                skills_dir=args.skills_dir,
+                replay_script_path=args.replay_script,
+                allow_manifestless_fix=args.allow_manifestless_fix,
+                max_turns=args.max_turns,
+                alerts=args.alert,
+                openlineage_paths=args.openlineage,
+                dbt_run_results_path=args.dbt_run_results,
+                dbt_manifest_path=args.dbt_manifest,
+                asset=args.asset,
+                user_id=args.user_id,
+                run_id=args.run_id,
+            )
+            summary = run_cli_request(request)
+            print(summary.model_dump_json(indent=2))
+            return 0
+
         if args.command == "status":
             store = CheckpointStore(args.runs_dir, args.run_id)
             state = store.load_latest()
+            trace_path = JsonlTraceExporter(args.runs_dir, state.run_id).traces_path
+            rca_path = args.runs_dir.resolve() / state.run_id / "rca_report.json"
             payload = {
                 "run_id": state.run_id,
                 "status": state.status,
@@ -72,12 +173,22 @@ def main(
                 "rejection_count": state.rejection_count,
                 "patched_files": state.patched_files,
                 "has_approval_packet": "approval_packet" in state.metadata,
+                "trace_path": str(trace_path) if trace_path.is_file() else None,
+                "rca_report_path": str(rca_path) if rca_path.is_file() else None,
             }
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
 
         if args.command == "resume":
-            service = PromotionService(args.workspace, args.runs_dir)
+            resolved_ws = resolve_resume_workspace(
+                args.workspace, args.runs_dir, args.run_id
+            )
+            policies = (
+                load_policies(args.policies_config.resolve())
+                if args.policies_config is not None
+                else None
+            )
+            service = PromotionService(resolved_ws, args.runs_dir, policies=policies)
             if args.approve:
                 result = service.approve(args.run_id)
                 print(result.model_dump_json(indent=2))
@@ -85,23 +196,40 @@ def main(
 
             if not args.reason.strip():
                 raise ValueError("--reason must be provided with --reject.")
-            loop = loop_factory(args.workspace, args.runs_dir) if loop_factory else None
-            updated = service.reject(args.run_id, args.reason, loop=loop)
-            print(
-                json.dumps(
-                    {
-                        "run_id": updated.run_id,
-                        "status": updated.status,
-                        "turn": updated.turn,
-                        "max_turns": updated.max_turns,
-                        "rejection_count": updated.rejection_count,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
+
+            if loop_factory is not None:
+                loop: HarnessLoop | None = loop_factory(resolved_ws, args.runs_dir)
+            elif args.no_execute:
+                loop = None
+            else:
+                loop = reconstruct_loop_for_resume(
+                    args.run_id,
+                    workspace=args.workspace,
+                    runs_dir=args.runs_dir,
+                    provider=args.provider,
+                    models_config=args.models_config,
+                    policies_config=args.policies_config,
+                    skills_dir=args.skills_dir,
+                    replay_script_path=args.replay_script,
                 )
-            )
+            updated = service.reject(args.run_id, args.reason, loop=loop)
+            rca_path = write_rca_report_artifact(args.runs_dir, updated)
+            trace_path = JsonlTraceExporter(args.runs_dir, updated.run_id).traces_path
+            out_payload: dict[str, object] = {
+                "run_id": updated.run_id,
+                "status": updated.status,
+                "turn": updated.turn,
+                "max_turns": updated.max_turns,
+                "rejection_count": updated.rejection_count,
+                "patched_files": list(updated.patched_files),
+                "has_approval_packet": "approval_packet" in updated.metadata,
+                "trace_path": str(trace_path),
+            }
+            if rca_path is not None:
+                out_payload["rca_report_path"] = str(rca_path)
+            print(json.dumps(out_payload, indent=2, ensure_ascii=False))
             return 0
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, TypeError, RuntimeError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

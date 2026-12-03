@@ -261,7 +261,7 @@ def resolve_policies(
     if not project.has_manifest and not allow_manifestless_fix:
         for role_policy in resolved.roles.values():
             role_policy.resolution_mode = "diagnosis_only"
-    elif project.default_resolution_mode == "diagnosis_only":
+    elif project.has_manifest and project.default_resolution_mode == "diagnosis_only":
         for role_name, role_policy in resolved.roles.items():
             override = gov.role_overrides.get(role_name)
             if override is None or override.resolution_mode is None:
