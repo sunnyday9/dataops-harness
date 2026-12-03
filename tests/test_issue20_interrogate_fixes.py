@@ -36,6 +36,7 @@ from src.core.runner import (
     classify_alert_input,
     load_persisted_runtime_config,
     reconstruct_loop_for_resume,
+    resolve_resume_promotion_context,
 )
 from src.core.telemetry import JsonlTraceExporter
 from src.core.worktree import RunWorktreeManager
@@ -356,6 +357,51 @@ def test_f2_external_dbt_manifest_openlineage_and_ol_alert_wire_policies_and_res
     )
 
     runs_dir = tmp_path / "runs"
+    ol_nested_dir = tmp_path / "ol_nested" / "2026-12-03"
+    ol_nested_dir.mkdir(parents=True)
+    ol_dir_file = ol_nested_dir / "nested_ol.jsonl"
+    ol_dir_file.write_text(
+        json.dumps(
+            {
+                "eventType": "FAIL",
+                "eventTime": "2026-12-03T10:02:00Z",
+                "run": {"runId": "r3"},
+                "job": {"namespace": "duckdb", "name": "j3"},
+                "inputs": [{"namespace": "duckdb", "name": "main.fct_orders"}],
+                "outputs": [{"namespace": "duckdb", "name": "main.fct_executive_kpis"}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc_bad_inline = cli_main(
+        [
+            "run",
+            "--workspace",
+            str(repo),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "run-f2-inline-fail",
+            "--provider",
+            "unknown_bad_provider",
+            "--alert",
+            json.dumps(
+                {
+                    "eventType": "FAIL",
+                    "eventTime": "2026-12-03T10:00:00Z",
+                    "run": {"runId": "r-fail"},
+                    "job": {"namespace": "duckdb", "name": "j-fail"},
+                    "outputs": [{"namespace": "duckdb", "name": "main.raw_customers"}],
+                }
+            ),
+        ]
+    )
+    assert rc_bad_inline == 1
+    capsys.readouterr()
+    assert not (runs_dir / "run-f2-inline-fail").exists()
+
     rc = cli_main(
         [
             "run",
@@ -375,6 +421,8 @@ def test_f2_external_dbt_manifest_openlineage_and_ol_alert_wire_policies_and_res
             str(ext_manifest),
             "--dbt-run-results",
             str(ext_rr),
+            "--openlineage",
+            str(tmp_path / "ol_nested"),
             "--alert",
             str(ol_alert_file),
         ]
@@ -386,6 +434,7 @@ def test_f2_external_dbt_manifest_openlineage_and_ol_alert_wire_policies_and_res
     state = CheckpointStore(runs_dir, "run-f2").load_latest()
     tool_by_id = {m.tool_call_id: m.content for m in state.messages if m.role == "tool"}
     assert "raw_customers" in tool_by_id["q1"]
+    assert "fct_executive_kpis" in tool_by_id["q1"]
     assert "BLOCKED by hook" not in tool_by_id["s-ok"]
     assert "TAX-999-SECRET" not in tool_by_id["s-ok"]
     assert "<ID_" in tool_by_id["s-ok"]
@@ -398,11 +447,19 @@ def test_f2_external_dbt_manifest_openlineage_and_ol_alert_wire_policies_and_res
     assert persisted is not None
     assert persisted.dbt_manifest_path == ext_manifest.resolve()
     assert ol_alert_file.resolve() in persisted.openlineage_paths
+    assert (tmp_path / "ol_nested").resolve() in persisted.openlineage_paths
 
     runtime = assemble_run_runtime(persisted, run_id="run-f2")
     assert "secret_tax_id" in [c.lower() for c in runtime.policies.pii_columns]
     assert "dim_user_ltv" not in {t.lower() for t in runtime.policies.roles["da"].allowed_tables}
     assert "raw_customers" in {t.lower() for t in runtime.policies.roles["da"].allowed_tables}
+
+    _, _, resume_project, resume_lineage = resolve_resume_promotion_context(
+        None, None, runs_dir, "run-f2"
+    )
+    assert resume_project is not None and resume_project.dbt_manifest_path == ext_manifest.resolve()
+    assert resume_lineage is not None
+    assert "fct_executive_kpis" in resume_lineage.all_nodes()
 
 
 def test_f3_resume_reject_with_new_replay_script_and_exhausted_script(
@@ -460,7 +517,10 @@ def test_f3_resume_reject_with_new_replay_script_and_exhausted_script(
 
     s2 = _write_script(
         tmp_path / "s2.json",
-        [TurnResponse(content=_sales_rca_json("INC-F3", summary="Revised after new follow-up script."))],
+        [
+            TurnResponse(content=_sales_rca_json("INC-F3", summary="Revised after new follow-up script.")),
+            TurnResponse(content=_sales_rca_json("INC-F3", summary="Second revision advancing replacement script.")),
+        ],
     )
     assert (
         cli_main(
@@ -482,6 +542,29 @@ def test_f3_resume_reject_with_new_replay_script_and_exhausted_script(
     assert resumed["status"] == "AWAITING_APPROVAL"
     assert resumed["rejection_count"] == 1
     assert resumed["turn"] == 3
+
+    assert (
+        cli_main(
+            [
+                "resume",
+                "run-f3",
+                "--runs-dir",
+                str(runs_dir),
+                "--reject",
+                "--reason",
+                "Second rejection using replacement script turn 2",
+                "--replay-script",
+                str(s2),
+            ]
+        )
+        == 0
+    )
+    resumed_second = json.loads(capsys.readouterr().out)
+    assert resumed_second["status"] == "AWAITING_APPROVAL"
+    assert resumed_second["rejection_count"] == 2
+    assert resumed_second["turn"] == 4
+    second_rca = json.loads((runs_dir / "run-f3" / "rca_report.json").read_text(encoding="utf-8"))
+    assert "Second revision" in second_rca["root_cause_summary"]
 
 
 def test_f4_resume_respects_persisted_policies_config(

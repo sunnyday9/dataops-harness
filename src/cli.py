@@ -8,13 +8,12 @@ from pathlib import Path
 
 from src.core.context import CheckpointStore
 from src.core.loop import HarnessLoop
-from src.core.policy import load_policies
 from src.core.promotion import PromotionService
 from src.core.runner import (
     RunLaunchRequest,
+    commit_resume_runtime_overrides,
     reconstruct_loop_for_resume,
-    resolve_resume_policies_config,
-    resolve_resume_workspace,
+    resolve_resume_promotion_context,
     run_cli_request,
     write_rca_report_artifact,
 )
@@ -181,16 +180,19 @@ def main(
             return 0
 
         if args.command == "resume":
-            resolved_ws = resolve_resume_workspace(
-                args.workspace, args.runs_dir, args.run_id
+            resolved_ws, policies, resume_project, resume_lineage = resolve_resume_promotion_context(
+                args.workspace,
+                args.policies_config,
+                args.runs_dir,
+                args.run_id,
             )
-            eff_policies_path = resolve_resume_policies_config(
-                args.policies_config, args.runs_dir, args.run_id
+            service = PromotionService(
+                resolved_ws,
+                args.runs_dir,
+                policies=policies,
+                project=resume_project,
+                lineage_adapter=resume_lineage,
             )
-            policies = (
-                load_policies(eff_policies_path) if eff_policies_path is not None else None
-            )
-            service = PromotionService(resolved_ws, args.runs_dir, policies=policies)
             if args.approve:
                 result = service.approve(args.run_id)
                 print(result.model_dump_json(indent=2))
@@ -199,6 +201,7 @@ def main(
             if not args.reason.strip():
                 raise ValueError("--reason must be provided with --reject.")
 
+            pre_reject_turn = CheckpointStore(args.runs_dir, args.run_id).load_latest().turn
             if loop_factory is not None:
                 loop: HarnessLoop | None = loop_factory(resolved_ws, args.runs_dir)
             elif args.no_execute:
@@ -215,6 +218,15 @@ def main(
                     replay_script_path=args.replay_script,
                 )
             updated = service.reject(args.run_id, args.reason, loop=loop)
+            if not args.no_execute:
+                commit_resume_runtime_overrides(
+                    args.runs_dir,
+                    args.run_id,
+                    replay_script_path=args.replay_script,
+                    pre_reject_turn=pre_reject_turn,
+                    provider=args.provider,
+                    policies_config=args.policies_config,
+                )
             rca_path = write_rca_report_artifact(args.runs_dir, updated)
             trace_path = JsonlTraceExporter(args.runs_dir, updated.run_id).traces_path
             out_payload: dict[str, object] = {

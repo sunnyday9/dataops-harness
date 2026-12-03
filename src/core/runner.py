@@ -68,6 +68,7 @@ class RunRuntimeConfig(BaseModel):
     policies_config: Path | None = None
     skills_dir: Path | None = None
     replay_script_path: Path | None = None
+    replay_offset_base: int = 0
     dbt_manifest_path: Path | None = None
     openlineage_paths: list[Path] = Field(default_factory=list)
     allow_manifestless_fix: bool = False
@@ -233,12 +234,12 @@ def load_persisted_runtime_config(
     *,
     state: RunState | None = None,
 ) -> RunRuntimeConfig | None:
-    """Load `RunRuntimeConfig` from checkpoint metadata or `runs/<run_id>/runtime.json`."""
-    if state is not None and isinstance(state.metadata.get("runtime"), dict):
-        return RunRuntimeConfig.model_validate(state.metadata["runtime"])
+    """Load `RunRuntimeConfig` from `runs/<run_id>/runtime.json` or checkpoint metadata."""
     rt_path = runtime_file_path(runs_dir, run_id)
     if rt_path.is_file():
         return RunRuntimeConfig.model_validate_json(rt_path.read_text(encoding="utf-8"))
+    if state is not None and isinstance(state.metadata.get("runtime"), dict):
+        return RunRuntimeConfig.model_validate(state.metadata["runtime"])
     return None
 
 
@@ -279,6 +280,67 @@ def resolve_resume_policies_config(
     if persisted is not None and persisted.policies_config is not None:
         return persisted.policies_config.resolve()
     return None
+
+
+def resolve_resume_promotion_context(
+    workspace: Path | None,
+    policies_config: Path | None,
+    runs_dir: Path,
+    run_id: str,
+) -> tuple[Path, PoliciesConfig | None, ResolvedProject | None, LineageAdapter | None]:
+    """Resolve workspace, policies, project, and lineage for `PromotionService` on resume."""
+    resolved_ws = resolve_resume_workspace(workspace, runs_dir, run_id)
+    eff_policies_path = resolve_resume_policies_config(policies_config, runs_dir, run_id)
+    persisted = _load_resume_persisted_config(runs_dir, run_id)
+    policies = load_policies(eff_policies_path) if eff_policies_path is not None else None
+    if persisted is not None and (
+        persisted.dbt_manifest_path is not None or persisted.openlineage_paths
+    ):
+        project = discover_project(
+            resolved_ws,
+            extra_dbt_manifest_path=persisted.dbt_manifest_path,
+            extra_openlineage_paths=persisted.openlineage_paths,
+        )
+        lineage = LineageAdapter.from_project(project)
+        return resolved_ws, policies, project, lineage
+    return resolved_ws, policies, None, None
+
+
+def commit_resume_runtime_overrides(
+    runs_dir: Path,
+    run_id: str,
+    *,
+    replay_script_path: Path | None,
+    pre_reject_turn: int,
+    provider: str | None = None,
+    policies_config: Path | None = None,
+) -> None:
+    """Persist updated replay script offset and CLI overrides after a successful resume."""
+    resolved_runs_dir = runs_dir.resolve()
+    persisted = _load_resume_persisted_config(resolved_runs_dir, run_id)
+    if persisted is None:
+        return
+    updates: dict[str, Any] = {}
+    if replay_script_path is not None:
+        resolved_replay = replay_script_path.resolve()
+        persisted_replay = (
+            persisted.replay_script_path.resolve()
+            if persisted.replay_script_path is not None
+            else None
+        )
+        if persisted_replay is None or resolved_replay != persisted_replay:
+            updates["replay_script_path"] = resolved_replay
+            updates["replay_offset_base"] = max(0, pre_reject_turn)
+    if provider is not None:
+        updates["provider"] = provider
+    if policies_config is not None:
+        updates["policies_config"] = policies_config.resolve()
+    if not updates:
+        return
+    updated_cfg = persisted.model_copy(update=updates).resolved()
+    rt_path = runtime_file_path(resolved_runs_dir, run_id)
+    rt_path.parent.mkdir(parents=True, exist_ok=True)
+    rt_path.write_text(updated_cfg.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
 
 def _is_existing_alert_file(raw_value: str) -> Path | None:
@@ -566,6 +628,8 @@ def assemble_run_runtime(
     resolved_provider, _provider_cfg, model_adapter = _resolve_provider_and_adapter(
         resolved_cfg, replay_offset=replay_offset
     )
+    resolved_skills_dir = resolved_cfg.skills_dir or DEFAULT_SKILLS_DIR.resolve()
+    static_prompt = build_static_system_prompt(resolved_skills_dir)
 
     paths = LakehousePaths.from_project(project)
     duckdb_adapter = DuckDBAdapter(paths)
@@ -603,7 +667,6 @@ def assemble_run_runtime(
         tool_workspace = project.repo_root
         stop_hooks.append(StopGateHook(runs_dir=resolved_cfg.runs_dir))
 
-    resolved_skills_dir = resolved_cfg.skills_dir or DEFAULT_SKILLS_DIR.resolve()
     tool_registry = ToolRegistry(
         workspace_dir=tool_workspace,
         skills_dir=resolved_skills_dir,
@@ -631,7 +694,6 @@ def assemble_run_runtime(
         stop_hooks=stop_hooks,
     )
 
-    static_prompt = build_static_system_prompt(resolved_skills_dir)
     loop = HarnessLoop(
         model_adapter=model_adapter,
         tool_registry=tool_registry,
@@ -659,7 +721,7 @@ def _collect_cli_openlineage_paths(
     explicit_paths: Sequence[Path],
     runs_dir: Path,
     run_id: str,
-) -> tuple[list[Path], Path | None, bool]:
+) -> tuple[list[Path], Path | None, bool, bytes | None]:
     combined: list[Path] = []
     seen: set[Path] = set()
     for p in explicit_paths:
@@ -685,11 +747,14 @@ def _collect_cli_openlineage_paths(
             inline_events.append(payload)
 
     inline_file: Path | None = None
+    prior_inline_bytes: bytes | None = None
     run_dir_existed = (runs_dir / run_id).exists()
     if inline_events:
         run_dir = runs_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         inline_file = run_dir / "ingested_openlineage.json"
+        if inline_file.is_file():
+            prior_inline_bytes = inline_file.read_bytes()
         inline_file.write_text(
             json.dumps(inline_events, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -699,7 +764,7 @@ def _collect_cli_openlineage_paths(
             combined.append(resolved_inline)
             seen.add(resolved_inline)
 
-    return combined, inline_file, run_dir_existed
+    return combined, inline_file, run_dir_existed, prior_inline_bytes
 
 
 def run_cli_request(request: RunLaunchRequest) -> RunExecutionSummary:
@@ -708,7 +773,12 @@ def run_cli_request(request: RunLaunchRequest) -> RunExecutionSummary:
     resolved_run_id = request.run_id or f"run-{uuid.uuid4().hex[:12]}"
     resolved_workspace = request.workspace.resolve()
 
-    effective_ol_paths, inline_ol_file, run_dir_existed = _collect_cli_openlineage_paths(
+    (
+        effective_ol_paths,
+        inline_ol_file,
+        run_dir_existed,
+        prior_inline_bytes,
+    ) = _collect_cli_openlineage_paths(
         alerts=request.alerts,
         explicit_paths=request.openlineage_paths,
         runs_dir=resolved_runs_dir,
@@ -740,22 +810,24 @@ def run_cli_request(request: RunLaunchRequest) -> RunExecutionSummary:
             dbt_manifest_path=request.dbt_manifest_path,
             asset=request.asset,
         )
+        launch_cfg = request.to_runtime_config(openlineage_paths=effective_ol_paths)
+        runtime = assemble_run_runtime(
+            launch_cfg,
+            run_id=resolved_run_id,
+            replay_offset=0,
+            pre_resolved=(project, lineage, policies),
+        )
     except Exception:
-        if inline_ol_file is not None and inline_ol_file.exists():
-            inline_ol_file.unlink()
+        if inline_ol_file is not None:
+            if prior_inline_bytes is not None:
+                inline_ol_file.write_bytes(prior_inline_bytes)
+            elif inline_ol_file.exists():
+                inline_ol_file.unlink()
             if not run_dir_existed:
                 run_dir = resolved_runs_dir / resolved_run_id
                 if run_dir.is_dir() and not any(run_dir.iterdir()):
                     run_dir.rmdir()
         raise
-
-    launch_cfg = request.to_runtime_config(openlineage_paths=effective_ol_paths)
-    runtime = assemble_run_runtime(
-        launch_cfg,
-        run_id=resolved_run_id,
-        replay_offset=0,
-        pre_resolved=(project, lineage, policies),
-    )
 
     persisted_cfg = request.to_runtime_config(
         provider=runtime.resolved_provider,
@@ -861,14 +933,13 @@ def reconstruct_loop_for_resume(
         if replay_script_path is not None
         else persisted_replay
     )
-    eff_replay_offset = (
-        state.turn
-        if (
-            replay_script_path is None
-            or (persisted_replay is not None and replay_script_path.resolve() == persisted_replay)
-        )
-        else 0
-    )
+    persisted_offset_base = persisted.replay_offset_base if persisted is not None else 0
+    if replay_script_path is None or (
+        persisted_replay is not None and replay_script_path.resolve() == persisted_replay
+    ):
+        eff_replay_offset = max(0, state.turn - persisted_offset_base)
+    else:
+        eff_replay_offset = 0
     eff_provider = (
         provider
         if provider is not None

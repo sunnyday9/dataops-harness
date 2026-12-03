@@ -688,8 +688,8 @@ def discover_project(
             if resolved_ol.is_dir():
                 candidates = sorted(
                     c
-                    for c in resolved_ol.iterdir()
-                    if c.is_file() and c.suffix.lower() in {".json", ".jsonl"}
+                    for c in (*resolved_ol.rglob("*.json"), *resolved_ol.rglob("*.jsonl"))
+                    if c.is_file()
                 )
             elif resolved_ol.is_file():
                 candidates = [resolved_ol]

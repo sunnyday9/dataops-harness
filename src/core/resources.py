@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import site
 import sys
 import sysconfig
 from pathlib import Path
@@ -12,7 +13,12 @@ def _resolve_bundled_dir(subdir: str, marker_file: str) -> Path:
     data_root = sysconfig.get_path("data")
     if data_root:
         candidates.append(Path(data_root) / "share" / "dataops-harness" / subdir)
-    candidates.append(Path(sys.prefix) / "share" / "dataops-harness" / subdir)
+    for base in (sys.prefix, sys.base_prefix):
+        if base:
+            candidates.append(Path(base) / "share" / "dataops-harness" / subdir)
+    user_base = site.getuserbase()
+    if user_base:
+        candidates.append(Path(user_base) / "share" / "dataops-harness" / subdir)
 
     for candidate in candidates:
         resolved = candidate.resolve()

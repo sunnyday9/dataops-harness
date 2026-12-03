@@ -423,9 +423,17 @@ class ToolRegistry:
             or getattr(self.duckdb_adapter, "paths", None)
             or LakehousePaths.from_workspace(self.workspace_dir)
         )
+        resolved_repo_root = paths.workspace_dir.resolve()
+        resolved_cfg_spark = paths.spark_jobs_dir.resolve()
+        rel_spark = (
+            resolved_cfg_spark.relative_to(resolved_repo_root)
+            if resolved_cfg_spark.is_relative_to(resolved_repo_root)
+            else Path("spark_jobs")
+        )
+        wt_spark_jobs_dir = self.workspace_dir / rel_spark
         spark_jobs_dir = (
-            self.workspace_dir / "spark_jobs"
-            if (self.workspace_dir / "spark_jobs" / "spark_config.py").is_file()
+            wt_spark_jobs_dir
+            if (wt_spark_jobs_dir / "spark_config.py").is_file()
             else paths.spark_jobs_dir
         )
         prod_silver_dir = paths.prod_silver_dir
