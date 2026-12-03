@@ -14,6 +14,7 @@ class PreToolDecision(BaseModel):
     action: Literal["allow", "block", "modify"] = "allow"
     reason: str = ""
     modified_arguments: dict[str, Any] | None = None
+    hook_name: str = ""
 
 
 class PostToolDecision(BaseModel):
@@ -80,7 +81,12 @@ class HookPipeline:
         for hook in self.pre_tool_hooks:
             decision = hook.on_pre_tool_use(state, current_call)
             if decision.action == "block":
-                return decision, current_call
+                return (
+                    decision.model_copy(
+                        update={"hook_name": decision.hook_name or type(hook).__name__}
+                    ),
+                    current_call,
+                )
             if decision.action == "modify" and decision.modified_arguments is not None:
                 current_call = current_call.model_copy(
                     update={"arguments": dict(decision.modified_arguments)}
