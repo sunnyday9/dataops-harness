@@ -77,7 +77,7 @@ class PromotionService:
         store = CheckpointStore(self.runs_dir, run_id)
         state = store.load_latest()
         exporter = JsonlTraceExporter(self.runs_dir, run_id)
-        trace_id = get_or_create_trace_id(state)
+        trace_id = get_or_create_trace_id(state, exporter=exporter)
 
         with start_span(
             exporter,
@@ -305,7 +305,7 @@ class PromotionService:
         store = CheckpointStore(self.runs_dir, run_id)
         state = store.load_latest()
         exporter = JsonlTraceExporter(self.runs_dir, run_id)
-        trace_id = get_or_create_trace_id(state)
+        trace_id = get_or_create_trace_id(state, exporter=exporter)
 
         with start_span(
             exporter,

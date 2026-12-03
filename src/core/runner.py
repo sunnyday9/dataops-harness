@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.adapters.alert_ingestion import (
     ingest_and_converge,
@@ -40,6 +40,7 @@ from src.core.loop import HarnessLoop
 from src.core.playbooks import DEFAULT_SKILLS_DIR, build_static_system_prompt
 from src.core.policy import PoliciesConfig, load_policies, resolve_policies
 from src.core.project import ResolvedProject, discover_project
+from src.core.resources import default_models_path
 from src.core.shadow_verifier import DefaultIntegrityOracle, ShadowOverlayVerifier
 from src.core.telemetry import JsonlTraceExporter
 from src.core.worktree import RunWorktreeManager
@@ -52,9 +53,7 @@ from src.hooks.sql_guard import SqlGuardHook
 from src.hooks.stop_gate import StopGateHook
 from src.tools.registry import ToolRegistry
 
-DEFAULT_MODELS_CONFIG_PATH = (
-    Path(__file__).resolve().parent.parent.parent / "configs" / "models.yaml"
-)
+DEFAULT_MODELS_CONFIG_PATH = default_models_path()
 
 
 class RunRuntimeConfig(BaseModel):
@@ -69,8 +68,17 @@ class RunRuntimeConfig(BaseModel):
     policies_config: Path | None = None
     skills_dir: Path | None = None
     replay_script_path: Path | None = None
+    dbt_manifest_path: Path | None = None
+    openlineage_paths: list[Path] = Field(default_factory=list)
     allow_manifestless_fix: bool = False
     max_turns: int = 20
+
+    @field_validator("max_turns")
+    @classmethod
+    def _validate_max_turns(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("max_turns must be a positive integer.")
+        return value
 
     def resolved(self) -> RunRuntimeConfig:
         """Return a copy with all configured filesystem paths resolved."""
@@ -94,6 +102,12 @@ class RunRuntimeConfig(BaseModel):
                     if self.replay_script_path is not None
                     else None
                 ),
+                "dbt_manifest_path": (
+                    self.dbt_manifest_path.resolve()
+                    if self.dbt_manifest_path is not None
+                    else None
+                ),
+                "openlineage_paths": [Path(p).resolve() for p in self.openlineage_paths],
             }
         )
 
@@ -120,11 +134,19 @@ class RunLaunchRequest(BaseModel):
     user_id: str = "cli-user"
     run_id: str | None = None
 
+    @field_validator("max_turns")
+    @classmethod
+    def _validate_max_turns(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("max_turns must be a positive integer.")
+        return value
+
     def to_runtime_config(
         self,
         *,
         provider: str | None = None,
         resolution_mode: ResolutionMode | None = None,
+        openlineage_paths: Sequence[Path] | None = None,
     ) -> RunRuntimeConfig:
         """Project launch inputs into a resolved `RunRuntimeConfig`."""
         return RunRuntimeConfig(
@@ -139,6 +161,12 @@ class RunLaunchRequest(BaseModel):
             policies_config=self.policies_config,
             skills_dir=self.skills_dir,
             replay_script_path=self.replay_script_path,
+            dbt_manifest_path=self.dbt_manifest_path,
+            openlineage_paths=(
+                list(openlineage_paths)
+                if openlineage_paths is not None
+                else list(self.openlineage_paths)
+            ),
             allow_manifestless_fix=self.allow_manifestless_fix,
             max_turns=self.max_turns,
         ).resolved()
@@ -214,6 +242,17 @@ def load_persisted_runtime_config(
     return None
 
 
+def _load_resume_persisted_config(runs_dir: Path, run_id: str) -> RunRuntimeConfig | None:
+    store = CheckpointStore(runs_dir, run_id)
+    state: RunState | None = None
+    if store.state_path.is_file():
+        try:
+            state = store.load_latest()
+        except ValueError:
+            state = None
+    return load_persisted_runtime_config(runs_dir, run_id, state=state)
+
+
 def resolve_resume_workspace(
     workspace: Path | None,
     runs_dir: Path,
@@ -222,17 +261,37 @@ def resolve_resume_workspace(
     """Resolve production workspace path from explicit CLI arg, persisted runtime, or default."""
     if workspace is not None:
         return workspace.resolve()
-    store = CheckpointStore(runs_dir, run_id)
-    state: RunState | None = None
-    if store.state_path.is_file():
-        try:
-            state = store.load_latest()
-        except ValueError:
-            state = None
-    persisted = load_persisted_runtime_config(runs_dir, run_id, state=state)
+    persisted = _load_resume_persisted_config(runs_dir, run_id)
     if persisted is not None:
         return persisted.workspace.resolve()
     return Path("workspace").resolve()
+
+
+def resolve_resume_policies_config(
+    policies_config: Path | None,
+    runs_dir: Path,
+    run_id: str,
+) -> Path | None:
+    """Resolve policies YAML path from explicit CLI override or persisted Run runtime."""
+    if policies_config is not None:
+        return policies_config.resolve()
+    persisted = _load_resume_persisted_config(runs_dir, run_id)
+    if persisted is not None and persisted.policies_config is not None:
+        return persisted.policies_config.resolve()
+    return None
+
+
+def _is_existing_alert_file(raw_value: str) -> Path | None:
+    stripped = raw_value.strip()
+    if not stripped or any(ch in stripped for ch in ("\n", "\r", "\0")):
+        return None
+    if stripped[0] in {"{", "["}:
+        return None
+    cand = Path(raw_value)
+    try:
+        return cand if cand.is_file() else None
+    except OSError:
+        return None
 
 
 def _is_openlineage_event_dict(obj: Any) -> bool:
@@ -247,10 +306,8 @@ def classify_alert_input(
     raw_value: str,
 ) -> tuple[Literal["dbt_run_results", "openlineage", "text"], Any]:
     """Classify a CLI `--alert` value (file path or inline string) by signal format."""
-    cand = Path(raw_value)
-    payload_text = (
-        cand.read_text(encoding="utf-8") if raw_value.strip() and cand.is_file() else raw_value
-    )
+    alert_file = _is_existing_alert_file(raw_value)
+    payload_text = alert_file.read_text(encoding="utf-8") if alert_file is not None else raw_value
     stripped = payload_text.strip()
     if not stripped:
         raise ValueError("Alert input must not be empty.")
@@ -281,7 +338,7 @@ def classify_alert_input(
             return "dbt_run_results", parsed
         if _is_openlineage_event_dict(parsed):
             return "openlineage", parsed
-    elif isinstance(parsed, list) and parsed and all(
+    elif isinstance(parsed, list) and all(
         _is_openlineage_event_dict(item) for item in parsed
     ):
         return "openlineage", parsed
@@ -454,6 +511,11 @@ def _resolve_provider_and_adapter(
     replay_responses: list[TurnResponse] | None = None
     if config.replay_script_path is not None:
         replay_responses = load_replay_responses(config.replay_script_path)[replay_offset:]
+        if provider_cfg.api_protocol == "fake_replay" and not replay_responses:
+            raise ValueError(
+                f"Replay script {config.replay_script_path} has no remaining turns "
+                f"at offset {replay_offset}; pass a fresh --replay-script on resume."
+            )
     elif provider_cfg.api_protocol == "fake_replay":
         raise ValueError(
             f"Provider {selected!r} requires --replay-script when executing via CLI."
@@ -481,7 +543,11 @@ def assemble_run_runtime(
     if pre_resolved is not None:
         project, lineage, policies = pre_resolved
     else:
-        project = discover_project(resolved_cfg.workspace)
+        project = discover_project(
+            resolved_cfg.workspace,
+            extra_dbt_manifest_path=resolved_cfg.dbt_manifest_path,
+            extra_openlineage_paths=resolved_cfg.openlineage_paths,
+        )
         lineage = LineageAdapter.from_project(project)
         base_policies = load_policies(resolved_cfg.policies_config)
         policies = resolve_policies(
@@ -490,6 +556,9 @@ def assemble_run_runtime(
             lineage=lineage,
             allow_manifestless_fix=resolved_cfg.allow_manifestless_fix,
         )
+
+    policies = policies.model_copy(deep=True)
+    policies.limits.max_turns = resolved_cfg.max_turns
 
     effective_mode = resolve_effective_mode(
         policies, resolved_cfg.role, resolved_cfg.resolution_mode
@@ -540,6 +609,7 @@ def assemble_run_runtime(
         skills_dir=resolved_skills_dir,
         lineage_adapter=lineage,
         duckdb_adapter=duckdb_adapter,
+        lakehouse_paths=paths,
     )
 
     pre_hooks: list[PreToolUseHook] = [
@@ -583,35 +653,103 @@ def assemble_run_runtime(
     )
 
 
+def _collect_cli_openlineage_paths(
+    *,
+    alerts: Sequence[str],
+    explicit_paths: Sequence[Path],
+    runs_dir: Path,
+    run_id: str,
+) -> tuple[list[Path], Path | None, bool]:
+    combined: list[Path] = []
+    seen: set[Path] = set()
+    for p in explicit_paths:
+        resolved = p.resolve()
+        if resolved not in seen:
+            combined.append(resolved)
+            seen.add(resolved)
+
+    inline_events: list[dict[str, Any]] = []
+    for raw_alert in alerts:
+        kind, payload = classify_alert_input(raw_alert)
+        if kind != "openlineage":
+            continue
+        alert_file = _is_existing_alert_file(raw_alert)
+        if alert_file is not None:
+            resolved_alert = alert_file.resolve()
+            if resolved_alert not in seen:
+                combined.append(resolved_alert)
+                seen.add(resolved_alert)
+        elif isinstance(payload, list):
+            inline_events.extend(payload)
+        elif isinstance(payload, dict):
+            inline_events.append(payload)
+
+    inline_file: Path | None = None
+    run_dir_existed = (runs_dir / run_id).exists()
+    if inline_events:
+        run_dir = runs_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        inline_file = run_dir / "ingested_openlineage.json"
+        inline_file.write_text(
+            json.dumps(inline_events, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        resolved_inline = inline_file.resolve()
+        if resolved_inline not in seen:
+            combined.append(resolved_inline)
+            seen.add(resolved_inline)
+
+    return combined, inline_file, run_dir_existed
+
+
 def run_cli_request(request: RunLaunchRequest) -> RunExecutionSummary:
     """Discover project, converge incidents, assemble full runtime, and execute a Run."""
     resolved_runs_dir = request.runs_dir.resolve()
     resolved_run_id = request.run_id or f"run-{uuid.uuid4().hex[:12]}"
     resolved_workspace = request.workspace.resolve()
 
-    project = discover_project(resolved_workspace)
-    lineage = LineageAdapter.from_project(project)
-    base_policies = load_policies(
-        request.policies_config.resolve() if request.policies_config is not None else None
-    )
-    policies = resolve_policies(
-        project,
-        base_policies=base_policies,
-        lineage=lineage,
-        allow_manifestless_fix=request.allow_manifestless_fix,
-    )
-    _alerts, _incidents, incident_input = ingest_cli_incidents(
-        project=project,
-        lineage=lineage,
-        policies=policies,
+    effective_ol_paths, inline_ol_file, run_dir_existed = _collect_cli_openlineage_paths(
         alerts=request.alerts,
-        openlineage_paths=request.openlineage_paths,
-        dbt_run_results_path=request.dbt_run_results_path,
-        dbt_manifest_path=request.dbt_manifest_path,
-        asset=request.asset,
+        explicit_paths=request.openlineage_paths,
+        runs_dir=resolved_runs_dir,
+        run_id=resolved_run_id,
     )
+    try:
+        project = discover_project(
+            resolved_workspace,
+            extra_dbt_manifest_path=request.dbt_manifest_path,
+            extra_openlineage_paths=effective_ol_paths,
+        )
+        lineage = LineageAdapter.from_project(project)
+        base_policies = load_policies(
+            request.policies_config.resolve() if request.policies_config is not None else None
+        )
+        policies = resolve_policies(
+            project,
+            base_policies=base_policies,
+            lineage=lineage,
+            allow_manifestless_fix=request.allow_manifestless_fix,
+        )
+        _alerts, _incidents, incident_input = ingest_cli_incidents(
+            project=project,
+            lineage=lineage,
+            policies=policies,
+            alerts=request.alerts,
+            openlineage_paths=request.openlineage_paths,
+            dbt_run_results_path=request.dbt_run_results_path,
+            dbt_manifest_path=request.dbt_manifest_path,
+            asset=request.asset,
+        )
+    except Exception:
+        if inline_ol_file is not None and inline_ol_file.exists():
+            inline_ol_file.unlink()
+            if not run_dir_existed:
+                run_dir = resolved_runs_dir / resolved_run_id
+                if run_dir.is_dir() and not any(run_dir.iterdir()):
+                    run_dir.rmdir()
+        raise
 
-    launch_cfg = request.to_runtime_config()
+    launch_cfg = request.to_runtime_config(openlineage_paths=effective_ol_paths)
     runtime = assemble_run_runtime(
         launch_cfg,
         run_id=resolved_run_id,
@@ -622,6 +760,7 @@ def run_cli_request(request: RunLaunchRequest) -> RunExecutionSummary:
     persisted_cfg = request.to_runtime_config(
         provider=runtime.resolved_provider,
         resolution_mode=runtime.effective_mode,
+        openlineage_paths=effective_ol_paths,
     )
     rt_path = runtime_file_path(resolved_runs_dir, resolved_run_id)
     rt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -712,14 +851,23 @@ def reconstruct_loop_for_resume(
         if skills_dir is not None
         else (persisted.skills_dir.resolve() if persisted and persisted.skills_dir else None)
     )
+    persisted_replay = (
+        persisted.replay_script_path.resolve()
+        if persisted and persisted.replay_script_path
+        else None
+    )
     eff_replay = (
         replay_script_path.resolve()
         if replay_script_path is not None
-        else (
-            persisted.replay_script_path.resolve()
-            if persisted and persisted.replay_script_path
-            else None
+        else persisted_replay
+    )
+    eff_replay_offset = (
+        state.turn
+        if (
+            replay_script_path is None
+            or (persisted_replay is not None and replay_script_path.resolve() == persisted_replay)
         )
+        else 0
     )
     eff_provider = (
         provider
@@ -729,7 +877,28 @@ def reconstruct_loop_for_resume(
     eff_mode: ResolutionMode | None = state.user_context.resolution_mode or (
         persisted.resolution_mode if persisted is not None else None
     )
-    eff_allow_manifestless = persisted.allow_manifestless_fix if persisted is not None else False
+    eff_allow_manifestless = (
+        persisted.allow_manifestless_fix if persisted is not None else eff_mode == "fix"
+    )
+    eff_dbt_manifest = (
+        persisted.dbt_manifest_path.resolve()
+        if persisted and persisted.dbt_manifest_path
+        else None
+    )
+    eff_ol_paths = (
+        [p.resolve() for p in persisted.openlineage_paths]
+        if persisted is not None
+        else []
+    )
+    if persisted is not None:
+        eff_max_turns = persisted.max_turns
+    else:
+        base_pol = load_policies(eff_policies_cfg)
+        ext_applied = (
+            state.rejection_count * base_pol.limits.rejection_turn_extension
+            + int(state.metadata.get("extra_turns", 0) or 0)
+        )
+        eff_max_turns = max(1, state.max_turns - ext_applied)
 
     models_path = eff_models_cfg or DEFAULT_MODELS_CONFIG_PATH
     default_name, providers = load_model_configs(models_path)
@@ -763,13 +932,15 @@ def reconstruct_loop_for_resume(
         policies_config=eff_policies_cfg,
         skills_dir=eff_skills_dir,
         replay_script_path=eff_replay,
+        dbt_manifest_path=eff_dbt_manifest,
+        openlineage_paths=eff_ol_paths,
         allow_manifestless_fix=eff_allow_manifestless,
-        max_turns=state.max_turns,
+        max_turns=eff_max_turns,
     ).resolved()
     runtime = assemble_run_runtime(
         cfg,
         run_id=run_id,
         existing_worktree=existing_wt,
-        replay_offset=state.turn,
+        replay_offset=eff_replay_offset,
     )
     return runtime.loop

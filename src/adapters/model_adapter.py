@@ -12,6 +12,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from src.core.context import Message, ToolCall, UsageMetrics
+from src.core.resources import default_models_path
 
 ApiProtocol = Literal[
     "anthropic_messages",
@@ -714,10 +715,7 @@ def build_model_adapter(
     client: Any = None,
 ) -> ModelAdapter:
     """Instantiate the configured ModelAdapter by provider name."""
-    resolved_path = (
-        config_path
-        or Path(__file__).resolve().parent.parent.parent / "configs" / "models.yaml"
-    )
+    resolved_path = config_path or default_models_path()
     default_name, providers = load_model_configs(resolved_path)
     selected = provider_name or default_name
     if selected not in providers:

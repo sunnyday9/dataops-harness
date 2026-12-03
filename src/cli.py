@@ -13,6 +13,7 @@ from src.core.promotion import PromotionService
 from src.core.runner import (
     RunLaunchRequest,
     reconstruct_loop_for_resume,
+    resolve_resume_policies_config,
     resolve_resume_workspace,
     run_cli_request,
     write_rca_report_artifact,
@@ -183,10 +184,11 @@ def main(
             resolved_ws = resolve_resume_workspace(
                 args.workspace, args.runs_dir, args.run_id
             )
+            eff_policies_path = resolve_resume_policies_config(
+                args.policies_config, args.runs_dir, args.run_id
+            )
             policies = (
-                load_policies(args.policies_config.resolve())
-                if args.policies_config is not None
-                else None
+                load_policies(eff_policies_path) if eff_policies_path is not None else None
             )
             service = PromotionService(resolved_ws, args.runs_dir, policies=policies)
             if args.approve:
@@ -229,7 +231,7 @@ def main(
                 out_payload["rca_report_path"] = str(rca_path)
             print(json.dumps(out_payload, indent=2, ensure_ascii=False))
             return 0
-    except (FileNotFoundError, ValueError, TypeError, RuntimeError, KeyError) as exc:
+    except (FileNotFoundError, ValueError, TypeError, RuntimeError, KeyError, IndexError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

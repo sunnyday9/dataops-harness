@@ -95,11 +95,21 @@ def now_unix_nano() -> int:
     return time.time_ns()
 
 
-def get_or_create_trace_id(state: RunState) -> str:
-    """Return the Run's persistent 32-hex trace_id, generating and storing it once."""
+def get_or_create_trace_id(
+    state: RunState,
+    *,
+    exporter: JsonlTraceExporter | None = None,
+) -> str:
+    """Return the Run's persistent 32-hex trace_id, reusing existing traces or generating once."""
     existing = state.metadata.get("trace_id")
     if isinstance(existing, str) and _TRACE_ID_RE.fullmatch(existing):
         return existing
+    if exporter is not None:
+        existing_spans = exporter.read_spans()
+        if existing_spans:
+            trace_id = existing_spans[0].trace_id
+            state.metadata["trace_id"] = trace_id
+            return trace_id
     trace_id = new_trace_id()
     state.metadata["trace_id"] = trace_id
     return trace_id

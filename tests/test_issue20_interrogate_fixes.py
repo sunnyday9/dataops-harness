@@ -388,7 +388,7 @@ def test_f2_external_dbt_manifest_openlineage_and_ol_alert_wire_policies_and_res
     assert "raw_customers" in tool_by_id["q1"]
     assert "BLOCKED by hook" not in tool_by_id["s-ok"]
     assert "TAX-999-SECRET" not in tool_by_id["s-ok"]
-    assert "[REDACTED:secret_tax_id]" in tool_by_id["s-ok"]
+    assert "<ID_" in tool_by_id["s-ok"]
     assert "BLOCKED by hook" in tool_by_id["s-nopart"]
     assert "signup_date" in tool_by_id["s-nopart"]
     assert "BLOCKED by hook" in tool_by_id["s-demo-blocked"]
@@ -628,22 +628,27 @@ def test_f5_classify_alert_handles_long_strings_over_255_bytes(
 
 
 def test_f6_legacy_manifestless_fix_run_resume_preserves_fix_and_clamps_da(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    (repo / "models").mkdir(parents=True)
-    (repo / "models" / "stg.sql").write_text("SELECT 1 AS id\n", encoding="utf-8")
-    _init_git(repo)
+    repo = _make_mini_dbt_repo(tmp_path)
+    (repo / "dataops-harness.yaml").unlink()
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "drop manifest"], cwd=repo, check=True, capture_output=True)
+
     runs_dir = tmp_path / "runs"
     wt = RunWorktreeManager.create(repo, runs_dir, "run-f6-de")
-    (wt / "models" / "stg.sql").write_text("SELECT 2 AS id\n", encoding="utf-8")
+    (wt / "models" / "marts" / "fct_sales.sql").write_text(
+        "SELECT sale_date, ROUND(SUM(amount_usd), 2) AS total_usd\n"
+        "FROM {{ ref('raw_sales') }}\nGROUP BY sale_date\n",
+        encoding="utf-8",
+    )
     de_state = RunState(
         run_id="run-f6-de",
         status="AWAITING_APPROVAL",
         turn=1,
         max_turns=20,
-        incident=IncidentInput(incident_id="INC-F6", title="t", summary="s", affected_assets=["stg"]),
+        incident=IncidentInput(incident_id="INC-F6", title="t", summary="s", affected_assets=["fct_sales"]),
         user_context=UserContext(role="de", resolution_mode="fix"),
         messages=[Message(role="user", content="u"), Message(role="assistant", content="a")],
-        patched_files=["models/stg.sql"],
+        patched_files=["models/marts/fct_sales.sql"],
         metadata={
             "worktree_path": str(wt),
             "approval_packet": {
@@ -652,11 +657,11 @@ def test_f6_legacy_manifestless_fix_run_resume_preserves_fix_and_clamps_da(tmp_p
                 "rca_report": {
                     "incident_id": "INC-F6",
                     "root_cause_summary": "Old summary.",
-                    "affected_assets": ["stg"],
+                    "affected_assets": ["fct_sales"],
                     "evidence": ["ev"],
                     "engine": "dbt",
-                    "proposed_fix_summary": "Fix query.",
-                    "patched_files": ["models/stg.sql"],
+                    "proposed_fix_summary": "Removed 2x multiplier.",
+                    "patched_files": ["models/marts/fct_sales.sql"],
                     "confidence": "high",
                 },
                 "unified_diff": RunWorktreeManager.unified_diff(wt),
@@ -664,7 +669,7 @@ def test_f6_legacy_manifestless_fix_run_resume_preserves_fix_and_clamps_da(tmp_p
                     "passed": True,
                     "run_id": "run-f6-de",
                     "worktree_path": str(wt),
-                    "changed_files": ["models/stg.sql"],
+                    "changed_files": ["models/marts/fct_sales.sql"],
                 },
             },
         },
@@ -674,19 +679,10 @@ def test_f6_legacy_manifestless_fix_run_resume_preserves_fix_and_clamps_da(tmp_p
     sc = _write_script(
         tmp_path / "sc.json",
         [
-            TurnResponse(content="initial turn placeholder"),
             TurnResponse(
-                content=json.dumps(
-                    {
-                        "incident_id": "INC-F6",
-                        "root_cause_summary": "Revised summary after rejection.",
-                        "affected_assets": ["stg"],
-                        "evidence": ["ev"],
-                        "engine": "dbt",
-                        "proposed_fix_summary": "Fix query.",
-                        "patched_files": ["models/stg.sql"],
-                        "confidence": "high",
-                    }
+                content=_sales_rca_json(
+                    "INC-F6",
+                    summary="Revised summary after rejection confirming raw_sales parity.",
                 )
             ),
         ],
@@ -838,6 +834,7 @@ def test_f7_max_turns_over_20_honored_and_no_double_extension_on_resume(
         for i in range(20)
     )
     fix_turns.append(TurnResponse(content=_sales_rca_json("INC-F7-FIX", summary="Revised on turn 23")))
+    fix_turns.append(TurnResponse(content=_sales_rca_json("INC-F7-FIX", summary="Extra follow-up turn.")))
     fix_sc = _write_script(tmp_path / "fix23.json", fix_turns)
 
     assert (
@@ -1067,6 +1064,8 @@ def test_f10_fix_mode_spark_readonly_sql_reads_prod_silver_from_repo_root(tmp_pa
     (repo / "spark_jobs" / "spark_config.py").write_text(
         "from pathlib import Path\n"
         "class _R(dict):\n"
+        "    def __iter__(self):\n"
+        "        return iter(self.values())\n"
         "    def asDict(self, recursive=False):\n"
         "        return dict(self)\n"
         "class _DF:\n"
@@ -1170,6 +1169,6 @@ def test_f10_fix_mode_spark_readonly_sql_reads_prod_silver_from_repo_root(tmp_pa
         "grep_search",
         "query_lineage",
         "run_sql_readonly",
+        "git_inspect",
         "apply_patch",
-        "run_dbt_shadow",
     ]

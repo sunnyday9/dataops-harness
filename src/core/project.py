@@ -577,6 +577,9 @@ def _compute_patchable_paths(
 def discover_project(
     repo_root: Path,
     manifest_path: Path | None = None,
+    *,
+    extra_dbt_manifest_path: Path | None = None,
+    extra_openlineage_paths: Sequence[Path] = (),
 ) -> ResolvedProject:
     """Discover repository layout, artifacts, SQL dialect, and governance metadata."""
     resolved_root = repo_root.resolve()
@@ -649,6 +652,13 @@ def discover_project(
                 )
             if cand_manifest.is_file():
                 dbt_manifest_path = cand_manifest
+    if extra_dbt_manifest_path is not None:
+        resolved_extra_manifest = Path(extra_dbt_manifest_path).resolve()
+        if not resolved_extra_manifest.is_file():
+            raise FileNotFoundError(
+                f"dbt manifest file not found: {extra_dbt_manifest_path}"
+            )
+        dbt_manifest_path = resolved_extra_manifest
 
     dbt_run_results_path: Path | None = None
     if manifest.dbt_run_results_path:
@@ -669,6 +679,27 @@ def discover_project(
                 dbt_run_results_path = cand_rr
 
     openlineage_paths = _discover_openlineage_paths(resolved_root, manifest)
+    if extra_openlineage_paths:
+        seen_ol = {p.resolve() for p in openlineage_paths}
+        for raw_extra_ol in extra_openlineage_paths:
+            resolved_ol = Path(raw_extra_ol).resolve()
+            if not resolved_ol.exists():
+                raise FileNotFoundError(f"OpenLineage path not found: {raw_extra_ol}")
+            if resolved_ol.is_dir():
+                candidates = sorted(
+                    c
+                    for c in resolved_ol.iterdir()
+                    if c.is_file() and c.suffix.lower() in {".json", ".jsonl"}
+                )
+            elif resolved_ol.is_file():
+                candidates = [resolved_ol]
+            else:
+                candidates = []
+            for cand_ol in candidates:
+                resolved_cand = cand_ol.resolve()
+                if resolved_cand not in seen_ol:
+                    openlineage_paths.append(resolved_cand)
+                    seen_ol.add(resolved_cand)
 
     spark_jobs_dir: Path | None = None
     if manifest.spark_jobs_dir:

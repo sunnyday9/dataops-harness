@@ -3,8 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from src.core.loop import DEFAULT_STATIC_PROMPT
+from src.core.resources import default_skills_dir
 
-DEFAULT_SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
+DEFAULT_SKILLS_DIR = default_skills_dir()
 GLOBAL_PLAYBOOK_FILENAME = "GLOBAL_PLAYBOOK.md"
 
 

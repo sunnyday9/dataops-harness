@@ -137,7 +137,7 @@ class HarnessLoop:
             ],
             metadata=copy.deepcopy(initial_metadata) if initial_metadata else {},
         )
-        get_or_create_trace_id(state)
+        get_or_create_trace_id(state, exporter=self._resolve_exporter(resolved_run_id))
         store = CheckpointStore(self.runs_dir, resolved_run_id)
         store.append("run_started", state)
         return self._execute_loop(state, store)
@@ -178,7 +178,7 @@ class HarnessLoop:
         if extra_message:
             state.messages.append(Message(role="user", content=extra_message))
         state.status = "RUNNING"
-        get_or_create_trace_id(state)
+        get_or_create_trace_id(state, exporter=self._resolve_exporter(run_id))
         store.append(
             "run_resumed",
             state,
