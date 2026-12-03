@@ -23,7 +23,6 @@ from src.adapters.model_adapter import (
 )
 from src.cli import main as cli_main
 from src.core.context import (
-    CheckpointStore,
     IncidentInput,
     ToolCall,
     UsageMetrics,
@@ -47,7 +46,6 @@ SKILLS_DIR = REPO_ROOT / "skills"
 
 
 def _create_mini_dbt_repo(base_dir: Path, *, inject_bug: bool = True) -> Path:
-    """Create a self-contained dbt-duckdb git repository for telemetry and CLI tests."""
     repo = base_dir / "mini_dbt_repo"
     (repo / "seeds").mkdir(parents=True)
     (repo / "models" / "marts").mkdir(parents=True)
@@ -198,11 +196,9 @@ def _sales_rca_json(incident_id: str, patched_files: list[str] | None = None) ->
 
 
 def test_otel_span_hierarchy_usage_and_hook_blocks(tmp_path: Path) -> None:
-    """HarnessLoop emits OTel-compatible parent-child spans with LLM usage and hook block attribution."""
     repo = _create_mini_dbt_repo(tmp_path, inject_bug=True)
     runs_dir = tmp_path / "runs"
     policies = load_policies()
-    # Adjust patch allowlist for external repo layout (`models/` instead of `dbt_project/`)
     policies.roles["de"].allow_patch_paths = ["models/"]
     policies.partitioned_tables = {"fct_sales": ["sale_date"]}
 
@@ -212,7 +208,6 @@ def test_otel_span_hierarchy_usage_and_hook_blocks(tmp_path: Path) -> None:
         pricing_per_1m_tokens=PricingConfig(input=3.0, cached_input=0.3, output=15.0),
     )
     script = [
-        # Turn 1: two blocked calls (SqlGuardHook + PolicyRbacHook) and one valid read
         TurnResponse(
             tool_calls=[
                 ToolCall(
@@ -246,13 +241,11 @@ def test_otel_span_hierarchy_usage_and_hook_blocks(tmp_path: Path) -> None:
             ),
             stop_reason="tool_use",
         ),
-        # Turn 2: non-JSON stop attempt -> stop_gate rejects with ERROR span
         TurnResponse(
             content="Not valid JSON yet",
             usage=UsageMetrics(input_tokens=80, output_tokens=12, cost_usd=0.0004),
             stop_reason="end_turn",
         ),
-        # Turn 3: valid RCA stop in diagnosis_only -> stop_gate allows with OK span
         TurnResponse(
             content=_sales_rca_json("INC-OTEL-1", patched_files=[]),
             usage=UsageMetrics(input_tokens=90, output_tokens=30, cost_usd=0.0007),
@@ -292,7 +285,6 @@ def test_otel_span_hierarchy_usage_and_hook_blocks(tmp_path: Path) -> None:
     spans = exporter.read_spans()
     assert spans
 
-    # All spans share valid W3C/OTel hex IDs and service resource.
     trace_ids = {s.trace_id for s in spans}
     assert len(trace_ids) == 1
     trace_id = next(iter(trace_ids))
@@ -375,14 +367,12 @@ def test_otel_span_hierarchy_usage_and_hook_blocks(tmp_path: Path) -> None:
 
 
 def test_trace_id_continuity_across_crash_resume_reject_and_promote(tmp_path: Path) -> None:
-    """trace_id stays constant across crash/resume, HiTL reject, and HiTL promote spans."""
     repo = _create_mini_dbt_repo(tmp_path, inject_bug=True)
     runs_dir = tmp_path / "runs"
     run_id = "run-continuity"
     wt = RunWorktreeManager.create(repo, runs_dir, run_id)
     verifier = ShadowOverlayVerifier(repo, runs_dir)
 
-    # 1. Crash mid-run on Turn 1 when adapter raises RuntimeError.
     def _crash_on_second_call(_req: TurnRequest) -> TurnResponse:
         raise RuntimeError("Simulated LLM outage")
 
@@ -399,7 +389,6 @@ def test_trace_id_continuity_across_crash_resume_reject_and_promote(tmp_path: Pa
             run_id=run_id,
         )
 
-    # 2. Resume after crash -> patch + RCA -> AWAITING_APPROVAL.
     resume_loop_1 = HarnessLoop(
         model_adapter=FakeReplayModelAdapter(
             [
@@ -422,7 +411,6 @@ def test_trace_id_continuity_across_crash_resume_reject_and_promote(tmp_path: Pa
     st_await = resume_loop_1.resume(run_id)
     assert st_await.status == "AWAITING_APPROVAL"
 
-    # 3. Reject via PromotionService -> resume -> approve.
     svc = PromotionService(repo, runs_dir)
     resume_loop_2 = HarnessLoop(
         model_adapter=FakeReplayModelAdapter([TurnResponse(content=_sales_rca_json("INC-CONT"))]),
@@ -464,7 +452,6 @@ def test_trace_id_continuity_across_crash_resume_reject_and_promote(tmp_path: Pa
 
 
 def test_jsonl_trace_exporter_skips_corrupt_trailing_lines(tmp_path: Path) -> None:
-    """JsonlTraceExporter.read_spans skips blank and truncated crash lines safely."""
     runs_dir = tmp_path / "runs"
     exporter = JsonlTraceExporter(runs_dir, "run-corrupt")
     valid = OtelSpan(
@@ -485,9 +472,6 @@ def test_jsonl_trace_exporter_skips_corrupt_trailing_lines(tmp_path: Path) -> No
     loaded = exporter.read_spans()
     assert len(loaded) == 1
     assert loaded[0].span_id == "a" * 16
-
-    # Sanity check: CheckpointStore state remains intact when run_started is untouched.
-    _ = CheckpointStore
 
 
 def _cli_executable() -> str:
@@ -517,7 +501,6 @@ def _mini_repo_total_usd(repo: Path) -> float:
 
 
 def test_cli_console_entrypoint_help(tmp_path: Path) -> None:
-    """Installed dataops-harness console script exposes run, status, and resume subcommands."""
     exe = _cli_executable()
     proc = subprocess.run(
         [exe, "--help"],
@@ -535,9 +518,8 @@ def test_cli_console_entrypoint_help(tmp_path: Path) -> None:
 def test_cli_run_external_dbt_diagnosis_only_converges_signals_and_traces(
     tmp_path: Path,
 ) -> None:
-    """Subprocess `dataops-harness run` ingests OL+dbt+text alerts, enforces hooks, and writes RCA + traces."""
     repo = _create_mini_dbt_repo(tmp_path, inject_bug=True)
-    (repo / "dataops-harness.yaml").unlink()  # Manifest-less repo defaults to diagnosis_only.
+    (repo / "dataops-harness.yaml").unlink()
     (repo / "openlineage").mkdir()
     ol_path = repo / "openlineage" / "fail_events.jsonl"
     ol_event = {
@@ -638,14 +620,12 @@ def test_cli_run_external_dbt_diagnosis_only_converges_signals_and_traces(
 
 
 def test_cli_run_fix_closed_loop_resume_reject_and_approve_e2e(tmp_path: Path) -> None:
-    """End-to-end CLI subprocess flow: run -> status -> closed-loop resume --reject -> resume --approve."""
     repo = _create_mini_dbt_repo(tmp_path, inject_bug=True)
     assert abs(_mini_repo_total_usd(repo) - 300.0) <= 0.01
 
     replay_file = _write_replay_script(
         tmp_path / "fix_script.json",
         [
-            # Turn 1: SqlGuardHook blocks unpartitioned query, then agent patches fct_sales.sql.
             TurnResponse(
                 tool_calls=[
                     ToolCall(
@@ -660,9 +640,7 @@ def test_cli_run_fix_closed_loop_resume_reject_and_approve_e2e(tmp_path: Path) -
                     ),
                 ]
             ),
-            # Turn 2: valid RCA JSON -> Shadow Overlay passes -> AWAITING_APPROVAL.
             TurnResponse(content=_sales_rca_json("INC-FIX-CLI")),
-            # Turn 3 (consumed after resume --reject via replay_offset=2): updated RCA JSON.
             TurnResponse(
                 content=json.dumps(
                     {
@@ -685,7 +663,6 @@ def test_cli_run_fix_closed_loop_resume_reject_and_approve_e2e(tmp_path: Path) -
     runs_dir = tmp_path / "runs"
     exe = _cli_executable()
 
-    # 1. Subprocess `dataops-harness run` enters AWAITING_APPROVAL without mutating prod.
     run_proc = subprocess.run(
         [
             exe,
@@ -717,7 +694,6 @@ def test_cli_run_fix_closed_loop_resume_reject_and_approve_e2e(tmp_path: Path) -
     assert run_out["patched_files"] == ["models/marts/fct_sales.sql"]
     assert abs(_mini_repo_total_usd(repo) - 300.0) <= 0.01
 
-    # 2. Subprocess `dataops-harness status`.
     status_proc = subprocess.run(
         [exe, "status", "run-cli-fix", "--runs-dir", str(runs_dir)],
         cwd=str(tmp_path),
@@ -731,7 +707,6 @@ def test_cli_run_fix_closed_loop_resume_reject_and_approve_e2e(tmp_path: Path) -
     assert status_out["has_approval_packet"] is True
     assert Path(status_out["trace_path"]).is_file()
 
-    # 3. Subprocess closed-loop `dataops-harness resume --reject` reconstructs loop/worktree/replay_offset.
     reject_proc = subprocess.run(
         [
             exe,
@@ -759,7 +734,6 @@ def test_cli_run_fix_closed_loop_resume_reject_and_approve_e2e(tmp_path: Path) -
         (runs_dir / "run-cli-fix" / "rca_report.json").read_text(encoding="utf-8")
     )["root_cause_summary"]
 
-    # 4. Subprocess `dataops-harness resume --approve` heals production warehouse and git.
     approve_proc = subprocess.run(
         [
             exe,
@@ -803,11 +777,9 @@ def test_cli_role_clamping_manifestless_override_and_legacy_resume_fallbacks(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify DA mode clamping, manifestless fallback/override, --no-execute, and legacy resume."""
     repo = _create_mini_dbt_repo(tmp_path, inject_bug=True)
     runs_dir = tmp_path / "runs"
 
-    # 1. --role da --mode fix clamps cleanly to diagnosis_only.
     da_script = _write_replay_script(
         tmp_path / "da_script.json",
         [TurnResponse(content=_sales_rca_json("INC-DA-CLAMP", patched_files=[]))],
@@ -840,7 +812,6 @@ def test_cli_role_clamping_manifestless_override_and_legacy_resume_fallbacks(
     assert da_out["resolution_mode"] == "diagnosis_only"
     assert da_out["status"] == "DIAGNOSED"
 
-    # 2. Manifestless repo clamps --mode fix to diagnosis_only unless --allow-manifestless-fix is set.
     (repo / "dataops-harness.yaml").unlink()
     assert (
         cli_main(
@@ -914,7 +885,6 @@ def test_cli_role_clamping_manifestless_override_and_legacy_resume_fallbacks(
     assert ml_fix_out["resolution_mode"] == "fix"
     assert ml_fix_out["status"] == "AWAITING_APPROVAL"
 
-    # 3. --no-execute records metadata-only rejection without invoking the loop.
     assert (
         cli_main(
             [
@@ -935,8 +905,6 @@ def test_cli_role_clamping_manifestless_override_and_legacy_resume_fallbacks(
     assert noexec_out["max_turns"] == 28
     assert noexec_out["rejection_count"] == 1
 
-    # 4. Legacy checkpoint without runtime metadata returns None for reconstruct_loop_for_resume,
-    #    while explicit --provider fake_replay without --replay-script raises ValueError.
     wt_legacy = RunWorktreeManager.create(repo, runs_dir, "run-legacy")
     verifier = ShadowOverlayVerifier(repo, runs_dir)
     legacy_loop = HarnessLoop(

@@ -142,7 +142,6 @@ class JsonlTraceExporter:
                 try:
                     parsed = json.loads(stripped)
                 except json.JSONDecodeError:
-                    # A crash mid-write can leave an incomplete trailing JSON line.
                     continue
                 if not isinstance(parsed, dict):
                     continue

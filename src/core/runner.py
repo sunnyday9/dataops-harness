@@ -682,8 +682,9 @@ def reconstruct_loop_for_resume(
 ) -> HarnessLoop | None:
     """Reconstruct a full `HarnessLoop` for closed-loop `resume --reject` execution.
 
-    Returns `None` only for legacy metadata-only checkpoints where no replay script,
-    no explicit `--provider` override, and a `fake_replay` default provider apply.
+    Returns `None` when the Run is not `AWAITING_APPROVAL` or for legacy metadata-only
+    checkpoints where no replay script, no explicit `--provider` override, and a `fake_replay`
+    default provider apply.
     """
     resolved_runs_dir = runs_dir.resolve()
     state = CheckpointStore(resolved_runs_dir, run_id).load_latest()
