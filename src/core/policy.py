@@ -7,6 +7,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from src.core.context import PrincipalRole, ResolutionMode
+from src.core.resources import default_policies_path
 
 if TYPE_CHECKING:
     from src.adapters.base import LineageAdapterBase
@@ -116,10 +117,7 @@ class PoliciesConfig(BaseModel):
 
 def load_policies(config_path: Path | None = None) -> PoliciesConfig:
     """Load and validate PoliciesConfig from YAML."""
-    resolved = (
-        config_path
-        or Path(__file__).resolve().parent.parent.parent / "configs" / "policies.yaml"
-    )
+    resolved = config_path or default_policies_path()
     raw = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
     return PoliciesConfig.model_validate(raw)
 
@@ -261,7 +259,7 @@ def resolve_policies(
     if not project.has_manifest and not allow_manifestless_fix:
         for role_policy in resolved.roles.values():
             role_policy.resolution_mode = "diagnosis_only"
-    elif project.default_resolution_mode == "diagnosis_only":
+    elif project.has_manifest and project.default_resolution_mode == "diagnosis_only":
         for role_name, role_policy in resolved.roles.items():
             override = gov.role_overrides.get(role_name)
             if override is None or override.resolution_mode is None:

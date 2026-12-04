@@ -162,11 +162,13 @@ class ToolRegistry:
         skills_dir: Path | None = None,
         lineage_adapter: LineageAdapterBase | None = None,
         duckdb_adapter: StorageAdapter | None = None,
+        lakehouse_paths: LakehousePaths | None = None,
     ) -> None:
         self.workspace_dir = workspace_dir.resolve()
         self.skills_dir = skills_dir.resolve() if skills_dir else None
         self.lineage_adapter = lineage_adapter
         self.duckdb_adapter = duckdb_adapter
+        self.lakehouse_paths = lakehouse_paths
 
     def definitions(self) -> list[ToolDefinition]:
         """Return the fixed 6-tool JSON-schema list kept identical across turns."""
@@ -416,7 +418,32 @@ class ToolRegistry:
         )
 
     def _run_spark_readonly_sql(self, sql: str) -> ToolResult:
-        paths = LakehousePaths.from_workspace(self.workspace_dir)
+        paths = (
+            self.lakehouse_paths
+            or getattr(self.duckdb_adapter, "paths", None)
+            or LakehousePaths.from_workspace(self.workspace_dir)
+        )
+        resolved_repo_root = paths.workspace_dir.resolve()
+        resolved_cfg_spark = paths.spark_jobs_dir.resolve()
+        rel_spark = (
+            resolved_cfg_spark.relative_to(resolved_repo_root)
+            if resolved_cfg_spark.is_relative_to(resolved_repo_root)
+            else Path("spark_jobs")
+        )
+        wt_spark_jobs_dir = self.workspace_dir / rel_spark
+        spark_jobs_dir = (
+            wt_spark_jobs_dir
+            if (wt_spark_jobs_dir / "spark_config.py").is_file()
+            else paths.spark_jobs_dir
+        )
+        prod_silver_dir = paths.prod_silver_dir
+        if not prod_silver_dir.is_dir():
+            return ToolResult(
+                tool_call_id="",
+                name="run_sql_readonly",
+                output=f"Production silver directory not found: {prod_silver_dir}",
+                is_error=True,
+            )
         java_home = discover_java_home()
         json_prefix = "__DATAOPS_SPARK_SQL_JSON__"
         helper_code = (
@@ -453,12 +480,12 @@ class ToolRegistry:
                 sys.executable,
                 "-c",
                 helper_code,
-                str(paths.spark_jobs_dir),
-                str(paths.prod_silver_dir),
+                str(spark_jobs_dir),
+                str(prod_silver_dir),
                 sql,
                 json_prefix,
             ],
-            cwd=str(paths.spark_jobs_dir),
+            cwd=str(spark_jobs_dir),
             env=env,
             text=True,
             capture_output=True,

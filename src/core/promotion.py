@@ -23,6 +23,7 @@ from src.core.loop import HarnessLoop
 from src.core.policy import PoliciesConfig, load_policies
 from src.core.project import ResolvedProject, discover_project
 from src.core.rca import ApprovalPacket
+from src.core.telemetry import JsonlTraceExporter, get_or_create_trace_id, start_span
 from src.core.worktree import RunWorktreeManager, extract_raw_patch_paths
 
 
@@ -75,6 +76,48 @@ class PromotionService:
         """Promote an approved Run patch to production sandbox git and local replay backend."""
         store = CheckpointStore(self.runs_dir, run_id)
         state = store.load_latest()
+        exporter = JsonlTraceExporter(self.runs_dir, run_id)
+        trace_id = get_or_create_trace_id(state, exporter=exporter)
+
+        with start_span(
+            exporter,
+            trace_id=trace_id,
+            name="dataops.hitl.promote",
+            kind="INTERNAL",
+            attributes={
+                "run_id": run_id,
+                "status": state.status,
+                "rejection_count": state.rejection_count,
+                "dbt_run_ok": False,
+                "dbt_test_ok": False,
+            },
+        ) as promote_span:
+            try:
+                result = self._execute_approve(
+                    run_id, store, state, cleanup_worktree=cleanup_worktree
+                )
+                promote_span.update_attributes(
+                    {
+                        "status": result.status,
+                        "commit_sha": result.commit_sha,
+                        "dbt_run_ok": result.dbt_run_ok,
+                        "dbt_test_ok": result.dbt_test_ok,
+                    }
+                )
+                return result
+            except Exception as exc:
+                promote_span.set_attribute("error", str(exc))
+                promote_span.set_status("ERROR", str(exc))
+                raise
+
+    def _execute_approve(
+        self,
+        run_id: str,
+        store: CheckpointStore,
+        state: RunState,
+        *,
+        cleanup_worktree: bool,
+    ) -> PromotionResult:
         if state.status != "AWAITING_APPROVAL":
             raise ValueError(
                 f"Run {run_id!r} cannot be approved in status {state.status!r}; "
@@ -261,6 +304,47 @@ class PromotionService:
 
         store = CheckpointStore(self.runs_dir, run_id)
         state = store.load_latest()
+        exporter = JsonlTraceExporter(self.runs_dir, run_id)
+        trace_id = get_or_create_trace_id(state, exporter=exporter)
+
+        with start_span(
+            exporter,
+            trace_id=trace_id,
+            name="dataops.hitl.reject",
+            kind="INTERNAL",
+            attributes={
+                "run_id": run_id,
+                "status": state.status,
+                "rejection_count": state.rejection_count,
+                "reason": cleaned_reason,
+            },
+        ) as reject_span:
+            try:
+                updated = self._execute_reject(
+                    run_id, cleaned_reason, store, state, loop=loop
+                )
+                reject_span.update_attributes(
+                    {
+                        "status": updated.status,
+                        "rejection_count": updated.rejection_count,
+                        "reason": cleaned_reason,
+                    }
+                )
+                return updated
+            except Exception as exc:
+                reject_span.set_attribute("error", str(exc))
+                reject_span.set_status("ERROR", str(exc))
+                raise
+
+    def _execute_reject(
+        self,
+        run_id: str,
+        cleaned_reason: str,
+        store: CheckpointStore,
+        state: RunState,
+        *,
+        loop: HarnessLoop | None,
+    ) -> RunState:
         if state.status != "AWAITING_APPROVAL":
             raise ValueError(
                 f"Run {run_id!r} cannot be rejected in status {state.status!r}; "
