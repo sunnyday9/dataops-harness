@@ -260,17 +260,62 @@ def _describe_postgres_relation(
     cur: Any,
     schema_name: str,
     table_name: str,
-) -> list[tuple[str, str, str]]:
+) -> list[tuple[str, str, str, int | None, int | None, int | None, int | None]]:
     cur.execute(
         """
-        SELECT column_name, data_type, udt_name
+        SELECT
+            column_name,
+            data_type,
+            udt_name,
+            character_maximum_length,
+            numeric_precision,
+            numeric_scale,
+            datetime_precision
         FROM information_schema.columns
         WHERE table_schema = %s AND table_name = %s
         ORDER BY ordinal_position
         """,
         (schema_name, table_name),
     )
-    return [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+    return [
+        (
+            str(r[0]),
+            str(r[1]),
+            str(r[2]),
+            int(r[3]) if r[3] is not None else None,
+            int(r[4]) if r[4] is not None else None,
+            int(r[5]) if r[5] is not None else None,
+            int(r[6]) if r[6] is not None else None,
+        )
+        for r in cur.fetchall()
+    ]
+
+
+def _execute_with_text_fallback(
+    con: Any,
+    cur: Any,
+    primary_stmt: Any,
+    fallback_stmt: Any,
+) -> list[Any]:
+    in_tx = not bool(getattr(con, "autocommit", False))
+    if in_tx:
+        cur.execute("SAVEPOINT pg_diff_sp")
+        try:
+            cur.execute(primary_stmt)
+            rows = list(cur.fetchall())
+            cur.execute("RELEASE SAVEPOINT pg_diff_sp")
+            return rows
+        except (psycopg.errors.UndefinedFunction, psycopg.errors.DatatypeMismatch):
+            cur.execute("ROLLBACK TO SAVEPOINT pg_diff_sp")
+            cur.execute("RELEASE SAVEPOINT pg_diff_sp")
+            cur.execute(fallback_stmt)
+            return list(cur.fetchall())
+    try:
+        cur.execute(primary_stmt)
+        return list(cur.fetchall())
+    except (psycopg.errors.UndefinedFunction, psycopg.errors.DatatypeMismatch):
+        cur.execute(fallback_stmt)
+        return list(cur.fetchall())
 
 
 def compare_postgres_relations(
@@ -292,8 +337,8 @@ def compare_postgres_relations(
             raise KeyError(
                 f"Table {table_name!r} missing from schema {prod_schema!r} or {shadow_schema!r}"
             )
-        prod_cols = [col for col, _dt, _udt in prod_desc]
-        shadow_cols = [col for col, _dt, _udt in shadow_desc]
+        prod_cols = [col for col, *_rest in prod_desc]
+        shadow_cols = [col for col, *_rest in shadow_desc]
         if key_column not in prod_cols or key_column not in shadow_cols:
             raise KeyError(f"Key column {key_column!r} missing from table {table_name!r}")
 
@@ -302,41 +347,71 @@ def compare_postgres_relations(
         cur.execute(sql.SQL("SELECT COUNT(*) FROM {tbl}").format(tbl=shadow_ref))
         shadow_count = int(cur.fetchone()[0])
 
-        cur.execute(
+        added_rows = _execute_with_text_fallback(
+            con,
+            cur,
             sql.SQL(
                 "SELECT DISTINCT CAST(s.{key} AS TEXT) "
                 "FROM {shadow} s "
                 "WHERE NOT EXISTS ("
                 "SELECT 1 FROM {prod} p WHERE s.{key} IS NOT DISTINCT FROM p.{key}"
                 ") ORDER BY 1"
-            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref)
+            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+            sql.SQL(
+                "SELECT DISTINCT CAST(s.{key} AS TEXT) "
+                "FROM {shadow} s "
+                "WHERE NOT EXISTS ("
+                "SELECT 1 FROM {prod} p "
+                "WHERE CAST(s.{key} AS TEXT) IS NOT DISTINCT FROM CAST(p.{key} AS TEXT)"
+                ") ORDER BY 1"
+            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
         )
-        added_keys = [str(r[0]) for r in cur.fetchall()]
+        added_keys = [str(r[0]) for r in added_rows]
 
-        cur.execute(
+        removed_rows = _execute_with_text_fallback(
+            con,
+            cur,
             sql.SQL(
                 "SELECT DISTINCT CAST(p.{key} AS TEXT) "
                 "FROM {prod} p "
                 "WHERE NOT EXISTS ("
                 "SELECT 1 FROM {shadow} s WHERE p.{key} IS NOT DISTINCT FROM s.{key}"
                 ") ORDER BY 1"
-            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref)
+            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+            sql.SQL(
+                "SELECT DISTINCT CAST(p.{key} AS TEXT) "
+                "FROM {prod} p "
+                "WHERE NOT EXISTS ("
+                "SELECT 1 FROM {shadow} s "
+                "WHERE CAST(p.{key} AS TEXT) IS NOT DISTINCT FROM CAST(s.{key} AS TEXT)"
+                ") ORDER BY 1"
+            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
         )
-        removed_keys = [str(r[0]) for r in cur.fetchall()]
+        removed_keys = [str(r[0]) for r in removed_rows]
 
         schema_changed = prod_desc != shadow_desc
         changed_keys: list[str] = []
         if schema_changed:
-            cur.execute(
+            changed_rows = _execute_with_text_fallback(
+                con,
+                cur,
                 sql.SQL(
                     "SELECT DISTINCT CAST(s.{key} AS TEXT) "
                     "FROM {shadow} s "
                     "WHERE EXISTS ("
                     "SELECT 1 FROM {prod} p WHERE s.{key} IS NOT DISTINCT FROM p.{key}"
                     ") ORDER BY 1"
-                ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref)
+                ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+                sql.SQL(
+                    "SELECT DISTINCT CAST(s.{key} AS TEXT) "
+                    "FROM {shadow} s "
+                    "WHERE EXISTS ("
+                    "SELECT 1 FROM {prod} p "
+                    "WHERE CAST(s.{key} AS TEXT) IS NOT DISTINCT FROM CAST(p.{key} AS TEXT)"
+                    ") ORDER BY 1"
+                ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
             )
-            changed_keys = [str(r[0]) for r in cur.fetchall()]
+            changed_keys = [str(r[0]) for r in changed_rows]
         elif prod_cols:
             raw_cols = sql.SQL(", ").join(sql.Identifier(c) for c in prod_cols)
             text_cols = sql.SQL(", ").join(
@@ -349,28 +424,39 @@ def compare_postgres_relations(
                 "prod_only AS (SELECT {cols} FROM {prod} EXCEPT ALL SELECT {cols} FROM {shadow}), "
                 "diff_rows AS (SELECT * FROM shadow_only UNION ALL SELECT * FROM prod_only) "
                 "SELECT DISTINCT CAST(d.{key} AS TEXT) FROM diff_rows d "
-                "WHERE EXISTS (SELECT 1 FROM {prod} p WHERE CAST(d.{key} AS TEXT) IS NOT DISTINCT FROM CAST(p.{key} AS TEXT)) "
-                "AND EXISTS (SELECT 1 FROM {shadow} s WHERE CAST(d.{key} AS TEXT) IS NOT DISTINCT FROM CAST(s.{key} AS TEXT)) "
+                "WHERE EXISTS (SELECT 1 FROM {prod} p WHERE {join_p}) "
+                "AND EXISTS (SELECT 1 FROM {shadow} s WHERE {join_s}) "
                 "ORDER BY 1"
             )
-            cur.execute("SAVEPOINT diff_cols_sp")
-            try:
-                cur.execute(
-                    sql.SQL(diff_template).format(
-                        cols=raw_cols, shadow=shadow_ref, prod=prod_ref, key=key_ident
-                    )
-                )
-                changed_keys = [str(r[0]) for r in cur.fetchall()]
-                cur.execute("RELEASE SAVEPOINT diff_cols_sp")
-            except psycopg.errors.UndefinedFunction:
-                cur.execute("ROLLBACK TO SAVEPOINT diff_cols_sp")
-                cur.execute(
-                    sql.SQL(diff_template).format(
-                        cols=text_cols, shadow=shadow_ref, prod=prod_ref, key=key_ident
-                    )
-                )
-                changed_keys = [str(r[0]) for r in cur.fetchall()]
-                cur.execute("RELEASE SAVEPOINT diff_cols_sp")
+            native_p = sql.SQL("d.{key} IS NOT DISTINCT FROM p.{key}").format(key=key_ident)
+            native_s = sql.SQL("d.{key} IS NOT DISTINCT FROM s.{key}").format(key=key_ident)
+            text_p = sql.SQL(
+                "CAST(d.{key} AS TEXT) IS NOT DISTINCT FROM CAST(p.{key} AS TEXT)"
+            ).format(key=key_ident)
+            text_s = sql.SQL(
+                "CAST(d.{key} AS TEXT) IS NOT DISTINCT FROM CAST(s.{key} AS TEXT)"
+            ).format(key=key_ident)
+            changed_rows = _execute_with_text_fallback(
+                con,
+                cur,
+                sql.SQL(diff_template).format(
+                    cols=raw_cols,
+                    shadow=shadow_ref,
+                    prod=prod_ref,
+                    key=key_ident,
+                    join_p=native_p,
+                    join_s=native_s,
+                ),
+                sql.SQL(diff_template).format(
+                    cols=text_cols,
+                    shadow=shadow_ref,
+                    prod=prod_ref,
+                    key=key_ident,
+                    join_p=text_p,
+                    join_s=text_s,
+                ),
+            )
+            changed_keys = [str(r[0]) for r in changed_rows]
 
     is_identical = (
         not (added_keys or removed_keys or changed_keys) and prod_count == shadow_count
@@ -534,6 +620,39 @@ class PostgresAdapter(StorageAdapter):
         return self.data_diff_schemas(str(prod_db), str(shadow_db), table_name, key_column)
 
 
+def _is_protected_or_prod_schema(schema_name: str, prod_schema: str) -> bool:
+    lowered = schema_name.strip().lower()
+    return (
+        not lowered
+        or lowered in _PG_PROTECTED_SCHEMAS
+        or lowered == prod_schema.strip().lower()
+        or lowered.startswith("pg_")
+    )
+
+
+def _clone_schema_relations(cur: Any, src_schema: str, dst_schema: str) -> list[str]:
+    cur.execute(
+        """
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
+        ORDER BY CASE WHEN table_type = 'BASE TABLE' THEN 0 ELSE 1 END, table_name
+        """,
+        (src_schema,),
+    )
+    relations = [str(row[0]) for row in cur.fetchall()]
+    cloned: list[str] = []
+    for rel_name in relations:
+        cur.execute(
+            sql.SQL("CREATE TABLE {} AS SELECT * FROM {}").format(
+                sql.Identifier(dst_schema, rel_name),
+                sql.Identifier(src_schema, rel_name),
+            )
+        )
+        cloned.append(rel_name)
+    return cloned
+
+
 def _collect_dbt_child_schemas(target_dir: Path, shadow_schema: str) -> list[str]:
     manifest_path = target_dir / "manifest.json"
     if not manifest_path.is_file():
@@ -627,11 +746,7 @@ class PostgresShadowBackend:
     def prepare_shadow(self, run_id: str, worktree_dir: Path, runs_dir: Path) -> ShadowContext:
         info = self._connection_info()
         shadow_schema = build_shadow_schema_name(run_id, prefix=self.schema_prefix)
-        if (
-            shadow_schema in _PG_PROTECTED_SCHEMAS
-            or shadow_schema == info.prod_schema
-            or shadow_schema.startswith("pg_")
-        ):
+        if _is_protected_or_prod_schema(shadow_schema, info.prod_schema):
             raise ValueError(
                 f"Refusing to provision protected or production schema as shadow: {shadow_schema!r}"
             )
@@ -641,46 +756,103 @@ class PostgresShadowBackend:
         shadow_root.mkdir(parents=True, exist_ok=True)
 
         cloned_relations: list[str] = []
+        cloned_schema_pairs: list[list[str]] = [[info.prod_schema, shadow_schema]]
+        child_schemas: list[str] = []
+        created_schemas: list[str] = []
+        shadow_prefix_clean = (
+            _PG_IDENT_SANITIZE_RE.sub("_", self.schema_prefix.strip().lower()).strip("_")
+            or "shadow"
+        ) + "_"
+
         con = self._connect_fn(info.dsn)
         try:
             con.autocommit = True
             with con.cursor() as cur:
-                cur.execute(
-                    sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
-                        sql.Identifier(shadow_schema)
-                    )
-                )
-                cur.execute(
-                    sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(shadow_schema))
-                )
-                cur.execute(
-                    """
-                    SELECT table_name
-                    FROM information_schema.tables
-                    WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
-                    ORDER BY CASE WHEN table_type = 'BASE TABLE' THEN 0 ELSE 1 END, table_name
-                    """,
-                    (info.prod_schema,),
-                )
-                prod_relations = [str(row[0]) for row in cur.fetchall()]
                 try:
-                    for rel_name in prod_relations:
-                        cur.execute(
-                            sql.SQL("CREATE TABLE {} AS SELECT * FROM {}").format(
-                                sql.Identifier(shadow_schema, rel_name),
-                                sql.Identifier(info.prod_schema, rel_name),
-                            )
-                        )
-                        cloned_relations.append(rel_name)
-                except Exception:
                     cur.execute(
                         sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
                             sql.Identifier(shadow_schema)
                         )
                     )
+                    cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(shadow_schema)))
+                    created_schemas.append(shadow_schema)
+                    cloned_relations = _clone_schema_relations(cur, info.prod_schema, shadow_schema)
+
+                    resolved_prod_schema = info.prod_schema
+                    cur.execute(
+                        "SELECT nspname FROM pg_namespace WHERE nspname = %s LIMIT 1",
+                        (info.prod_schema,),
+                    )
+                    if cur.fetchone() is None:
+                        cur.execute(
+                            "SELECT nspname FROM pg_namespace WHERE LOWER(nspname) = LOWER(%s) LIMIT 1",
+                            (info.prod_schema,),
+                        )
+                        row = cur.fetchone()
+                        if row and row[0]:
+                            resolved_prod_schema = str(row[0])
+
+                    prod_child_prefix = f"{resolved_prod_schema}_"
+                    cur.execute(
+                        """
+                        SELECT nspname
+                        FROM pg_namespace
+                        WHERE LEFT(nspname, CHAR_LENGTH(%s)) = %s
+                        ORDER BY nspname
+                        """,
+                        (prod_child_prefix, prod_child_prefix),
+                    )
+                    for (raw_child_schema,) in cur.fetchall():
+                        prod_child = str(raw_child_schema)
+                        lower_child = prod_child.lower()
+                        if (
+                            lower_child in _PG_PROTECTED_SCHEMAS
+                            or lower_child == shadow_schema
+                            or lower_child.startswith(("pg_", shadow_prefix_clean))
+                        ):
+                            continue
+                        suffix = prod_child[len(prod_child_prefix) :]
+                        if not suffix:
+                            continue
+                        shadow_child = f"{shadow_schema}_{suffix}"
+                        if (
+                            _is_protected_or_prod_schema(shadow_child, info.prod_schema)
+                            or shadow_child.lower() == lower_child
+                            or len(shadow_child) > _PG_MAX_IDENT_LEN
+                        ):
+                            continue
+                        cur.execute(
+                            sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                                sql.Identifier(shadow_child)
+                            )
+                        )
+                        cur.execute(
+                            sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(shadow_child))
+                        )
+                        created_schemas.append(shadow_child)
+                        _clone_schema_relations(cur, prod_child, shadow_child)
+                        cloned_schema_pairs.append([prod_child, shadow_child])
+                        child_schemas.append(shadow_child)
+                except Exception:
+                    for schema_name in reversed(created_schemas):
+                        if not _is_protected_or_prod_schema(schema_name, info.prod_schema):
+                            cur.execute(
+                                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                                    sql.Identifier(schema_name)
+                                )
+                            )
                     raise
         finally:
             con.close()
+
+        metadata: dict[str, Any] = {
+            "prod_schema": info.prod_schema,
+            "cloned_relations": cloned_relations,
+            "cloned_schema_pairs": cloned_schema_pairs,
+            **_sanitize_dsn_metadata(info.dsn),
+        }
+        if child_schemas:
+            metadata["child_schemas"] = child_schemas
 
         return ShadowContext(
             run_id=run_id,
@@ -688,11 +860,7 @@ class PostgresShadowBackend:
             worktree_dir=worktree_dir.resolve(),
             shadow_root=shadow_root,
             shadow_schema=shadow_schema,
-            metadata={
-                "prod_schema": info.prod_schema,
-                "cloned_relations": cloned_relations,
-                **_sanitize_dsn_metadata(info.dsn),
-            },
+            metadata=metadata,
         )
 
     def _write_shadow_profiles_yml(
@@ -807,7 +975,7 @@ class PostgresShadowBackend:
         if pk_row and pk_row[0]:
             return str(pk_row[0])
 
-        cols = [col for col, _dt, _udt in _describe_postgres_relation(cur, schema_name, table_name)]
+        cols = [col for col, *_rest in _describe_postgres_relation(cur, schema_name, table_name)]
         for col in cols:
             if col == "id" or col.endswith(("_id", "_date")):
                 return col
@@ -818,6 +986,29 @@ class PostgresShadowBackend:
             return []
         info = self._connection_info()
         prod_schema = str(ctx.metadata.get("prod_schema") or info.prod_schema)
+        schema_pairs: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+
+        def _add_pair(p_schema: str, s_schema: str) -> None:
+            key = (p_schema, s_schema)
+            if p_schema and s_schema and key not in seen_pairs:
+                seen_pairs.add(key)
+                schema_pairs.append(key)
+
+        _add_pair(prod_schema, ctx.shadow_schema)
+        for pair in ctx.metadata.get("cloned_schema_pairs") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                _add_pair(str(pair[0]), str(pair[1]))
+        child_prefix = f"{ctx.shadow_schema}_"
+        for s_child in [
+            *(str(item) for item in (ctx.metadata.get("child_schemas") or []) if item),
+            *_collect_dbt_child_schemas(ctx.shadow_root / "_dbt_target", ctx.shadow_schema),
+        ]:
+            if s_child.startswith(child_prefix):
+                suffix = s_child[len(child_prefix) :]
+                if suffix:
+                    _add_pair(f"{prod_schema}_{suffix}", s_child)
+
         adapter = PostgresAdapter(
             info.dsn,
             prod_schema=prod_schema,
@@ -826,59 +1017,70 @@ class PostgresShadowBackend:
         )
         con, _ = adapter._open_readonly()
         try:
-            with con.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT table_name
-                    FROM information_schema.tables
-                    WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
-                    """,
-                    (prod_schema,),
-                )
-                prod_tables_ci = {str(r[0]).lower(): str(r[0]) for r in cur.fetchall()}
-
-                cur.execute(
-                    """
-                    SELECT table_name
-                    FROM information_schema.tables
-                    WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
-                    """,
-                    (ctx.shadow_schema,),
-                )
-                shadow_tables_ci = {str(r[0]).lower(): str(r[0]) for r in cur.fetchall()}
-
-                shared_ci = {
-                    k: v for k, v in prod_tables_ci.items() if k in shadow_tables_ci
-                }
-                if not shared_ci:
-                    return []
-
-                targets = match_materialized_targets(
-                    discover_mart_diff_targets(self.lineage_adapter),
-                    shared_ci,
-                    self.lineage_adapter,
-                )
-                filtered_targets = [
-                    (tbl, key_col)
-                    for tbl, key_col in targets
-                    if tbl.lower() in shared_ci
-                ]
-                if not filtered_targets:
-                    for _lower_name, tbl_name in sorted(shared_ci.items()):
-                        inferred_key = self._infer_shared_table_key(cur, prod_schema, tbl_name)
-                        if inferred_key:
-                            filtered_targets.append((tbl_name, inferred_key))
-
             diffs: list[DataDiffSummary] = []
-            for table_name, key_col in filtered_targets:
-                try:
-                    diffs.append(
-                        compare_postgres_relations(
-                            con, prod_schema, ctx.shadow_schema, table_name, key_col
-                        )
+            mart_targets = discover_mart_diff_targets(self.lineage_adapter)
+            with con.cursor() as cur:
+                for pair_prod_schema, pair_shadow_schema in schema_pairs:
+                    cur.execute(
+                        """
+                        SELECT table_name
+                        FROM information_schema.tables
+                        WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
+                        """,
+                        (pair_prod_schema,),
                     )
-                except (KeyError, psycopg.Error):
-                    continue
+                    prod_tables_ci = {str(r[0]).lower(): str(r[0]) for r in cur.fetchall()}
+
+                    cur.execute(
+                        """
+                        SELECT table_name
+                        FROM information_schema.tables
+                        WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
+                        """,
+                        (pair_shadow_schema,),
+                    )
+                    shadow_tables_ci = {str(r[0]).lower(): str(r[0]) for r in cur.fetchall()}
+
+                    shared_ci = {
+                        k: v for k, v in prod_tables_ci.items() if k in shadow_tables_ci
+                    }
+                    if not shared_ci:
+                        continue
+
+                    targets = match_materialized_targets(
+                        mart_targets,
+                        shared_ci,
+                        self.lineage_adapter,
+                    )
+                    filtered_targets = [
+                        (tbl, key_col)
+                        for tbl, key_col in targets
+                        if tbl.lower() in shared_ci
+                    ]
+                    if not filtered_targets:
+                        for _lower_name, tbl_name in sorted(shared_ci.items()):
+                            inferred_key = self._infer_shared_table_key(
+                                cur, pair_prod_schema, tbl_name
+                            )
+                            if inferred_key:
+                                filtered_targets.append((tbl_name, inferred_key))
+
+                    for table_name, key_col in filtered_targets:
+                        cur.execute("SAVEPOINT diff_table_sp")
+                        try:
+                            diffs.append(
+                                compare_postgres_relations(
+                                    con,
+                                    pair_prod_schema,
+                                    pair_shadow_schema,
+                                    table_name,
+                                    key_col,
+                                )
+                            )
+                            cur.execute("RELEASE SAVEPOINT diff_table_sp")
+                        except (KeyError, psycopg.Error):
+                            cur.execute("ROLLBACK TO SAVEPOINT diff_table_sp")
+                            cur.execute("RELEASE SAVEPOINT diff_table_sp")
             return diffs
         finally:
             try:
@@ -906,11 +1108,7 @@ class PostgresShadowBackend:
                     con.autocommit = True
                     with con.cursor() as cur:
                         for name in schemas_to_drop:
-                            if (
-                                name in _PG_PROTECTED_SCHEMAS
-                                or name == prod_schema
-                                or name.startswith("pg_")
-                            ):
+                            if _is_protected_or_prod_schema(name, prod_schema):
                                 continue
                             cur.execute(
                                 sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(

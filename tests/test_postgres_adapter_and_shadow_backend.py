@@ -24,7 +24,7 @@ from src.adapters.postgres_adapter import (
     compare_postgres_relations,
     resolve_postgres_connection,
 )
-from src.adapters.shadow_backend import create_shadow_backend
+from src.adapters.shadow_backend import ShadowContext, create_shadow_backend
 from src.core.context import IncidentInput, RunState, ToolCall, UserContext
 from src.core.loop import HarnessLoop
 from src.core.policy import load_policies
@@ -323,6 +323,18 @@ def test_postgres_schema_naming_and_connection_precedence(
     with pytest.raises(ValueError, match="protected or production"):
         pg_sys_backend.prepare_shadow("temp", tmp_path, tmp_path / "runs")
 
+    mixed_case_collision = PostgresShadowBackend(
+        discover_project(prof_repo),
+        dsn="postgresql://postgres@localhost:5432/warehouse",
+        prod_schema="Shadow_Run_1",
+        schema_prefix="shadow_",
+        connect_fn=lambda _dsn: pytest.fail(
+            "Should never connect on case-insensitive prod schema collision!"
+        ),
+    )
+    with pytest.raises(ValueError, match="protected or production"):
+        mixed_case_collision.prepare_shadow("Run-1", tmp_path, tmp_path / "runs")
+
 
 def test_adr0004_tool_contract_invariant_and_adapter_boundary_errors(tmp_path: Path) -> None:
     """ToolRegistry.definitions() stays invariant on Postgres and rejects misconfigured calls."""
@@ -601,6 +613,28 @@ def test_postgres_readonly_sql_guard_rbac_and_keyed_pseudonym_live(
         )
         assert tool_out["row_count"] == 2
 
+        # 5. shadow.backend: none with sql_dialect=postgres (Diagnosis-Only) still wires PostgresAdapter.
+        (pg_ws / "dataops-harness.yaml").write_text(
+            "version: 1\nname: pg_shop\nshadow:\n  backend: none\ngovernance:\n  default_resolution_mode: diagnosis_only\n",
+            encoding="utf-8",
+        )
+        diag_only_runtime = assemble_run_runtime(
+            RunRuntimeConfig(
+                workspace=pg_ws,
+                runs_dir=tmp_path / "diag_only_runs",
+                role="da",
+                resolution_mode="diagnosis_only",
+                provider="fake_replay",
+                replay_script_path=replay_path,
+            ),
+            run_id="pg-diag-none-1",
+        )
+        assert isinstance(diag_only_runtime.loop.tool_registry.storage_adapter, PostgresAdapter)
+        diag_sql_hooks = [
+            h for h in diag_only_runtime.loop.hooks.pre_tool_hooks if isinstance(h, SqlGuardHook)
+        ]
+        assert len(diag_sql_hooks) == 1 and diag_sql_hooks[0].dialect == "postgres"
+
 
 @_SKIP_LIVE_PG
 def test_postgres_shadow_backend_live_dbt_diff_and_teardown(tmp_path: Path) -> None:
@@ -814,3 +848,150 @@ def test_postgres_shadow_backend_failure_teardown_and_verifier_e2e(tmp_path: Pat
             assert "shadow_run_ver_exc" not in _list_user_schemas(dsn)
         finally:
             RunWorktreeManager.cleanup(repo, wt_exc)
+
+        # 5. Partial patch to default-schema mart ONLY passes dbt test because companion schemas clone.
+        wt_partial_default = RunWorktreeManager.create(repo, runs_dir, "run_ver_partial_default")
+        try:
+            mart_default = wt_partial_default / "models" / "marts" / "mart_daily_revenue.sql"
+            mart_default.write_text(
+                "{{ config(materialized='table') }}\n"
+                "SELECT\n"
+                "    order_date,\n"
+                "    COUNT(*) AS order_count,\n"
+                "    ROUND(SUM(amount_usd) + 1.00, 2) AS net_revenue_usd\n"
+                "FROM {{ ref('stg_orders') }}\n"
+                "GROUP BY order_date\n",
+                encoding="utf-8",
+            )
+            res_pd = verifier.verify("run_ver_partial_default", wt_partial_default)
+            assert res_pd.passed is True, res_pd.failure_reasons
+            assert res_pd.dbt_run_ok is True
+            assert res_pd.dbt_test_ok is True
+            assert any(
+                d.table_name == "mart_daily_revenue" and not d.is_identical
+                for d in res_pd.data_diffs
+            )
+            schemas_pd = _list_user_schemas(dsn)
+            assert "shadow_run_ver_partial_default" not in schemas_pd
+            assert "shadow_run_ver_partial_default_analytics" not in schemas_pd
+        finally:
+            RunWorktreeManager.cleanup(repo, wt_partial_default)
+
+        # 6. Partial patch to custom-schema mart ONLY computes diff in companion child schema.
+        wt_partial_analytics = RunWorktreeManager.create(
+            repo, runs_dir, "run_ver_partial_analytics"
+        )
+        try:
+            mart_analytics = (
+                wt_partial_analytics / "models" / "marts" / "mart_region_summary.sql"
+            )
+            mart_analytics.write_text(
+                "{{ config(materialized='table', schema='analytics') }}\n"
+                "SELECT\n"
+                "    region,\n"
+                "    ROUND(SUM(amount_usd) + 2.00, 2) AS region_revenue_usd\n"
+                "FROM {{ ref('stg_orders') }}\n"
+                "GROUP BY region\n",
+                encoding="utf-8",
+            )
+            res_pa = verifier.verify("run_ver_partial_analytics", wt_partial_analytics)
+            assert res_pa.passed is True, res_pa.failure_reasons
+            assert res_pa.dbt_run_ok is True
+            assert res_pa.dbt_test_ok is True
+            region_diff = next(
+                d for d in res_pa.data_diffs if d.table_name == "mart_region_summary"
+            )
+            assert region_diff.changed_keys == ["north", "south"]
+            assert region_diff.is_identical is False
+            schemas_pa = _list_user_schemas(dsn)
+            assert "shadow_run_ver_partial_analytics" not in schemas_pa
+            assert "shadow_run_ver_partial_analytics_analytics" not in schemas_pa
+        finally:
+            RunWorktreeManager.cleanup(repo, wt_partial_analytics)
+
+
+@_SKIP_LIVE_PG
+def test_postgres_diff_edge_cases_numeric_scale_key_types_and_savepoints(tmp_path: Path) -> None:
+    """Verify NUMERIC precision/scale diff, INT-vs-TEXT key fallback, autocommit, and SAVEPOINTs."""
+    with _live_postgres_uri() as dsn:
+        with psycopg.connect(dsn) as con:
+            con.autocommit = True
+            with con.cursor() as cur:
+                cur.execute("CREATE SCHEMA prod_edge; CREATE SCHEMA shad_edge")
+                # 1. NUMERIC(10,1) vs NUMERIC(10,2) differing rows
+                cur.execute("CREATE TABLE prod_edge.t_num (k NUMERIC(10, 1), v TEXT)")
+                cur.execute("INSERT INTO prod_edge.t_num VALUES (1.0, 'a')")
+                cur.execute("CREATE TABLE shad_edge.t_num (k NUMERIC(10, 2), v TEXT)")
+                cur.execute("INSERT INTO shad_edge.t_num VALUES (1.00, 'b')")
+
+                # 2. Incompatible key type change (INT vs TEXT)
+                cur.execute("CREATE TABLE prod_edge.a_keytype (k INT, v TEXT)")
+                cur.execute(
+                    "INSERT INTO prod_edge.a_keytype VALUES (1, 'same'), (3, 'removed')"
+                )
+                cur.execute("CREATE TABLE shad_edge.a_keytype (k TEXT, v TEXT)")
+                cur.execute(
+                    "INSERT INTO shad_edge.a_keytype VALUES ('1', 'same'), ('2', 'added')"
+                )
+
+                # 3. View failing at diff time + valid table alphabetically after it
+                cur.execute(
+                    "CREATE VIEW prod_edge.a_divzero AS SELECT 1 AS k, 1 / 0 AS broken"
+                )
+                cur.execute(
+                    "CREATE VIEW shad_edge.a_divzero AS SELECT 1 AS k, 1 / 0 AS broken"
+                )
+                cur.execute("CREATE TABLE prod_edge.b_after (k INT PRIMARY KEY, v TEXT)")
+                cur.execute("INSERT INTO prod_edge.b_after VALUES (1, 'old')")
+                cur.execute("CREATE TABLE shad_edge.b_after (k INT PRIMARY KEY, v TEXT)")
+                cur.execute("INSERT INTO shad_edge.b_after VALUES (1, 'new')")
+
+                # Verify compare_postgres_relations works directly on autocommit=True connection.
+                auto_num = compare_postgres_relations(con, "prod_edge", "shad_edge", "t_num", "k")
+                assert auto_num.is_identical is False
+                assert auto_num.changed_keys == ["1.00"]
+
+                auto_kt = compare_postgres_relations(
+                    con, "prod_edge", "shad_edge", "a_keytype", "k"
+                )
+                assert auto_kt.added_keys == ["2"]
+                assert auto_kt.removed_keys == ["3"]
+                assert auto_kt.changed_keys == ["1"]
+                assert auto_kt.is_identical is False
+
+        # Verify compare_postgres_relations also works cleanly inside autocommit=False transaction.
+        with psycopg.connect(dsn) as tx_con:
+            tx_con.autocommit = False
+            tx_kt = compare_postgres_relations(tx_con, "prod_edge", "shad_edge", "a_keytype", "k")
+            assert tx_kt.added_keys == ["2"]
+            assert tx_kt.removed_keys == ["3"]
+            tx_con.rollback()
+
+        # Verify failing a_divzero table does not poison diff_against_prod tx for b_after.
+        edge_repo = tmp_path / "edge_repo"
+        edge_repo.mkdir()
+        (edge_repo / "dataops-harness.yaml").write_text(
+            "version: 1\nshadow:\n  backend: postgres\n",
+            encoding="utf-8",
+        )
+        backend = PostgresShadowBackend(
+            discover_project(edge_repo),
+            dsn=dsn,
+            prod_schema="prod_edge",
+        )
+
+        ctx = ShadowContext(
+            run_id="edge-1",
+            backend_name="postgres",
+            worktree_dir=edge_repo,
+            shadow_root=tmp_path / "edge_shadow",
+            shadow_schema="shad_edge",
+            metadata={"prod_schema": "prod_edge"},
+        )
+        diffs = backend.diff_against_prod(ctx)
+        by_name = {d.table_name: d for d in diffs}
+        assert "a_divzero" not in by_name
+        assert by_name["b_after"].changed_keys == ["1"]
+        assert by_name["b_after"].is_identical is False
+        assert by_name["t_num"].is_identical is False
+        assert by_name["a_keytype"].added_keys == ["2"]

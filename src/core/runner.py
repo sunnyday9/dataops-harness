@@ -634,7 +634,8 @@ def assemble_run_runtime(
 
     paths = LakehousePaths.from_project(project)
     use_postgres = project.manifest.shadow.backend == "postgres" or (
-        project.manifest.shadow.backend is None and project.sql_dialect == "postgres"
+        project.sql_dialect == "postgres"
+        and project.manifest.shadow.backend in (None, "none")
     )
     storage_adapter: StorageAdapter = (
         PostgresAdapter.from_project(project, lazy=True)
