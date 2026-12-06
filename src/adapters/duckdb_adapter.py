@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -13,6 +11,7 @@ from typing import Any
 import duckdb
 import yaml
 
+from src.adapters._dbt_utils import resolve_dbt_executable
 from src.adapters.base import (
     DataDiffSummary,
     LakehousePaths,
@@ -258,8 +257,7 @@ class DuckDBAdapter(StorageAdapter):
         timeout_seconds: int = 120,
     ) -> subprocess.CompletedProcess[str]:
         """Run a dbt CLI command against the workspace dbt_project with Shadow Overlay env."""
-        venv_dbt = Path(sys.executable).parent / "dbt"
-        dbt_exe = str(venv_dbt) if venv_dbt.exists() else (shutil.which("dbt") or "dbt")
+        dbt_exe = resolve_dbt_executable()
 
         env = os.environ.copy()
         env["DATAOPS_DUCKDB_PATH"] = str(self.mart_duckdb_path)

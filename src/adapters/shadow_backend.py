@@ -5,7 +5,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +18,30 @@ from typing import Any, Protocol, runtime_checkable
 import duckdb
 from pydantic import BaseModel, Field
 
+from src.adapters._dbt_utils import (
+    discover_mart_diff_targets as _discover_mart_diff_targets,
+)
+from src.adapters._dbt_utils import (
+    extract_incremental_blocks,
+    match_materialized_targets,
+    run_dbt_subset_commands,
+)
+from src.adapters._dbt_utils import (
+    infer_key_column as _infer_key_column,
+)
+from src.adapters._dbt_utils import (
+    is_dbt_model_sql as _is_dbt_model_sql,
+)
+from src.adapters._dbt_utils import (
+    normalize_dbt_rel_paths as _normalize_dbt_rel_paths,
+)
+from src.adapters._dbt_utils import (
+    read_dbt_subpaths as _read_dbt_subpaths,
+)
+from src.adapters._dbt_utils import (
+    resolve_dbt_subdir as _resolve_dbt_subdir,
+)
+from src.adapters._shadow_models import ShadowContext, ShadowExecutionResult
 from src.adapters.base import (
     AffectedSubgraph,
     DataDiffSummary,
@@ -27,6 +50,7 @@ from src.adapters.base import (
     LineageNode,
 )
 from src.adapters.duckdb_adapter import DuckDBAdapter, compare_duckdb_relations
+from src.adapters.postgres_adapter import PostgresShadowBackend
 from src.adapters.spark_adapter import SparkJobRunner
 from src.core.project import (
     ResolvedProject,
@@ -43,42 +67,6 @@ DbtExecutor = Callable[
 ]
 
 ShadowBackendFactory = Callable[..., "ShadowBackend"]
-
-_INCREMENTAL_BLOCK_RE = re.compile(
-    r"\{%[-\s]*if\s+is_incremental\(\)\s*[-\s]*%\}(.*?)\{%[-\s]*endif\s*[-\s]*%\}",
-    re.DOTALL | re.IGNORECASE,
-)
-
-
-class ShadowContext(BaseModel):
-    """Per-Run isolation state prepared by a `ShadowBackend` before subset execution."""
-
-    run_id: str
-    backend_name: str
-    worktree_dir: Path
-    shadow_root: Path
-    shadow_silver_dir: Path | None = None
-    shadow_duckdb_path: Path | None = None
-    shadow_schema: str | None = None
-    spark_events_dir: Path | None = None
-    silver_overrides: dict[str, Path] = Field(default_factory=dict)
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class ShadowExecutionResult(BaseModel):
-    """Unified execution outcome returned by a `ShadowBackend` or production replay."""
-
-    spark_runs: list[dict[str, Any]] = Field(default_factory=list)
-    silver_overrides: dict[str, Path] = Field(default_factory=dict)
-    dbt_run_ok: bool = False
-    dbt_test_ok: bool = False
-    dbt_stdout: str = ""
-    dbt_stderr: str = ""
-    failure_reasons: list[str] = Field(default_factory=list)
-
-    @property
-    def passed(self) -> bool:
-        return not self.failure_reasons
 
 
 class ProductionSnapshot(BaseModel):
@@ -319,60 +307,6 @@ def _default_dbt_executor(
     return adapter.run_dbt(args)
 
 
-def _resolve_dbt_subdir(root: Path, dbt_project_rel: str | None = None) -> tuple[str, Path]:
-    if dbt_project_rel is not None:
-        cleaned = dbt_project_rel.strip("/").replace("\\", "/")
-        return cleaned, ((root / cleaned).resolve() if cleaned else root.resolve())
-    if (root / "dbt_project.yml").is_file():
-        return "", root.resolve()
-    if root.is_dir():
-        try:
-            project = discover_project(root)
-            if project.dbt_project_dir is not None:
-                return project.dbt_project_rel, project.dbt_project_dir
-        except FileNotFoundError:
-            pass
-    if (root / "dbt_project").is_dir():
-        return "dbt_project", (root / "dbt_project").resolve()
-    return "", root.resolve()
-
-
-def _normalize_dbt_rel_paths(raw: Any, defaults: Sequence[str]) -> list[str]:
-    entries = raw if isinstance(raw, list) else defaults
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for item in entries:
-        raw_cleaned = str(item).strip().replace("\\", "/")
-        if not raw_cleaned or raw_cleaned.startswith(("/", "~")):
-            continue
-        while raw_cleaned.startswith("./"):
-            raw_cleaned = raw_cleaned[2:]
-        if raw_cleaned in ("", "."):
-            cleaned = ""
-        else:
-            cleaned = raw_cleaned.strip("/")
-            if not cleaned or any(seg == ".." for seg in cleaned.split("/")):
-                continue
-        if cleaned not in seen:
-            normalized.append(cleaned)
-            seen.add(cleaned)
-    return normalized or list(defaults)
-
-
-def _read_dbt_subpaths(dbt_dir: Path) -> dict[str, list[str]]:
-    dbt_cfg = _read_dbt_project_yml(dbt_dir)
-    raw_models = dbt_cfg.get("model-paths")
-    if not isinstance(raw_models, list):
-        raw_models = dbt_cfg.get("source-paths")
-    return {
-        "model-paths": _normalize_dbt_rel_paths(raw_models, ["models"]),
-        "test-paths": _normalize_dbt_rel_paths(dbt_cfg.get("test-paths"), ["tests"]),
-        "macro-paths": _normalize_dbt_rel_paths(dbt_cfg.get("macro-paths"), ["macros"]),
-        "seed-paths": _normalize_dbt_rel_paths(dbt_cfg.get("seed-paths"), ["seeds"]),
-        "snapshot-paths": _normalize_dbt_rel_paths(dbt_cfg.get("snapshot-paths"), ["snapshots"]),
-    }
-
-
 def order_spark_jobs(
     spark_jobs: Sequence[str],
     lineage_adapter: LineageAdapterBase | None = None,
@@ -407,51 +341,6 @@ def order_spark_jobs(
             return ordered
 
     return sorted(dict.fromkeys(spark_jobs))
-
-
-def extract_incremental_blocks(text: str) -> list[str]:
-    """Return normalized body snippets for every `{% if is_incremental() %}` block."""
-    return [" ".join(match.group(1).split()) for match in _INCREMENTAL_BLOCK_RE.finditer(text)]
-
-
-def _is_dbt_model_sql(
-    norm_path: str,
-    dbt_project_rel: str | None,
-    model_paths: Sequence[str] | None = None,
-    excluded_subpaths: Sequence[str] = (),
-) -> bool:
-    if not norm_path.endswith(".sql"):
-        return False
-    if dbt_project_rel is not None:
-        cleaned = dbt_project_rel.strip("/").replace("\\", "/")
-        prefix = f"{cleaned}/" if cleaned else ""
-        if model_paths is not None:
-            if any(norm_path.startswith(f"{prefix}{mp}/") for mp in model_paths if mp):
-                return True
-            if "" in model_paths:
-                if prefix and not norm_path.startswith(prefix):
-                    return False
-                rel_in_dbt = norm_path[len(prefix) :]
-                if not rel_in_dbt:
-                    return False
-                blocked = (
-                    "tests/",
-                    "data_tests/",
-                    "macros/",
-                    "target/",
-                    "logs/",
-                    "seeds/",
-                    "snapshots/",
-                    "dbt_packages/",
-                    *(f"{sub.strip('/')}/" for sub in excluded_subpaths if sub.strip("/")),
-                )
-                return not rel_in_dbt.startswith(blocked)
-            return False
-        if not norm_path.startswith(prefix):
-            return False
-        rel_in_dbt = norm_path[len(prefix) :]
-        return not rel_in_dbt.startswith(("tests/", "macros/", "target/", "logs/"))
-    return norm_path.startswith("models/") or "/models/" in norm_path
 
 
 def _resolve_model_paths_for_workspaces(
@@ -534,37 +423,6 @@ def touches_incremental_logic(
     return False
 
 
-def _infer_key_column(node: LineageNode) -> str | None:
-    for test in node.tests:
-        if test.test_type == "unique" and test.column_name:
-            return test.column_name
-    if node.partition_columns:
-        return node.partition_columns[0]
-    for col in node.columns:
-        if col == "id" or col.endswith(("_id", "_date")):
-            return col
-    return node.columns[0] if node.columns else None
-
-
-def _discover_mart_diff_targets(lineage: LineageAdapterBase | None) -> list[tuple[str, str]]:
-    if lineage is None:
-        return []
-    all_nodes_fn = getattr(lineage, "all_nodes", None)
-    if not callable(all_nodes_fn):
-        return []
-    nodes = all_nodes_fn()
-    if not isinstance(nodes, dict):
-        return []
-    targets: list[tuple[str, str]] = []
-    for name in sorted(nodes):
-        node = nodes[name]
-        if node.engine == "dbt" and node.layer == "mart":
-            key_col = _infer_key_column(node)
-            if key_col:
-                targets.append((node.name, key_col))
-    return targets
-
-
 def _all_nodes_from(lineage: LineageAdapterBase | None) -> dict[str, LineageNode]:
     all_nodes_fn = getattr(lineage, "all_nodes", None) if lineage is not None else None
     nodes = all_nodes_fn() if callable(all_nodes_fn) else {}
@@ -597,62 +455,6 @@ def _run_dbt_subset(
 ) -> ShadowExecutionResult | None:
     """Execute dbt seed/run/test subset; return None if `allow_spark_only_skip` skipped dbt."""
     resolved_dbt_rel, resolved_dbt_dir = _resolve_dbt_subdir(code_workspace, dbt_project_rel)
-    has_dbt_project = (resolved_dbt_dir / "dbt_project.yml").is_file()
-    dbt_prefix = f"{resolved_dbt_rel}/" if resolved_dbt_rel else ""
-    subpaths = _read_dbt_subpaths(resolved_dbt_dir)
-    test_prefixes = tuple(f"{dbt_prefix}{p}/" for p in subpaths["test-paths"] if p)
-    macro_prefixes = tuple(f"{dbt_prefix}{p}/" for p in subpaths["macro-paths"] if p)
-    seed_prefixes = tuple(f"{dbt_prefix}{p}/" for p in subpaths["seed-paths"] if p)
-    snapshot_prefixes = tuple(f"{dbt_prefix}{p}/" for p in subpaths["snapshot-paths"] if p)
-    model_prefixes = tuple(f"{dbt_prefix}{p}/" for p in subpaths["model-paths"] if p)
-    non_model_subpaths = (
-        subpaths["test-paths"]
-        + subpaths["macro-paths"]
-        + subpaths["seed-paths"]
-        + subpaths["snapshot-paths"]
-    )
-    all_dbt_prefixes = (
-        model_prefixes + test_prefixes + macro_prefixes + seed_prefixes + snapshot_prefixes
-    )
-    dbt_config_files = (f"{dbt_prefix}dbt_project.yml", f"{dbt_prefix}profiles.yml")
-    norm_changed = [path.replace("\\", "/").lstrip("./") for path in changed_files]
-
-    def _is_model_path(norm_path: str) -> bool:
-        return _is_dbt_model_sql(
-            norm_path,
-            resolved_dbt_rel,
-            model_paths=subpaths["model-paths"],
-            excluded_subpaths=non_model_subpaths,
-        )
-
-    touches_dbt = bool(affected_dbt_models) or any(
-        (path.startswith(dbt_prefix) if dbt_prefix else False)
-        or path.startswith(all_dbt_prefixes)
-        or path in dbt_config_files
-        or _is_model_path(path)
-        for path in norm_changed
-    )
-    if not has_dbt_project and not touches_dbt and dbt_executor is _default_dbt_executor:
-        if allow_spark_only_skip:
-            return None
-        return ShadowExecutionResult(
-            spark_runs=spark_runs,
-            silver_overrides=dict(silver_overrides),
-            dbt_run_ok=bool(spark_runs),
-            dbt_test_ok=bool(spark_runs),
-            failure_reasons=(
-                []
-                if spark_runs
-                else ["Patched files do not map to any Spark job or dbt asset."]
-            ),
-        )
-    if not touches_dbt and not spark_runs:
-        return ShadowExecutionResult(
-            spark_runs=spark_runs,
-            silver_overrides=dict(silver_overrides),
-            failure_reasons=["Patched files do not map to any Spark job or dbt asset."],
-        )
-
     dbt_paths = prod_paths.model_copy(
         update={
             "workspace_dir": code_workspace.resolve(),
@@ -662,66 +464,26 @@ def _run_dbt_subset(
         }
     )
 
-    touches_seeds = any(path.startswith(seed_prefixes) for path in norm_changed)
-    seed_stdout = ""
-    seed_stderr = ""
-    if touches_seeds:
-        seed_args = ["seed", "--full-refresh"] if full_refresh else ["seed"]
-        seed_proc = dbt_executor(dbt_paths, silver_overrides, target_duckdb_path, seed_args)
-        seed_stdout = seed_proc.stdout
-        seed_stderr = seed_proc.stderr
-        if seed_proc.returncode != 0:
-            err_msg = (seed_proc.stderr or seed_proc.stdout).strip()[-800:]
-            return ShadowExecutionResult(
-                spark_runs=spark_runs,
-                silver_overrides=dict(silver_overrides),
-                dbt_stdout=seed_stdout,
-                dbt_stderr=seed_stderr,
-                failure_reasons=[f"dbt seed failed (rc={seed_proc.returncode}): {err_msg}"],
-            )
+    def _exec_dbt(
+        _dbt_dir: Path, cmd_args: list[str]
+    ) -> subprocess.CompletedProcess[str]:
+        return dbt_executor(dbt_paths, silver_overrides, target_duckdb_path, cmd_args)
 
-    requires_full_dbt = any(
-        path.startswith(macro_prefixes + test_prefixes)
-        or path.endswith((".yml", ".yaml", "profiles.yml", "dbt_project.yml", "spark_config.py"))
-        for path in norm_changed
-    ) or ((bool(spark_runs) or touches_seeds) and not affected_dbt_models)
-    inferred_models: list[str] = []
-    affected_set = set(affected_dbt_models)
-    for path in norm_changed:
-        if _is_model_path(path):
-            stem = Path(path).stem
-            if stem not in affected_set:
-                selector = f"{stem}+"
-                if selector not in inferred_models:
-                    inferred_models.append(selector)
-
-    select_targets = list(dict.fromkeys([*affected_dbt_models, *inferred_models]))
-    run_args = ["run"]
-    if full_refresh:
-        run_args.append("--full-refresh")
-    if not requires_full_dbt and select_targets:
-        run_args.extend(["--select", *select_targets])
-    run_proc = dbt_executor(dbt_paths, silver_overrides, target_duckdb_path, run_args)
-    dbt_run_ok = run_proc.returncode == 0
-    if not dbt_run_ok:
-        err_msg = (run_proc.stderr or run_proc.stdout).strip()[-800:]
-        return ShadowExecutionResult(
-            spark_runs=spark_runs,
-            silver_overrides=dict(silver_overrides),
-            dbt_stdout="\n".join(part for part in (seed_stdout, run_proc.stdout) if part),
-            dbt_stderr="\n".join(part for part in (seed_stderr, run_proc.stderr) if part),
-            failure_reasons=[f"dbt run failed (rc={run_proc.returncode}): {err_msg}"],
-        )
-
-    test_proc = dbt_executor(dbt_paths, silver_overrides, target_duckdb_path, ["test"])
-    dbt_test_ok = test_proc.returncode == 0
-    combined_stdout = "\n".join(part for part in (seed_stdout, run_proc.stdout, test_proc.stdout) if part)
-    combined_stderr = "\n".join(part for part in (seed_stderr, run_proc.stderr, test_proc.stderr) if part)
-    failure_reasons: list[str] = []
-    if not dbt_test_ok:
-        err_msg = (test_proc.stderr or test_proc.stdout).strip()[-800:]
-        failure_reasons.append(f"dbt test failed (rc={test_proc.returncode}): {err_msg}")
-
+    outcome = run_dbt_subset_commands(
+        code_workspace=code_workspace,
+        changed_files=changed_files,
+        affected_dbt_models=affected_dbt_models,
+        full_refresh=full_refresh,
+        dbt_project_rel=resolved_dbt_rel if dbt_project_rel is not None else None,
+        spark_runs=spark_runs,
+        silver_overrides=dict(silver_overrides),
+        has_custom_executor=dbt_executor is not _default_dbt_executor,
+        exec_dbt=_exec_dbt,
+        allow_spark_only_skip=allow_spark_only_skip,
+    )
+    if outcome is None:
+        return None
+    _ran, dbt_run_ok, dbt_test_ok, combined_stdout, combined_stderr, failure_reasons = outcome
     return ShadowExecutionResult(
         spark_runs=spark_runs,
         silver_overrides=dict(silver_overrides),
@@ -878,10 +640,6 @@ class DuckDBShadowBackend:
         targets = _discover_mart_diff_targets(self.lineage_adapter)
         if not targets or self.lineage_adapter is None:
             return targets
-        aliases_fn = getattr(self.lineage_adapter, "all_aliases", None)
-        alias_map = aliases_fn() if callable(aliases_fn) else {}
-        if not isinstance(alias_map, dict) or not alias_map:
-            return targets
 
         con = duckdb.connect(str(prod_db.resolve()), read_only=True)
         try:
@@ -895,26 +653,7 @@ class DuckDBShadowBackend:
         finally:
             con.close()
 
-        canonical_to_bare: dict[str, list[str]] = {}
-        for alias_name, canonical in alias_map.items():
-            if "." not in alias_name and alias_name.lower() != canonical.lower():
-                canonical_to_bare.setdefault(canonical.lower(), []).append(alias_name)
-
-        resolved: list[tuple[str, str]] = []
-        for model_name, key_col in targets:
-            if model_name.lower() in prod_tables_ci:
-                resolved.append((prod_tables_ci[model_name.lower()], key_col))
-                continue
-            matched = next(
-                (
-                    prod_tables_ci[cand.lower()]
-                    for cand in canonical_to_bare.get(model_name.lower(), [])
-                    if cand.lower() in prod_tables_ci
-                ),
-                None,
-            )
-            resolved.append((matched or model_name, key_col))
-        return resolved
+        return match_materialized_targets(targets, prod_tables_ci, self.lineage_adapter)
 
     def diff_against_prod(self, ctx: ShadowContext) -> list[DataDiffSummary]:
         prod_db = self.prod_paths.prod_duckdb_path
@@ -1716,6 +1455,12 @@ def create_shadow_backend(
                 dbt_executor=dbt_executor,
                 lock_timeout_seconds=lock_timeout_seconds,
             )
+        if key == "postgres":
+            return PostgresShadowBackend(
+                project,
+                lineage_adapter=lineage_adapter,
+                dbt_executor=dbt_executor,  # type: ignore[arg-type]
+            )
         raise NotImplementedError(
             f"Shadow backend {requested!r} is not implemented or registered."
         )
@@ -1733,6 +1478,12 @@ def create_shadow_backend(
                 spark_runner=spark_runner,
                 dbt_executor=dbt_executor,
                 lock_timeout_seconds=lock_timeout_seconds,
+            )
+        if dialect == "postgres":
+            return PostgresShadowBackend(
+                project,
+                lineage_adapter=lineage_adapter,
+                dbt_executor=dbt_executor,  # type: ignore[arg-type]
             )
         raise NotImplementedError(
             f"No ShadowBackend registered for discovered SQL dialect {dialect!r}. "
@@ -1773,6 +1524,7 @@ __all__ = [
     "DbtExecutor",
     "DuckDBShadowBackend",
     "NoOpShadowBackend",
+    "PostgresShadowBackend",
     "ProductionReplayBackend",
     "ProductionSnapshot",
     "ShadowBackend",

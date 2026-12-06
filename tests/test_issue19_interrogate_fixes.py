@@ -581,6 +581,8 @@ def test_batch2_f2_non_duckdb_dialect_never_falls_back_to_duckdb_shadow(
     """F2: Non-DuckDB dbt projects without manifest.shadow.backend must not fall back to DuckDBShadowBackend."""
     from src.adapters.shadow_backend import (
         SHADOW_BACKEND_REGISTRY,
+        DuckDBShadowBackend,
+        PostgresShadowBackend,
         create_shadow_backend,
         register_shadow_backend,
     )
@@ -612,8 +614,33 @@ def test_batch2_f2_non_duckdb_dialect_never_falls_back_to_duckdb_shadow(
     assert project.sql_dialect == "postgres"
     assert project.manifest.shadow.backend is None
 
-    with pytest.raises(NotImplementedError, match="postgres"):
-        create_shadow_backend(project)
+    selected_pg = create_shadow_backend(project)
+    assert isinstance(selected_pg, PostgresShadowBackend)
+    assert not isinstance(selected_pg, DuckDBShadowBackend)
+
+    sf_repo = tmp_path / "sf_repo"
+    (sf_repo / "models" / "marts").mkdir(parents=True)
+    (sf_repo / "dbt_project.yml").write_text(
+        'name: sf_app\nprofile: sf_app\nmodel-paths: ["models"]\n',
+        encoding="utf-8",
+    )
+    (sf_repo / "profiles.yml").write_text(
+        "sf_app:\n"
+        "  target: prod\n"
+        "  outputs:\n"
+        "    prod:\n"
+        "      type: snowflake\n",
+        encoding="utf-8",
+    )
+    (sf_repo / "models" / "marts" / "fct_orders.sql").write_text(
+        "SELECT 1 AS order_id\n", encoding="utf-8"
+    )
+    _init_git_repo(sf_repo)
+    sf_project = discover_project(sf_repo)
+    assert sf_project.sql_dialect == "snowflake"
+    assert sf_project.manifest.shadow.backend is None
+    with pytest.raises(NotImplementedError, match="snowflake"):
+        create_shadow_backend(sf_project)
 
     class _PgStub:
         backend_name = "postgres"
