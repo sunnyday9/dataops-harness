@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.adapters.openlineage import extract_openlineage_lineage, load_openlineage_events
 from src.core.context import PrincipalRole, ResolutionMode
@@ -46,6 +46,110 @@ class RolePolicyOverride(BaseModel):
     sql_scope: Literal["all_layers", "mart_only"] | None = None
     allowed_tables: list[str] | None = None
     sql_mode: Literal["rows_redacted", "aggregate_or_metadata_only"] | None = None
+
+
+PromotionStrategy = Literal["auto", "local_replay", "github_pr"]
+
+_GIT_REF_FORBIDDEN_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "\\"})
+_GITHUB_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def _validate_git_ref_fragment(raw: str, *, label: str) -> str:
+    if not raw:
+        raise ValueError(f"{label} must not be empty.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"{label} must not contain control characters.")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError(f"{label} must not contain whitespace.")
+    if raw.startswith("-"):
+        raise ValueError(f"{label} must not start with '-'.")
+    if ".." in raw or "@{" in raw or any(ch in _GIT_REF_FORBIDDEN_CHARS for ch in raw):
+        raise ValueError(f"{label} contains invalid git ref characters: {raw!r}")
+    if raw.startswith("/") or raw.endswith("/") or "//" in raw:
+        raise ValueError(f"{label} contains invalid slash placement: {raw!r}")
+    for seg in raw.split("/"):
+        if (
+            not seg
+            or seg in {".", "..", "@"}
+            or seg.startswith(".")
+            or seg.endswith((".", ".lock"))
+        ):
+            raise ValueError(f"{label} contains an invalid git ref segment {seg!r} in {raw!r}")
+    return raw
+
+
+class ManifestPromotionConfig(BaseModel):
+    """Target-repository HiTL Promotion configuration inside `dataops-harness.yaml`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    strategy: PromotionStrategy = "auto"
+    remote: str = "origin"
+    base_branch: str | None = None
+    branch_prefix: str = "dataops-harness/"
+    github_repo: str | None = None
+    draft: bool = False
+    labels: list[str] = Field(default_factory=list)
+    lock_timeout_seconds: float = Field(default=30.0, gt=0.0)
+
+    @field_validator("branch_prefix")
+    @classmethod
+    def _validate_branch_prefix(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("branch_prefix must not be empty.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("branch_prefix must not contain control characters.")
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("branch_prefix must not contain whitespace.")
+        if cleaned.startswith("/"):
+            raise ValueError(f"branch_prefix must not start with '/': {value!r}")
+        body = cleaned.rstrip("/")
+        validated = _validate_git_ref_fragment(body, label="branch_prefix")
+        return f"{validated}/"
+
+    @field_validator("remote")
+    @classmethod
+    def _validate_remote(cls, value: str) -> str:
+        cleaned = value.strip()
+        return _validate_git_ref_fragment(cleaned, label="remote")
+
+    @field_validator("base_branch")
+    @classmethod
+    def _validate_base_branch(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return _validate_git_ref_fragment(cleaned, label="base_branch")
+
+    @field_validator("github_repo")
+    @classmethod
+    def _validate_github_repo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned or not _GITHUB_REPO_SLUG_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"github_repo must be an 'owner/repo' slug, got {value!r}."
+            )
+        owner, repo = cleaned.split("/", 1)
+        if owner in {".", ".."} or repo in {".", ".."} or owner.startswith("-") or repo.startswith("-"):
+            raise ValueError(f"Invalid github_repo slug: {value!r}")
+        return cleaned
+
+    @field_validator("labels")
+    @classmethod
+    def _validate_labels(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            lbl = str(item).strip()
+            if not lbl:
+                raise ValueError("Promotion labels must not contain empty values.")
+            if lbl not in seen:
+                cleaned.append(lbl)
+                seen.add(lbl)
+        return cleaned
 
 
 class ManifestShadowConfig(BaseModel):
@@ -90,6 +194,7 @@ class ProjectManifest(BaseModel):
     spark_lineage_path: str | None = None
     lakehouse_dir: str | None = None
     shadow: ManifestShadowConfig = Field(default_factory=ManifestShadowConfig)
+    promotion: ManifestPromotionConfig = Field(default_factory=ManifestPromotionConfig)
     governance: ManifestGovernanceOverrides = Field(default_factory=ManifestGovernanceOverrides)
 
 
@@ -880,8 +985,10 @@ __all__ = [
     "MANIFEST_FILENAMES",
     "DiscoveredMetadata",
     "ManifestGovernanceOverrides",
+    "ManifestPromotionConfig",
     "ManifestShadowConfig",
     "ProjectManifest",
+    "PromotionStrategy",
     "ResolvedProject",
     "RolePolicyOverride",
     "discover_project",
