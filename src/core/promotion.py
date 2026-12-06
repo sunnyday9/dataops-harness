@@ -359,7 +359,7 @@ class PromotionService:
         ) as promote_span:
             try:
                 result = self._execute_approve(
-                    run_id, store, state, cleanup_worktree=cleanup_worktree
+                    run_id, store, state, cleanup_worktree=cleanup_worktree, trace_id=trace_id
                 )
                 attrs: dict[str, Any] = {
                     "status": result.status,
@@ -419,6 +419,7 @@ class PromotionService:
         state: RunState,
         *,
         cleanup_worktree: bool,
+        trace_id: str | None = None,
     ) -> PromotionResult:
         _packet, _normalized_diff, _patch_paths, _changed_files, _all_patch_paths = (
             self._validate_ready_state(run_id, state)
@@ -437,6 +438,7 @@ class PromotionService:
                 state=state,
                 project=project,
                 cleanup_worktree=cleanup_worktree,
+                trace_id=trace_id,
             )
 
         return self._approve_local_replay(
@@ -444,6 +446,7 @@ class PromotionService:
             store=store,
             project=project,
             cleanup_worktree=cleanup_worktree,
+            trace_id=trace_id,
         )
 
     def _approve_local_replay(
@@ -453,6 +456,7 @@ class PromotionService:
         store: CheckpointStore,
         project: ResolvedProject,
         cleanup_worktree: bool,
+        trace_id: str | None = None,
     ) -> PromotionResult:
         lineage = self.lineage_adapter or LineageAdapter.from_project(project)
         backend = self._shadow_backend or create_shadow_backend(
@@ -479,6 +483,8 @@ class PromotionService:
         )
         with active_lock:
             state = store.load_latest()
+            if trace_id and not state.metadata.get("trace_id"):
+                state.metadata["trace_id"] = trace_id
             packet, normalized_diff, patch_paths, changed_files, all_patch_paths = (
                 self._validate_ready_state(run_id, state)
             )
@@ -632,6 +638,7 @@ class PromotionService:
         state: RunState,
         project: ResolvedProject,
         cleanup_worktree: bool,
+        trace_id: str | None = None,
     ) -> PromotionResult:
         promo_cfg = project.manifest.promotion
         remote = promo_cfg.remote
@@ -695,6 +702,8 @@ class PromotionService:
             timeout_seconds=promo_cfg.lock_timeout_seconds,
         ):
             state = store.load_latest()
+            if trace_id and not state.metadata.get("trace_id"):
+                state.metadata["trace_id"] = trace_id
             packet, normalized_diff, _patch_paths, changed_files, all_patch_paths = (
                 self._validate_ready_state(run_id, state)
             )
