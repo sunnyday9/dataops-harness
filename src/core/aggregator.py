@@ -54,7 +54,9 @@ def _stable_incident_id(
         norm_assets = sorted(
             {asset.strip().lower() for asset in affected_assets if asset and asset.strip()}
         )
-        key_items = norm_assets or [aid.strip() for aid in alert_ids if aid and aid.strip()]
+        key_items = norm_assets or sorted(
+            {aid.strip() for aid in alert_ids if aid and aid.strip()}
+        )
     digest = hashlib.sha1("|".join(key_items).encode("utf-8")).hexdigest()[:10]
     return f"inc-{digest}"
 

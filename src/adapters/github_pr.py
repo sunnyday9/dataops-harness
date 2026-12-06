@@ -34,7 +34,17 @@ _CONVERGED_MARKER_RE = re.compile(
     r"<!--\s*dataops-harness:converged=(\{.*?\})\s*-->",
     re.DOTALL,
 )
+_INCIDENT_MARKER_RE = re.compile(r"<!--\s*dataops-harness:incident=.*?-->")
+_OPEN_DIFF_FENCE_RE = re.compile(r"^(`{3,})diff\s*$")
+_MANAGED_START_MARKER = "<!-- dataops-harness:managed-start -->"
+_MANAGED_END_MARKER = "<!-- dataops-harness:managed-end -->"
+_URL_CREDENTIALS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+)@")
 _MAX_BRANCH_LEN = 200
+
+
+def redact_url_credentials(text: str) -> str:
+    """Redact URL userinfo credentials (`https://user:token@host` -> `https://***@host`)."""
+    return _URL_CREDENTIALS_RE.sub(r"\1***@", text)
 
 _LOCK_STATE = threading.local()
 
@@ -129,11 +139,15 @@ class GhCliPullRequestClient:
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError(f"Failed to invoke {' '.join(cmd[:3])}: {exc}") from exc
+            raise RuntimeError(
+                redact_url_credentials(f"Failed to invoke {' '.join(cmd[:3])}: {exc}")
+            ) from exc
 
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-            raise RuntimeError(f"gh {' '.join(args[:2])} failed: {detail}")
+            raise RuntimeError(
+                redact_url_credentials(f"gh {' '.join(args[:2])} failed: {detail}")
+            )
         return proc.stdout
 
     @staticmethod
@@ -450,7 +464,69 @@ def repo_promotion_lock(
 
 
 def _escape_html_comment(text: str) -> str:
-    return text.replace("--", "- -").replace(">", "\\u003e")
+    collapsed = re.sub(r"[\r\n]+", " ", text)
+    return collapsed.replace("--", "- -").replace(">", "\\u003e")
+
+
+def _strip_legacy_managed_section(prior_body: str) -> str:
+    """Extract human-authored text from a prior PR body lacking explicit managed markers."""
+    lines = prior_body.splitlines()
+    incident_line_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if _INCIDENT_MARKER_RE.search(line):
+            incident_line_idx = idx
+            break
+
+    diff_heading_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == "## Unified Diff":
+            diff_heading_idx = idx
+
+    closing_fence_idx: int | None = None
+    if diff_heading_idx is not None:
+        fence_len: int | None = None
+        for idx in range(diff_heading_idx + 1, len(lines)):
+            stripped = lines[idx].strip()
+            if fence_len is None:
+                open_m = _OPEN_DIFF_FENCE_RE.match(stripped)
+                if open_m:
+                    fence_len = len(open_m.group(1))
+            elif len(stripped) >= fence_len and set(stripped) == {"`"}:
+                closing_fence_idx = idx
+                break
+
+    if incident_line_idx is None and closing_fence_idx is None:
+        return prior_body.strip()
+
+    before = (
+        "\n".join(lines[:incident_line_idx]).strip()
+        if incident_line_idx is not None
+        else ""
+    )
+    after = (
+        "\n".join(lines[closing_fence_idx + 1 :]).strip()
+        if closing_fence_idx is not None
+        else ""
+    )
+    return "\n\n".join(part for part in (before, after) if part)
+
+
+def _extract_human_notes(prior_body: str | None) -> str:
+    if not prior_body:
+        return ""
+    start_idx = prior_body.find(_MANAGED_START_MARKER)
+    end_idx = prior_body.find(_MANAGED_END_MARKER)
+    if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
+        before = prior_body[:start_idx].strip()
+        after = prior_body[end_idx + len(_MANAGED_END_MARKER) :].strip()
+        return "\n\n".join(part for part in (before, after) if part)
+    if start_idx != -1:
+        before = prior_body[:start_idx].strip()
+        legacy_after = _strip_legacy_managed_section(
+            prior_body[start_idx + len(_MANAGED_START_MARKER) :]
+        )
+        return "\n\n".join(part for part in (before, legacy_after) if part)
+    return _strip_legacy_managed_section(prior_body)
 
 
 def _extract_converged_metadata(prior_body: str | None) -> tuple[list[str], list[str]]:
@@ -480,8 +556,9 @@ def _extract_converged_metadata(prior_body: str | None) -> tuple[list[str], list
 
 def render_promotion_pr_title(state: RunState, packet: ApprovalPacket) -> str:
     """Render a single-line GitHub PR title for an approved Run."""
+    safe_incident_id = " ".join(state.incident.incident_id.split())
     raw_summary = " ".join(packet.rca_report.proposed_fix_summary.split())
-    title = f"fix(dataops): {state.incident.incident_id} - {raw_summary}"
+    title = f"fix(dataops): {safe_incident_id} - {raw_summary}"
     if len(title) <= 240:
         return title
     return title[:237].rstrip() + "..."
@@ -530,9 +607,8 @@ def render_promotion_pr_body(
         )
         oracle_line = f"`{shadow.oracle_verdict.oracle_name}`: **{status_word}**{reasons_tail}"
 
+    top_markers = f"{_MANAGED_START_MARKER}\n{incident_marker}\n{converged_marker}"
     lines: list[str] = [
-        incident_marker,
-        converged_marker,
         "",
         "## Incident & Run Summary",
         f"- **Incident ID**: `{state.incident.incident_id}`",
@@ -594,21 +670,78 @@ def render_promotion_pr_body(
         lines.append("_No materialized mart data diffs recorded._")
 
     diff_content = packet.unified_diff.rstrip("\n")
-    diff_header = "\n## Unified Diff\n```diff\n"
-    diff_footer = "\n```\n"
-    prefix = "\n".join(lines) + diff_header
-    full_body = prefix + diff_content + diff_footer
+    max_run = max((len(match.group(0)) for match in re.finditer(r"`+", diff_content)), default=0)
+    fence = "`" * max(3, max_run + 1)
+
+    diff_header = f"\n## Unified Diff\n{fence}diff\n"
+    diff_footer = f"\n{fence}\n"
+    end_marker_line = f"{_MANAGED_END_MARKER}\n"
+
+    human_notes = _extract_human_notes(prior_body)
+    notes_suffix = f"\n{human_notes}\n" if human_notes else ""
+
+    metadata_text = "\n".join(lines)
+    managed_prefix = f"{top_markers}\n{metadata_text}"
+    full_body = (
+        f"{managed_prefix}{diff_header}{diff_content}{diff_footer}"
+        f"{end_marker_line}{notes_suffix}"
+    )
     if len(full_body) <= GITHUB_PR_BODY_MAX_CHARS:
         return full_body
 
     trunc_notice = "\n... [diff truncated to fit GitHub 65,536-character PR body limit] ..."
-    available = GITHUB_PR_BODY_MAX_CHARS - len(prefix) - len(trunc_notice) - len(diff_footer)
+    available = (
+        GITHUB_PR_BODY_MAX_CHARS
+        - len(managed_prefix)
+        - len(diff_header)
+        - len(trunc_notice)
+        - len(diff_footer)
+        - len(end_marker_line)
+        - len(notes_suffix)
+    )
     if available >= 0:
-        return prefix + diff_content[:available] + trunc_notice + diff_footer
+        return (
+            f"{managed_prefix}{diff_header}{diff_content[:available]}{trunc_notice}"
+            f"{diff_footer}{end_marker_line}{notes_suffix}"
+        )
 
-    # Fallback only if metadata itself exceeded 65,536 chars; preserve top markers.
-    compact_notice = "... [PR body truncated at 65,536-char limit] ..."
-    return (prefix + diff_content)[: GITHUB_PR_BODY_MAX_CHARS - len(compact_notice) - 1] + "\n" + compact_notice
+    # Metadata and/or preserved notes exceeded 65,536 chars; truncate cleanly before any diff block.
+    header_prefix = f"{top_markers}\n"
+    end_block = f"\n{_MANAGED_END_MARKER}\n"
+    meta_notice = (
+        "\n... [PR body metadata and diff truncated to fit GitHub 65,536-character limit] ..."
+    )
+    total_budget = GITHUB_PR_BODY_MAX_CHARS - len(header_prefix) - len(end_block)
+    if total_budget <= 0:
+        return f"{top_markers}{end_block}"[:GITHUB_PR_BODY_MAX_CHARS]
+
+    kept_notes = ""
+    if human_notes:
+        reserved_meta = min(len(metadata_text) + len(meta_notice), total_budget // 2)
+        notes_budget = max(0, total_budget - reserved_meta - 2)
+        if len(human_notes) <= notes_budget:
+            kept_notes = human_notes
+        else:
+            notes_notice = "\n... [notes truncated] ..."
+            avail_notes = notes_budget - len(notes_notice)
+            if avail_notes >= 0:
+                kept_notes = human_notes[:avail_notes] + notes_notice
+    notes_block = f"\n{kept_notes}\n" if kept_notes else ""
+
+    meta_budget = max(0, total_budget - len(notes_block))
+    if len(metadata_text) + len(meta_notice) <= meta_budget:
+        kept_meta = metadata_text + meta_notice
+    else:
+        avail_meta = meta_budget - len(meta_notice)
+        if avail_meta >= 0:
+            snippet = metadata_text[:avail_meta]
+            if "\n" in snippet:
+                snippet = snippet.rsplit("\n", 1)[0]
+            kept_meta = snippet + meta_notice
+        else:
+            kept_meta = metadata_text[:meta_budget]
+
+    return f"{header_prefix}{kept_meta}{end_block}{notes_block}"
 
 
 __all__ = [
@@ -618,6 +751,7 @@ __all__ = [
     "PullRequestRecord",
     "build_incident_branch_name",
     "parse_github_repo_slug",
+    "redact_url_credentials",
     "render_promotion_pr_body",
     "render_promotion_pr_title",
     "repo_promotion_lock",

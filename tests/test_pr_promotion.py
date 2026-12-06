@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,6 +24,7 @@ from src.adapters.github_pr import (
     PullRequestRecord,
     build_incident_branch_name,
     parse_github_repo_slug,
+    redact_url_credentials,
     render_promotion_pr_body,
     render_promotion_pr_title,
     repo_promotion_lock,
@@ -30,14 +32,14 @@ from src.adapters.github_pr import (
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.shadow_backend import ShadowContext, ShadowExecutionResult
 from src.cli import main as cli_main
-from src.core.aggregator import AlertStormAggregator, RawAlert
+from src.core.aggregator import AggregatedIncident, AlertStormAggregator, RawAlert
 from src.core.context import CheckpointStore, IncidentInput, RunState, UserContext
 from src.core.project import ManifestPromotionConfig, discover_project
 from src.core.promotion import PromotionService, resolve_promotion_strategy
 from src.core.rca import ApprovalPacket, OracleVerdict, RcaReport, ShadowVerificationResult
 from src.core.runner import RunRuntimeConfig, runtime_file_path
 from src.core.telemetry import JsonlTraceExporter
-from src.core.worktree import RunWorktreeManager
+from src.core.worktree import RunWorktreeManager, extract_raw_patch_paths
 from src.tools.registry import ToolRegistry
 
 
@@ -594,7 +596,7 @@ def test_render_pr_title_body_convergence_history_and_65kb_cap(tmp_path: Path) -
     assert '"run_ids":["run-1","run-2"]' in capped
     assert "| `fct_orders` | `order_id` |" in capped
     assert "diff truncated to fit GitHub 65,536-character PR body limit" in capped
-    assert capped.rstrip().endswith("```")
+    assert capped.rstrip().endswith("```\n<!-- dataops-harness:managed-end -->")
 
 
 def _install_fake_gh_binary(tmp_path: Path, state_file: Path) -> Path:
@@ -1154,3 +1156,539 @@ def test_local_replay_retention_and_adr0004_six_tools_unchanged(tmp_path: Path) 
         "git_inspect",
         "apply_patch",
     ]
+
+
+def test_patch_parser_hunk_sql_comments_and_spaces_e2e(tmp_path: Path) -> None:
+    """Hunk SQL comment removals and spaced filenames parse safely and promote E2E."""
+    sql_patch = (
+        "diff --git a/models/my orders.sql b/models/my orders.sql\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/models/my orders.sql\n"
+        "+++ b/models/my orders.sql\n"
+        "@@ -1,3 +1,1 @@\n"
+        "--- old comment\n"
+        "--- ../escape\n"
+        " SELECT 1 AS order_id\n"
+    )
+    assert extract_raw_patch_paths(sql_patch) == ["models/my orders.sql"]
+
+    rename_patch = (
+        "diff --git a/models/old name.sql b/models/new name.sql\n"
+        "similarity index 100%\n"
+        "rename from models/old name.sql\n"
+        "rename to models/new name.sql\n"
+    )
+    assert extract_raw_patch_paths(rename_patch) == [
+        "models/old name.sql",
+        "models/new name.sql",
+    ]
+
+    empty_spaced_patch = (
+        "diff --git a/models/empty name.sql b/models/empty name.sql\n"
+        "new file mode 100644\n"
+        "index 0000000..e69de29\n"
+    )
+    assert extract_raw_patch_paths(empty_spaced_patch) == ["models/empty name.sql"]
+
+    c_quoted_patch = (
+        'diff --git "a/models/my\\torders.sql" "b/models/my\\torders.sql"\n'
+        '--- "a/models/my\\torders.sql"\n'
+        '+++ "b/models/my\\torders.sql"\n'
+        "@@ -1 +1 @@\n"
+        "-SELECT 0\n"
+        "+SELECT 1\n"
+    )
+    assert extract_raw_patch_paths(c_quoted_patch) == ["models/my\torders.sql"]
+
+    # E2E PR promotion on a file with spaces and SQL comment removals.
+    manifest_yaml = "version: 1\npromotion:\n  strategy: github_pr\n  github_repo: acme/spaces\n"
+    repo, bare = _init_repo_with_bare_remote(
+        tmp_path, name="spaces_repo", manifest_yaml=manifest_yaml
+    )
+    old_sql = "-- old comment\n-- ../escape\nSELECT 1 AS order_id\n"
+    new_sql = "SELECT 1 AS order_id\n"
+    spaced_rel = "models/my orders.sql"
+    (repo / spaced_rel).write_text(old_sql, encoding="utf-8")
+    _git(repo, "add", spaced_rel)
+    _git(repo, "commit", "-m", "add spaced sql")
+    _git(repo, "push", "origin", "main")
+
+    runs_dir = tmp_path / "runs"
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-spaces",
+        incident_id="inc-spaces",
+        rel_path=spaced_rel,
+        old_text=old_sql,
+        new_text=new_sql,
+    )
+    pr_client = InMemoryPullRequestClient()
+    svc = PromotionService(repo, runs_dir, pr_client=pr_client)  # type: ignore[arg-type]
+    res = svc.approve("run-spaces")
+    assert res.status == "RESOLVED"
+    assert res.applied_files == [spaced_rel]
+    pushed_sql = _git(bare, "show", f"refs/heads/{res.branch_name}:{spaced_rel}")
+    assert pushed_sql == new_sql.rstrip("\n")
+
+
+def test_symlink_submodule_rejection_and_diverged_prod_checkout(tmp_path: Path) -> None:
+    """Reject symlink/submodule patches and tolerate diverged prod checkouts or dangling symlinks."""
+    bad_patches = [
+        (
+            "diff --git a/models/sym b/models/sym\n"
+            "index 1111111..2222222 120000\n"
+            "--- a/models/sym\n"
+            "+++ b/models/sym\n"
+            "@@ -1 +1 @@\n"
+            "-old_target\n"
+            "+/etc/passwd\n"
+        ),
+        (
+            "diff --git a/models/sub b/models/sub\n"
+            "new file mode 160000\n"
+            "index 0000000..1111111\n"
+            "--- /dev/null\n"
+            "+++ b/models/sub\n"
+            "@@ -0,0 +1 @@\n"
+            "+Subproject commit 1111111111111111111111111111111111111111\n"
+        ),
+        (
+            "diff --git a/models/sub b/models/sub\n"
+            "index 1111111..2222222 160000\n"
+            "--- a/models/sub\n"
+            "+++ b/models/sub\n"
+            "@@ -1 +1 @@\n"
+            "-Subproject commit 1111111111111111111111111111111111111111\n"
+            "+Subproject commit 2222222222222222222222222222222222222222\n"
+        ),
+    ]
+    for patch_text in bad_patches:
+        with pytest.raises(PermissionError, match="Symbolic link or submodule"):
+            extract_raw_patch_paths(patch_text)
+
+    # Even if a crafted diff strips `index ... 120000`, staging an existing symlink is blocked.
+    manifest_yaml = "version: 1\npromotion:\n  strategy: github_pr\n  github_repo: acme/sym\n"
+    repo, bare = _init_repo_with_bare_remote(tmp_path, name="sym_repo", manifest_yaml=manifest_yaml)
+    sym_path = repo / "models" / "tracked_sym"
+    os.symlink("marts/fct_orders.sql", sym_path)
+    _git(repo, "add", "models/tracked_sym")
+    _git(repo, "commit", "-m", "add tracked symlink")
+    _git(repo, "push", "origin", "main")
+
+    runs_dir = tmp_path / "runs"
+    stripped_sym_diff = (
+        "--- a/models/tracked_sym\n"
+        "+++ b/models/tracked_sym\n"
+        "@@ -1 +1 @@\n"
+        "-marts/fct_orders.sql\n"
+        "\\ No newline at end of file\n"
+        "+/etc/passwd\n"
+        "\\ No newline at end of file\n"
+    )
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-sym-mod",
+        incident_id="inc-sym-mod",
+        rel_path="models/tracked_sym",
+        override_diff=stripped_sym_diff,
+        create_worktree=False,
+    )
+    pr_client = InMemoryPullRequestClient()
+    svc = PromotionService(repo, runs_dir, pr_client=pr_client)  # type: ignore[arg-type]
+    with pytest.raises(PermissionError, match="Symbolic link"):
+        svc.approve("run-sym-mod")
+    assert pr_client.calls == []
+    assert CheckpointStore(runs_dir, "run-sym-mod").load_latest().status == "AWAITING_APPROVAL"
+
+    # Diverged prod_workspace: local branch deletes a file on main and holds a dangling symlink,
+    # yet PR promotion targeting the file on main succeeds cleanly without touching prod_workspace.
+    main_only_rel = "models/marts/only_on_main.sql"
+    old_main_sql = "SELECT 100 AS v\n"
+    new_main_sql = "SELECT 200 AS v\n"
+    (repo / main_only_rel).write_text(old_main_sql, encoding="utf-8")
+    _git(repo, "add", main_only_rel)
+    _git(repo, "commit", "-m", "add main-only model")
+    _git(repo, "push", "origin", "main")
+
+    _git(repo, "checkout", "-b", "diverged-local")
+    (repo / main_only_rel).unlink()
+    _git(repo, "rm", main_only_rel)
+    _git(repo, "commit", "-m", "remove locally on diverged branch")
+    os.symlink("/nonexistent/outside_target", repo / "models" / "dangling_link")
+
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-diverged",
+        incident_id="inc-diverged",
+        rel_path=main_only_rel,
+        old_text=old_main_sql,
+        new_text=new_main_sql,
+        create_worktree=False,
+    )
+    res_div = svc.approve("run-diverged")
+    assert res_div.status == "RESOLVED"
+    assert _git(bare, "show", f"refs/heads/{res_div.branch_name}:{main_only_rel}") == new_main_sql.rstrip("\n")
+    assert not (repo / main_only_rel).exists()
+    assert (repo / "models" / "dangling_link").is_symlink()
+
+
+def test_credentialed_remote_url_redacted_across_errors_traces_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Credentialed remote URLs are redacted in ValueError, RuntimeError, traces.jsonl, and CLI stderr."""
+    secret = "ghp_SUPERSECRET"
+    cred_url = f"https://oauth2:{secret}@github.enterprise.local/acme/repo.git"
+    assert redact_url_credentials(cred_url) == "https://***@github.enterprise.local/acme/repo.git"
+
+    manifest_yaml = "version: 1\npromotion:\n  strategy: github_pr\n"
+    repo, _ = _init_repo_with_bare_remote(
+        tmp_path, name="cred_repo", manifest_yaml=manifest_yaml, set_origin_head=False
+    )
+    _git(repo, "remote", "set-url", "origin", cred_url)
+
+    runs_dir = tmp_path / "runs"
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-cred-val",
+        incident_id="inc-cred-val",
+        create_worktree=False,
+    )
+    rt_path = runtime_file_path(runs_dir, "run-cred-val")
+    rt_path.write_text(
+        RunRuntimeConfig(workspace=repo, runs_dir=runs_dir, resolution_mode="fix")
+        .resolved()
+        .model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+
+    svc = PromotionService(repo, runs_dir)
+    with pytest.raises(ValueError) as exc_info:
+        svc.approve("run-cred-val")
+    assert secret not in str(exc_info.value)
+    assert "https://***@github.enterprise.local/acme/repo.git" in str(exc_info.value)
+
+    rc = cli_main(["resume", "run-cred-val", "--approve", "--runs-dir", str(runs_dir)])
+    assert rc == 1
+    stderr = capsys.readouterr().err
+    assert secret not in stderr
+    assert "https://***@github.enterprise.local/acme/repo.git" in stderr
+
+    traces_text = JsonlTraceExporter(runs_dir, "run-cred-val").traces_path.read_text(
+        encoding="utf-8"
+    )
+    assert secret not in traces_text
+    assert "***@" in traces_text
+
+    # Unreachable credentialed remote failing inside _run_git also redacts credentials.
+    (repo / "dataops-harness.yaml").write_text(
+        "version: 1\npromotion:\n  strategy: github_pr\n  github_repo: acme/repo\n  base_branch: main\n",
+        encoding="utf-8",
+    )
+    _git(repo, "remote", "set-url", "origin", f"https://oauth2:{secret}@127.0.0.1:1/acme/repo.git")
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-cred-git",
+        incident_id="inc-cred-git",
+        create_worktree=False,
+    )
+    svc_git = PromotionService(
+        repo,
+        runs_dir,
+        pr_client=InMemoryPullRequestClient(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(RuntimeError) as git_exc:
+        svc_git.approve("run-cred-git")
+    assert secret not in str(git_exc.value)
+    assert secret not in JsonlTraceExporter(runs_dir, "run-cred-git").traces_path.read_text(
+        encoding="utf-8"
+    )
+
+    # GhCliPullRequestClient redacts credentialed URLs surfaced in gh stderr.
+    bad_gh = tmp_path / "bad_gh"
+    bad_gh.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stderr.write('remote https://x-access-token:{secret}@github.com/acme/repo.git rejected\\n')\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    bad_gh.chmod(bad_gh.stat().st_mode | stat.S_IEXEC)
+    gh_client = GhCliPullRequestClient(gh_executable=str(bad_gh))
+    with pytest.raises(RuntimeError) as gh_exc:
+        gh_client.find_open_pr(repo_slug="acme/repo", head_branch="h", base_branch="main")
+    assert secret not in str(gh_exc.value)
+    assert "https://***@github.com/acme/repo.git" in str(gh_exc.value)
+    monkeypatch.undo()
+
+
+def test_concurrent_approve_same_run_id_serializes_atomically(tmp_path: Path) -> None:
+    """Two concurrent approve() calls on the exact same run_id allow strictly one promotion."""
+    manifest_yaml = "version: 1\npromotion:\n  strategy: github_pr\n  github_repo: acme/race\n"
+    repo, _ = _init_repo_with_bare_remote(tmp_path, name="race_repo", manifest_yaml=manifest_yaml)
+    runs_dir = tmp_path / "runs"
+    _record_awaiting_run(repo, runs_dir, run_id="run-same-conc", incident_id="inc-same-conc")
+
+    class _SlowCreateClient(InMemoryPullRequestClient):
+        def create_pr(self, **kwargs: Any) -> PullRequestRecord:
+            time.sleep(0.05)
+            return super().create_pr(**kwargs)
+
+    pr_client = _SlowCreateClient()
+    svc = PromotionService(repo, runs_dir, pr_client=pr_client)  # type: ignore[arg-type]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(svc.approve, "run-same-conc")
+        f2 = pool.submit(svc.approve, "run-same-conc")
+        outcomes: list[Any] = []
+        errors: list[Exception] = []
+        for fut in (f1, f2):
+            try:
+                outcomes.append(fut.result())
+            except ValueError as exc:
+                errors.append(exc)
+
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "RESOLVED"
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+    assert "expected 'AWAITING_APPROVAL'" in str(errors[0])
+
+    assert len(pr_client.prs) == 1
+    assert [name for name, _payload in pr_client.calls] == ["find_open_pr", "create_pr"]
+    events = CheckpointStore(runs_dir, "run-same-conc").read_events()
+    promoted_events = [ev for ev in events if ev.get("event_type") == "run_promoted"]
+    assert len(promoted_events) == 1
+
+
+def test_pr_rendering_dynamic_fence_oversized_evidence_newlines_and_human_notes(
+    tmp_path: Path,
+) -> None:
+    """Dynamic backtick fences, >65KB evidence truncation, newline escaping, and human notes hold."""
+    runs_dir = tmp_path / "runs"
+    repo, _ = _init_repo_with_bare_remote(tmp_path, name="fence_repo")
+    nested_fence_diff = (
+        "--- a/docs/fix.md\n"
+        "+++ b/docs/fix.md\n"
+        "@@ -1 +1,3 @@\n"
+        "+```python\n"
+        "+print('hello')\n"
+        "+```\n"
+    )
+    st = _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-fence",
+        incident_id="inc-line1\n-->\nevil",
+        override_diff=nested_fence_diff,
+        create_worktree=False,
+    )
+    pkt = ApprovalPacket.model_validate(st.metadata["approval_packet"])
+
+    title = render_promotion_pr_title(st, pkt)
+    assert "\n" not in title and "\r" not in title
+    assert "inc-line1 - - > evil" not in title  # sanity: normalized incident id
+    assert "inc-line1 --> evil" in title
+
+    body_with_nested = render_promotion_pr_body(
+        st,
+        pkt,
+        commit_sha="aaaa111",
+        branch_name="dataops-harness/inc-fence",
+        base_branch="main",
+    )
+    assert "<!-- dataops-harness:managed-start -->" in body_with_nested
+    assert "<!-- dataops-harness:managed-end -->" in body_with_nested
+    assert "````diff\n" in body_with_nested
+    assert "\n````\n<!-- dataops-harness:managed-end -->" in body_with_nested
+    assert body_with_nested.count("````") == 2
+    incident_line = next(
+        line
+        for line in body_with_nested.splitlines()
+        if line.startswith("<!-- dataops-harness:incident=")
+    )
+    assert incident_line.endswith("-->")
+    assert "- -\\u003e" in incident_line
+
+    # Human notes outside managed-start/managed-end survive updates idempotently.
+    human_edited = (
+        "## Pre-check Note\n- [x] Backfill scheduled\n\n"
+        + body_with_nested
+        + "\n## Reviewer Checklist\n- [x] Confirmed mart reconciliation\n"
+    )
+    st_next = _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-fence-2",
+        incident_id="inc-line1\n-->\nevil",
+        override_diff=nested_fence_diff,
+        create_worktree=False,
+    )
+    pkt_next = ApprovalPacket.model_validate(st_next.metadata["approval_packet"])
+    updated_body = render_promotion_pr_body(
+        st_next,
+        pkt_next,
+        commit_sha="bbbb222",
+        branch_name="dataops-harness/inc-fence",
+        base_branch="main",
+        prior_body=human_edited,
+    )
+    assert "## Pre-check Note" in updated_body
+    assert "## Reviewer Checklist" in updated_body
+    assert "- [x] Confirmed mart reconciliation" in updated_body
+    assert updated_body.index("<!-- dataops-harness:managed-end -->") < updated_body.index(
+        "## Reviewer Checklist"
+    )
+    # Idempotent second render preserves exact human notes once without duplication.
+    updated_repeat = render_promotion_pr_body(
+        st_next,
+        pkt_next,
+        commit_sha="bbbb222",
+        branch_name="dataops-harness/inc-fence",
+        base_branch="main",
+        prior_body=updated_body,
+    )
+    assert updated_repeat == updated_body
+
+    # Legacy PR body lacking managed-start/managed-end still preserves human notes outside diff.
+    legacy_prior = (
+        "## Legacy Reviewer Intro\nKeep me!\n\n"
+        + body_with_nested.replace("<!-- dataops-harness:managed-start -->\n", "").replace(
+            "\n<!-- dataops-harness:managed-end -->", ""
+        )
+        + "\n## Legacy Footer Note\n- [x] Approved by DE\n"
+    )
+    migrated_body = render_promotion_pr_body(
+        st_next,
+        pkt_next,
+        commit_sha="bbbb222",
+        branch_name="dataops-harness/inc-fence",
+        base_branch="main",
+        prior_body=legacy_prior,
+    )
+    assert "## Legacy Reviewer Intro" in migrated_body
+    assert "## Legacy Footer Note" in migrated_body
+    assert migrated_body.count("<!-- dataops-harness:incident=") == 1
+
+    # >65KB rca.evidence triggers metadata truncation before opening any diff block, keeping fences balanced.
+    huge_rca = pkt_next.rca_report.model_copy(update={"evidence": ["x" * 70_000]})
+    huge_meta_pkt = pkt_next.model_copy(update={"rca_report": huge_rca})
+    truncated_meta_body = render_promotion_pr_body(
+        st_next,
+        huge_meta_pkt,
+        commit_sha="cccc333",
+        branch_name="dataops-harness/inc-fence",
+        base_branch="main",
+        prior_body=updated_body,
+    )
+    assert len(truncated_meta_body) <= GITHUB_PR_BODY_MAX_CHARS
+    assert "<!-- dataops-harness:managed-start -->" in truncated_meta_body
+    assert "<!-- dataops-harness:incident=" in truncated_meta_body
+    assert "<!-- dataops-harness:converged=" in truncated_meta_body
+    assert "<!-- dataops-harness:managed-end -->" in truncated_meta_body
+    assert "## Reviewer Checklist" in truncated_meta_body
+    assert "````diff" not in truncated_meta_body
+    assert "```diff" not in truncated_meta_body
+    assert truncated_meta_body.count("```") == 0
+
+
+def test_closed_pr_branch_reset_vs_crash_retry_and_unsorted_alert_ids(tmp_path: Path) -> None:
+    """Closed PR resets branch to 1 commit ahead of base; crash-retry reuses pushed commit; alert_ids sort."""
+    manifest_yaml = "version: 1\npromotion:\n  strategy: github_pr\n  github_repo: acme/closed\n"
+    repo, bare = _init_repo_with_bare_remote(tmp_path, name="closed_repo", manifest_yaml=manifest_yaml)
+    base_sha = _git(bare, "rev-parse", "refs/heads/main")
+    runs_dir = tmp_path / "runs"
+
+    pr_client = InMemoryPullRequestClient()
+    svc = PromotionService(repo, runs_dir, pr_client=pr_client)  # type: ignore[arg-type]
+
+    # 1. Open PR #1 with two commits (initial + fast-forward revision).
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-open-1",
+        incident_id="inc-closed-flow",
+    )
+    res1 = svc.approve("run-open-1")
+    assert res1.pr_number == 1 and res1.pr_action == "created"
+
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-open-2",
+        incident_id="inc-closed-flow",
+        new_text="SELECT 1 AS order_id, ROUND(10.0, 2) AS amount_usd\n",
+    )
+    res2 = svc.approve("run-open-2")
+    assert res2.pr_number == 1 and res2.pr_action == "updated"
+    branch_ref = f"refs/heads/{res2.branch_name}"
+    assert int(_git(bare, "rev-list", "--count", f"{base_sha}..{branch_ref}")) == 2
+
+    # 2. Close PR #1, then approve a new run for the same branch -> resets via lease to 1 commit on base_sha.
+    pr_client.prs[0] = pr_client.prs[0].model_copy(update={"state": "CLOSED"})
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-reopen-3",
+        incident_id="inc-closed-flow",
+        new_text="SELECT 1 AS order_id, ROUND(10.0, 2) AS amount_usd\n",
+    )
+    res3 = svc.approve("run-reopen-3")
+    assert res3.pr_number == 2 and res3.pr_action == "created"
+    assert int(_git(bare, "rev-list", "--count", f"{base_sha}..{branch_ref}")) == 1
+    assert _git(bare, "rev-parse", f"{branch_ref}^") == base_sha
+
+    # 3. Crash-retry idempotency: create_pr fails after pushing 1-parent commit on base_sha;
+    #    retrying approve() reuses the pushed commit without invoking git push again.
+    crash_client = InMemoryPullRequestClient(fail_on_create=True)
+    svc_crash = PromotionService(repo, runs_dir, pr_client=crash_client)  # type: ignore[arg-type]
+    _record_awaiting_run(
+        repo,
+        runs_dir,
+        run_id="run-crash-1",
+        incident_id="inc-crash-reuse",
+    )
+    with pytest.raises(RuntimeError, match="Simulated GitHub API outage"):
+        svc_crash.approve("run-crash-1", cleanup_worktree=False)
+    crash_branch_ref = "refs/heads/dataops-harness/inc-crash-reuse"
+    pushed_sha = _git(bare, "rev-parse", crash_branch_ref)
+    assert _git(bare, "rev-parse", f"{crash_branch_ref}^") == base_sha
+
+    # Block any git push via pre-receive hook to prove retry does not push again.
+    hook_path = bare / "hooks" / "pre-receive"
+    hook_path.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stderr.write('push forbidden on retry\\n')\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    hook_path.chmod(hook_path.stat().st_mode | stat.S_IEXEC)
+
+    crash_client.fail_on_create = False
+    retry_res = svc_crash.approve("run-crash-1")
+    assert retry_res.status == "RESOLVED"
+    assert retry_res.pr_action == "created"
+    assert retry_res.commit_sha == pushed_sha
+
+    # 4. Direct AggregatedIncident unsorted/duplicate alert_ids fallback is order-independent.
+    t0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    alert_a = RawAlert(alert_id="a-1", asset="unknown_a", timestamp=t0)
+    alert_z = RawAlert(alert_id="z-9", asset="unknown_z", timestamp=t0)
+    inc_a = AggregatedIncident(
+        alert_ids=["z-9", "a-1", "m-5"],
+        alerts=[alert_z, alert_a],
+        affected_assets=[],
+        root_cause_candidates=[],
+        window_start=t0,
+        window_end=t0,
+    )
+    inc_b = AggregatedIncident(
+        alert_ids=["m-5", "a-1", "z-9", "a-1"],
+        alerts=[alert_a, alert_z],
+        affected_assets=[],
+        root_cause_candidates=[],
+        window_start=t0,
+        window_end=t0,
+    )
+    assert inc_a.incident_id == inc_b.incident_id
