@@ -1,14 +1,25 @@
 from __future__ import annotations
 
+import os
 import subprocess
+from collections.abc import Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from src.adapters.base import LineageAdapterBase
+from src.adapters.github_pr import (
+    GhCliPullRequestClient,
+    PullRequestClient,
+    build_incident_branch_name,
+    parse_github_repo_slug,
+    render_promotion_pr_body,
+    render_promotion_pr_title,
+    repo_promotion_lock,
+)
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.shadow_backend import (
     DbtExecutor,
@@ -21,14 +32,14 @@ from src.adapters.spark_adapter import SparkJobRunner
 from src.core.context import CheckpointStore, Message, RunState, RunStatus
 from src.core.loop import HarnessLoop
 from src.core.policy import PoliciesConfig, load_policies
-from src.core.project import ResolvedProject, discover_project
+from src.core.project import PromotionStrategy, ResolvedProject, discover_project
 from src.core.rca import ApprovalPacket
 from src.core.telemetry import JsonlTraceExporter, get_or_create_trace_id, start_span
 from src.core.worktree import RunWorktreeManager, extract_raw_patch_paths
 
 
 class PromotionResult(BaseModel):
-    """Summary of production patch application, commit, and healed pipeline run."""
+    """Summary of production patch application, commit, replay, or GitHub PR promotion."""
 
     run_id: str
     status: RunStatus
@@ -37,6 +48,174 @@ class PromotionResult(BaseModel):
     spark_runs: list[dict[str, Any]] = Field(default_factory=list)
     dbt_run_ok: bool = False
     dbt_test_ok: bool = False
+    promotion_mode: Literal["local_replay", "github_pr"] = "local_replay"
+    branch_name: str | None = None
+    base_branch: str | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+    pr_action: Literal["created", "updated"] | None = None
+
+
+def resolve_promotion_strategy(
+    project: ResolvedProject,
+    prod_workspace: Path,
+    *,
+    override_strategy: PromotionStrategy | None = None,
+) -> Literal["local_replay", "github_pr"]:
+    """Resolve effective Promotion strategy from override, manifest, and git remote."""
+    if override_strategy == "local_replay":
+        return "local_replay"
+    if override_strategy == "github_pr":
+        return "github_pr"
+
+    configured = project.manifest.promotion.strategy
+    if configured == "local_replay":
+        return "local_replay"
+    if configured == "github_pr":
+        return "github_pr"
+
+    if project.manifest.promotion.github_repo:
+        return "github_pr"
+
+    remote = project.manifest.promotion.remote
+    proc = subprocess.run(
+        ["git", "-C", str(prod_workspace.resolve()), "remote", "get-url", remote],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and parse_github_repo_slug(proc.stdout.strip()) is not None:
+        return "github_pr"
+    return "local_replay"
+
+
+def _validate_contained_patch_paths(
+    prod_workspace: Path,
+    raw_paths: Sequence[str],
+) -> list[str]:
+    resolved_ws = prod_workspace.resolve()
+    contained: list[str] = []
+    for raw in raw_paths:
+        cleaned = raw.strip().replace("\\", "/")
+        if (
+            not cleaned
+            or cleaned.startswith(("/", "~"))
+            or Path(cleaned).is_absolute()
+            or ".." in Path(cleaned).parts
+        ):
+            raise ValueError(f"Patch target escapes production workspace: {raw!r}")
+        resolved = (resolved_ws / cleaned).resolve()
+        if not resolved.is_relative_to(resolved_ws):
+            raise ValueError(f"Patch target escapes production workspace: {raw!r}")
+        rel_posix = resolved.relative_to(resolved_ws).as_posix()
+        if rel_posix in {"", "."} or rel_posix == ".git" or rel_posix.startswith(".git/"):
+            raise ValueError(f"Invalid patch target inside production workspace: {raw!r}")
+        if rel_posix not in contained:
+            contained.append(rel_posix)
+    return contained
+
+
+def _run_git(
+    cwd: Path,
+    *args: str,
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
+    error_context: str,
+) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        input=input_text,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"{error_context}: {detail}")
+    return proc.stdout.strip()
+
+
+def _resolve_base_branch(
+    prod_workspace: Path,
+    *,
+    remote: str,
+    configured_base: str | None,
+) -> str:
+    if configured_base is not None:
+        return configured_base
+
+    ls_heads = _run_git(
+        prod_workspace,
+        "ls-remote",
+        "--heads",
+        remote,
+        error_context=f"Failed to list heads on remote {remote!r}",
+    )
+    remote_heads: set[str] = set()
+    for line in ls_heads.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+            remote_heads.add(parts[1].removeprefix("refs/heads/").strip())
+    if not remote_heads:
+        raise ValueError(
+            f"Remote {remote!r} has no head branches; set promotion.base_branch explicitly."
+        )
+
+    sym_local = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(prod_workspace),
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            f"refs/remotes/{remote}/HEAD",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if sym_local.returncode == 0:
+        cand = sym_local.stdout.strip().removeprefix(f"{remote}/")
+        if cand in remote_heads:
+            return cand
+
+    sym_remote = subprocess.run(
+        ["git", "-C", str(prod_workspace), "ls-remote", "--symref", remote, "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if sym_remote.returncode == 0:
+        for line in sym_remote.stdout.splitlines():
+            if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+                cand = line.split("\t", 1)[0].removeprefix("ref: refs/heads/").strip()
+                if cand in remote_heads:
+                    return cand
+
+    cur_branch = subprocess.run(
+        ["git", "-C", str(prod_workspace), "symbolic-ref", "--quiet", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if cur_branch.returncode == 0:
+        cand = cur_branch.stdout.strip()
+        if cand in remote_heads:
+            return cand
+
+    for default_cand in ("main", "master"):
+        if default_cand in remote_heads:
+            return default_cand
+
+    if len(remote_heads) == 1:
+        return next(iter(remote_heads))
+
+    raise ValueError(
+        f"Could not resolve base branch for remote {remote!r}; "
+        "set promotion.base_branch in dataops-harness.yaml."
+    )
 
 
 class PromotionService:
@@ -53,6 +232,8 @@ class PromotionService:
         dbt_executor: DbtExecutor | None = None,
         project: ResolvedProject | None = None,
         shadow_backend: ShadowBackend | None = None,
+        pr_client: PullRequestClient | None = None,
+        promotion_strategy: PromotionStrategy | None = None,
     ) -> None:
         self.prod_workspace = prod_workspace.resolve()
         self.runs_dir = runs_dir.resolve()
@@ -62,6 +243,8 @@ class PromotionService:
         self._custom_dbt_executor = dbt_executor
         self._project = project
         self._shadow_backend = shadow_backend
+        self._pr_client = pr_client
+        self._promotion_strategy = promotion_strategy
 
     def _load_approval_packet(self, state: RunState) -> ApprovalPacket:
         raw_packet = state.metadata.get("approval_packet")
@@ -73,7 +256,7 @@ class PromotionService:
         raise ValueError(f"ApprovalPacket not found for Run {state.run_id!r}.")
 
     def approve(self, run_id: str, *, cleanup_worktree: bool = True) -> PromotionResult:
-        """Promote an approved Run patch to production sandbox git and local replay backend."""
+        """Promote an approved Run patch via local replay or GitHub Pull Request."""
         store = CheckpointStore(self.runs_dir, run_id)
         state = store.load_latest()
         exporter = JsonlTraceExporter(self.runs_dir, run_id)
@@ -96,14 +279,20 @@ class PromotionService:
                 result = self._execute_approve(
                     run_id, store, state, cleanup_worktree=cleanup_worktree
                 )
-                promote_span.update_attributes(
-                    {
-                        "status": result.status,
-                        "commit_sha": result.commit_sha,
-                        "dbt_run_ok": result.dbt_run_ok,
-                        "dbt_test_ok": result.dbt_test_ok,
-                    }
-                )
+                attrs: dict[str, Any] = {
+                    "status": result.status,
+                    "commit_sha": result.commit_sha,
+                    "dbt_run_ok": result.dbt_run_ok,
+                    "dbt_test_ok": result.dbt_test_ok,
+                    "promotion_mode": result.promotion_mode,
+                }
+                if result.branch_name is not None:
+                    attrs["branch_name"] = result.branch_name
+                if result.pr_number is not None:
+                    attrs["pr_number"] = result.pr_number
+                if result.pr_action is not None:
+                    attrs["pr_action"] = result.pr_action
+                promote_span.update_attributes(attrs)
                 return result
             except Exception as exc:
                 promote_span.set_attribute("error", str(exc))
@@ -132,7 +321,63 @@ class PromotionService:
         if not diff_text.strip():
             raise ValueError(f"Cannot promote Run {run_id!r}: unified diff is empty.")
 
+        normalized_diff = diff_text if diff_text.endswith("\n") else diff_text + "\n"
+        patch_paths = _validate_contained_patch_paths(
+            self.prod_workspace, extract_raw_patch_paths(normalized_diff)
+        )
+        validated_shadow_files = (
+            _validate_contained_patch_paths(self.prod_workspace, shadow.changed_files)
+            if shadow.changed_files
+            else []
+        )
+        changed_files = validated_shadow_files or list(patch_paths)
+        all_patch_paths = list(dict.fromkeys([*changed_files, *patch_paths]))
+
         project = self._project or discover_project(self.prod_workspace)
+        strategy = resolve_promotion_strategy(
+            project,
+            self.prod_workspace,
+            override_strategy=self._promotion_strategy,
+        )
+        if strategy == "github_pr":
+            return self._approve_github_pr(
+                run_id=run_id,
+                store=store,
+                state=state,
+                packet=packet,
+                project=project,
+                normalized_diff=normalized_diff,
+                changed_files=changed_files,
+                all_patch_paths=all_patch_paths,
+                cleanup_worktree=cleanup_worktree,
+            )
+
+        return self._approve_local_replay(
+            run_id=run_id,
+            store=store,
+            state=state,
+            packet=packet,
+            project=project,
+            normalized_diff=normalized_diff,
+            changed_files=changed_files,
+            patch_paths=patch_paths,
+            cleanup_worktree=cleanup_worktree,
+        )
+
+    def _approve_local_replay(
+        self,
+        *,
+        run_id: str,
+        store: CheckpointStore,
+        state: RunState,
+        packet: ApprovalPacket,
+        project: ResolvedProject,
+        normalized_diff: str,
+        changed_files: list[str],
+        patch_paths: list[str],
+        cleanup_worktree: bool,
+    ) -> PromotionResult:
+        shadow = packet.shadow_verification
         lineage = self.lineage_adapter or LineageAdapter.from_project(project)
         backend = self._shadow_backend or create_shadow_backend(
             project,
@@ -146,9 +391,6 @@ class PromotionService:
                 f"Shadow backend {backend.backend_name!r} does not support local in-place replay Promotion."
             )
 
-        normalized_diff = diff_text if diff_text.endswith("\n") else diff_text + "\n"
-        patch_paths = extract_raw_patch_paths(normalized_diff)
-        changed_files = list(dict.fromkeys(shadow.changed_files)) or list(patch_paths)
         dbt_rel = project.dbt_project_rel if project.dbt_project_dir is not None else None
         before_inc_blocks = capture_incremental_blocks(
             self.prod_workspace, changed_files, dbt_project_rel=dbt_rel
@@ -278,6 +520,7 @@ class PromotionService:
             spark_runs=exec_res.spark_runs,
             dbt_run_ok=exec_res.dbt_run_ok,
             dbt_test_ok=exec_res.dbt_test_ok,
+            promotion_mode="local_replay",
         )
         state.status = "RESOLVED"
         state.metadata["promotion"] = result.model_dump(mode="json")
@@ -289,6 +532,355 @@ class PromotionService:
                 RunWorktreeManager.cleanup(self.prod_workspace, Path(wt_raw))
 
         return result
+
+    def _approve_github_pr(
+        self,
+        *,
+        run_id: str,
+        store: CheckpointStore,
+        state: RunState,
+        packet: ApprovalPacket,
+        project: ResolvedProject,
+        normalized_diff: str,
+        changed_files: list[str],
+        all_patch_paths: list[str],
+        cleanup_worktree: bool,
+    ) -> PromotionResult:
+        promo_cfg = project.manifest.promotion
+        remote = promo_cfg.remote
+        remote_url_proc = subprocess.run(
+            ["git", "-C", str(self.prod_workspace), "remote", "get-url", remote],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if remote_url_proc.returncode != 0:
+            detail = remote_url_proc.stderr.strip() or remote_url_proc.stdout.strip()
+            raise ValueError(
+                f"Git remote {remote!r} is not configured in {self.prod_workspace}: {detail}"
+            )
+        remote_url = remote_url_proc.stdout.strip()
+
+        repo_slug = promo_cfg.github_repo or parse_github_repo_slug(remote_url)
+        if not repo_slug:
+            if self._pr_client is None:
+                raise ValueError(
+                    f"Cannot resolve GitHub 'owner/repo' slug from remote {remote!r} "
+                    f"({remote_url!r}); set promotion.github_repo in dataops-harness.yaml."
+                )
+            repo_slug = self.prod_workspace.name or "local-repo"
+
+        base_branch = _resolve_base_branch(
+            self.prod_workspace,
+            remote=remote,
+            configured_base=promo_cfg.base_branch,
+        )
+        branch_name = build_incident_branch_name(
+            state.incident.incident_id,
+            prefix=promo_cfg.branch_prefix,
+        )
+        if branch_name == base_branch:
+            raise ValueError(
+                f"Incident branch {branch_name!r} matches base branch {base_branch!r}."
+            )
+        ref_check = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.prod_workspace),
+                "check-ref-format",
+                f"refs/heads/{branch_name}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ref_check.returncode != 0:
+            raise ValueError(f"Generated invalid promotion branch name: {branch_name!r}")
+
+        client = self._pr_client or GhCliPullRequestClient()
+        shadow = packet.shadow_verification
+        commit_msg = f"fix(dataops): resolve {state.incident.incident_id} (run {run_id})"
+
+        with repo_promotion_lock(
+            self.prod_workspace,
+            timeout_seconds=promo_cfg.lock_timeout_seconds,
+        ):
+            _run_git(
+                self.prod_workspace,
+                "fetch",
+                "--no-tags",
+                remote,
+                f"refs/heads/{base_branch}",
+                error_context=f"Failed to fetch base branch {base_branch!r} from {remote!r}",
+            )
+            base_sha = _run_git(
+                self.prod_workspace,
+                "rev-parse",
+                "FETCH_HEAD",
+                error_context="Failed to resolve FETCH_HEAD for base branch",
+            )
+
+            ls_remote_out = _run_git(
+                self.prod_workspace,
+                "ls-remote",
+                "--heads",
+                remote,
+                f"refs/heads/{branch_name}",
+                error_context=f"Failed to probe remote branch {branch_name!r} on {remote!r}",
+            )
+            remote_branch_sha: str | None = None
+            remote_tree_sha: str | None = None
+            target_ref = f"refs/heads/{branch_name}"
+            for line in ls_remote_out.splitlines():
+                parts = line.split("\t", 1)
+                if len(parts) == 2 and parts[1].strip() == target_ref:
+                    remote_branch_sha = parts[0].strip()
+                    break
+
+            if remote_branch_sha is not None:
+                _run_git(
+                    self.prod_workspace,
+                    "fetch",
+                    "--no-tags",
+                    remote,
+                    target_ref,
+                    error_context=f"Failed to fetch remote branch {branch_name!r}",
+                )
+                _run_git(
+                    self.prod_workspace,
+                    "rev-parse",
+                    "--verify",
+                    f"{remote_branch_sha}^{{commit}}",
+                    error_context=f"Failed to verify fetched commit for {branch_name!r}",
+                )
+                remote_tree_sha = _run_git(
+                    self.prod_workspace,
+                    "rev-parse",
+                    f"{remote_branch_sha}^{{tree}}",
+                    error_context=f"Failed to resolve tree for {branch_name!r}",
+                )
+
+            promo_wt = (self.runs_dir / run_id / ".promo_worktree").resolve()
+            if promo_wt.exists():
+                RunWorktreeManager.cleanup(self.prod_workspace, promo_wt)
+            promo_wt.parent.mkdir(parents=True, exist_ok=True)
+            _run_git(
+                self.prod_workspace,
+                "worktree",
+                "add",
+                "--detach",
+                str(promo_wt),
+                base_sha,
+                error_context=f"Failed to create ephemeral promotion worktree at {base_sha}",
+            )
+
+            try:
+                _run_git(
+                    promo_wt,
+                    "apply",
+                    "--check",
+                    "-",
+                    input_text=normalized_diff,
+                    error_context="Promotion git apply --check failed",
+                )
+                _run_git(
+                    promo_wt,
+                    "apply",
+                    "-",
+                    input_text=normalized_diff,
+                    error_context="Promotion git apply failed",
+                )
+                _run_git(
+                    promo_wt,
+                    "add",
+                    "-A",
+                    "--",
+                    *all_patch_paths,
+                    error_context="Promotion git add failed",
+                )
+                _run_git(
+                    promo_wt,
+                    "-c",
+                    "user.name=DataOps-Harness",
+                    "-c",
+                    "user.email=harness@dataops.local",
+                    "commit",
+                    "-m",
+                    commit_msg,
+                    error_context="Promotion git commit failed",
+                )
+                base_commit_sha = _run_git(
+                    promo_wt,
+                    "rev-parse",
+                    "HEAD",
+                    error_context="Failed to resolve promotion commit SHA",
+                )
+                target_tree_sha = _run_git(
+                    promo_wt,
+                    "rev-parse",
+                    "HEAD^{tree}",
+                    error_context="Failed to resolve promotion tree SHA",
+                )
+
+                pushed_sha = self._push_idempotent_branch(
+                    promo_wt=promo_wt,
+                    remote=remote,
+                    branch_name=branch_name,
+                    base_sha=base_sha,
+                    base_commit_sha=base_commit_sha,
+                    target_tree_sha=target_tree_sha,
+                    remote_branch_sha=remote_branch_sha,
+                    remote_tree_sha=remote_tree_sha,
+                    commit_msg=commit_msg,
+                )
+            finally:
+                RunWorktreeManager.cleanup(self.prod_workspace, promo_wt)
+
+            existing_pr = client.find_open_pr(
+                repo_slug=repo_slug,
+                head_branch=branch_name,
+                base_branch=base_branch,
+            )
+            title = render_promotion_pr_title(state, packet)
+            if existing_pr is not None:
+                body = render_promotion_pr_body(
+                    state,
+                    packet,
+                    commit_sha=pushed_sha,
+                    branch_name=branch_name,
+                    base_branch=base_branch,
+                    prior_body=existing_pr.body,
+                )
+                pr_record = client.update_pr(
+                    repo_slug=repo_slug,
+                    pr_number=existing_pr.number,
+                    title=title,
+                    body=body,
+                )
+                pr_action: Literal["created", "updated"] = "updated"
+            else:
+                body = render_promotion_pr_body(
+                    state,
+                    packet,
+                    commit_sha=pushed_sha,
+                    branch_name=branch_name,
+                    base_branch=base_branch,
+                    prior_body=None,
+                )
+                pr_record = client.create_pr(
+                    repo_slug=repo_slug,
+                    head_branch=branch_name,
+                    base_branch=base_branch,
+                    title=title,
+                    body=body,
+                    draft=promo_cfg.draft,
+                    labels=promo_cfg.labels,
+                )
+                pr_action = "created"
+
+        result = PromotionResult(
+            run_id=run_id,
+            status="RESOLVED",
+            commit_sha=pushed_sha,
+            applied_files=changed_files,
+            promotion_mode="github_pr",
+            branch_name=branch_name,
+            base_branch=base_branch,
+            pr_number=pr_record.number,
+            pr_url=pr_record.url,
+            pr_action=pr_action,
+        )
+        state.status = "RESOLVED"
+        state.metadata["promotion"] = result.model_dump(mode="json")
+        store.append(
+            "run_promoted",
+            state,
+            detail={
+                "commit_sha": pushed_sha,
+                "promotion_mode": "github_pr",
+                "branch_name": branch_name,
+                "base_branch": base_branch,
+                "pr_number": pr_record.number,
+                "pr_url": pr_record.url,
+                "pr_action": pr_action,
+            },
+        )
+
+        if cleanup_worktree:
+            wt_raw = state.metadata.get("worktree_path") or shadow.worktree_path
+            if wt_raw:
+                RunWorktreeManager.cleanup(self.prod_workspace, Path(wt_raw))
+
+        return result
+
+    @staticmethod
+    def _push_idempotent_branch(
+        *,
+        promo_wt: Path,
+        remote: str,
+        branch_name: str,
+        base_sha: str,
+        base_commit_sha: str,
+        target_tree_sha: str,
+        remote_branch_sha: str | None,
+        remote_tree_sha: str | None,
+        commit_msg: str,
+    ) -> str:
+        target_ref = f"refs/heads/{branch_name}"
+        if remote_branch_sha is None:
+            _run_git(
+                promo_wt,
+                "push",
+                remote,
+                f"{base_commit_sha}:{target_ref}",
+                error_context=f"Failed to push new branch {branch_name!r} to {remote!r}",
+            )
+            return base_commit_sha
+
+        is_ancestor_proc = subprocess.run(
+            ["git", "-C", str(promo_wt), "merge-base", "--is-ancestor", base_sha, remote_branch_sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if is_ancestor_proc.returncode == 0:
+            if target_tree_sha == remote_tree_sha:
+                return remote_branch_sha
+            commit_env = os.environ.copy()
+            commit_env["GIT_AUTHOR_NAME"] = "DataOps-Harness"
+            commit_env["GIT_AUTHOR_EMAIL"] = "harness@dataops.local"
+            commit_env["GIT_COMMITTER_NAME"] = "DataOps-Harness"
+            commit_env["GIT_COMMITTER_EMAIL"] = "harness@dataops.local"
+            ff_sha = _run_git(
+                promo_wt,
+                "commit-tree",
+                target_tree_sha,
+                "-p",
+                remote_branch_sha,
+                "-m",
+                commit_msg,
+                env=commit_env,
+                error_context=f"Failed to create fast-forward commit on {branch_name!r}",
+            )
+            _run_git(
+                promo_wt,
+                "push",
+                remote,
+                f"{ff_sha}:{target_ref}",
+                error_context=f"Failed to push fast-forward update to {branch_name!r}",
+            )
+            return ff_sha
+
+        _run_git(
+            promo_wt,
+            "push",
+            f"--force-with-lease={target_ref}:{remote_branch_sha}",
+            remote,
+            f"{base_commit_sha}:{target_ref}",
+            error_context=f"Failed to force-with-lease update {branch_name!r}",
+        )
+        return base_commit_sha
 
     def reject(
         self,
