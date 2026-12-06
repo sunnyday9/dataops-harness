@@ -234,13 +234,14 @@ def test_postgres_schema_naming_and_connection_precedence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Validate shadow schema sanitization/truncation, protected guards, and connection priority."""
-    assert build_shadow_schema_name("Run-01") == "shadow_run_01"
+    assert build_shadow_schema_name("run_01") == "shadow_run_01"
+    assert build_shadow_schema_name("Run-01") != build_shadow_schema_name("run_01")
     long_a = build_shadow_schema_name("run_" + "a" * 80 + "_one")
     long_b = build_shadow_schema_name("run_" + "a" * 80 + "_two")
-    assert len(long_a) <= 63
-    assert len(long_b) <= 63
+    assert len(long_a) <= 38
+    assert len(long_b) <= 38
     assert long_a != long_b
-    assert re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", long_a)
+    assert re.fullmatch(r"[a-z_][a-z0-9_]{0,37}", long_a)
 
     # Non-postgres profile schema (e.g. duckdb schema: main) must NOT leak into Postgres resolution.
     duck_repo = tmp_path / "duck_profile_repo"
@@ -333,7 +334,7 @@ def test_postgres_schema_naming_and_connection_precedence(
         ),
     )
     with pytest.raises(ValueError, match="protected or production"):
-        mixed_case_collision.prepare_shadow("Run-1", tmp_path, tmp_path / "runs")
+        mixed_case_collision.prepare_shadow("run_1", tmp_path, tmp_path / "runs")
 
 
 def test_adr0004_tool_contract_invariant_and_adapter_boundary_errors(tmp_path: Path) -> None:

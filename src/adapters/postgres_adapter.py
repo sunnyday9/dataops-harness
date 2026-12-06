@@ -7,13 +7,18 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import date, datetime, timedelta
+from datetime import time as dt_time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import psycopg
 import yaml
 from psycopg import sql
+from psycopg.types.range import Range
 from pydantic import BaseModel
 
 from src.adapters._dbt_utils import (
@@ -39,11 +44,30 @@ PostgresDbtExecutor = Callable[
 ]
 
 _ENV_VAR_CALL_RE = re.compile(
-    r"\{\{\s*env_var\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]*)['\"])?\s*\)\s*\}\}"
+    r"\{\{\s*env_var\(\s*(['\"])([^'\"]+)\1"
+    r"(?:\s*,\s*(?:(['\"])([^'\"]*)\3|([^\s),]+)))?\s*\)"
+    r"((?:\s*\|\s*[a-zA-Z_][a-zA-Z0-9_]*(?:\([^)]*\))?)*)\s*\}\}"
+)
+_UNQUOTED_JINJA_KV_RE = re.compile(
+    r"^([ \t]*(?:-\s+)?[^:#\n]+?:\s*)(\{\{.*?\}\}[ \t]*)(?:#.*)?$",
+    re.MULTILINE,
 )
 _PG_IDENT_SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
 _PG_MAX_IDENT_LEN = 63
+_PG_SHADOW_BASE_MAX_LEN = 38
 _PG_PROTECTED_SCHEMAS = frozenset({"public", "pg_catalog", "information_schema", "pg_toast"})
+_JSON_SCALAR_TYPES = (
+    bool,
+    int,
+    float,
+    str,
+    Decimal,
+    date,
+    datetime,
+    dt_time,
+    timedelta,
+    UUID,
+)
 
 
 class PostgresConnectionInfo(BaseModel):
@@ -55,20 +79,55 @@ class PostgresConnectionInfo(BaseModel):
     target_name: str | None = None
 
 
-def build_shadow_schema_name(run_id: str, prefix: str = "shadow_") -> str:
-    """Build a valid, collision-resistant PostgreSQL schema name (<=63 lowercase chars)."""
+def build_shadow_schema_name(
+    run_id: str,
+    prefix: str = "shadow_",
+    max_length: int = _PG_SHADOW_BASE_MAX_LEN,
+) -> str:
+    """Build a valid, collision-resistant PostgreSQL schema name within `max_length`."""
     clean_prefix = _PG_IDENT_SANITIZE_RE.sub("_", prefix.strip().lower()).strip("_") or "shadow"
     clean_prefix = f"{clean_prefix}_"
     clean_id = _PG_IDENT_SANITIZE_RE.sub("_", run_id.strip().lower()).strip("_") or "run"
     raw = f"{clean_prefix}{clean_id}"
     if not (raw[0].isalpha() or raw[0] == "_"):
         raw = f"s_{raw}"
-    if len(raw) <= _PG_MAX_IDENT_LEN:
+    if clean_id == run_id and len(raw) <= max_length and raw == raw.lower():
         return raw
     digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:8]
-    keep = _PG_MAX_IDENT_LEN - len(digest) - 1
+    keep = max(1, max_length - len(digest) - 1)
     truncated = raw[:keep].rstrip("_") or "shadow"
     return f"{truncated}_{digest}"
+
+
+def _apply_jinja_filters(val: str, filter_chain: str) -> str:
+    if not filter_chain:
+        return val
+    result = val
+    for raw_part in filter_chain.split("|"):
+        token = raw_part.strip().split("(", 1)[0].strip().lower()
+        if not token:
+            continue
+        if token == "trim":
+            result = result.strip()
+        elif token == "lower":
+            result = result.lower()
+        elif token == "upper":
+            result = result.upper()
+        elif token in {"int", "as_number"}:
+            try:
+                num = float(result.strip())
+                if token == "as_number" and not num.is_integer():
+                    result = str(num)
+                else:
+                    result = str(int(num))
+            except ValueError:
+                pass
+        elif token == "float":
+            try:
+                result = str(float(result.strip()))
+            except ValueError:
+                pass
+    return result
 
 
 def _expand_env_vars(value: Any) -> Any:
@@ -76,18 +135,41 @@ def _expand_env_vars(value: Any) -> Any:
         return value
 
     def _replace(match: re.Match[str]) -> str:
-        var_name = match.group(1)
-        default_val = match.group(2)
+        var_name = match.group(2)
+        quoted_default = match.group(4)
+        unquoted_default = match.group(5)
+        filter_chain = match.group(6) or ""
         env_val = os.environ.get(var_name)
         if env_val is not None and env_val != "":
-            return env_val
-        if default_val is not None:
-            return default_val
+            return _apply_jinja_filters(env_val, filter_chain)
+        if quoted_default is not None:
+            return _apply_jinja_filters(quoted_default, filter_chain)
+        if unquoted_default is not None:
+            return _apply_jinja_filters(unquoted_default, filter_chain)
         raise ValueError(
             f"Required dbt PostgreSQL environment variable {var_name!r} is unset or empty."
         )
 
     return _ENV_VAR_CALL_RE.sub(_replace, value)
+
+
+def _load_profiles_yaml_preserving_jinja(yml_path: Path) -> dict[str, Any]:
+    raw_text = yml_path.read_text(encoding="utf-8")
+    try:
+        loaded = yaml.safe_load(raw_text)
+        return loaded if isinstance(loaded, dict) else {}
+    except yaml.YAMLError:
+        quoted = _UNQUOTED_JINJA_KV_RE.sub(
+            lambda m: f"{m.group(1)}{json.dumps(m.group(2).strip())}",
+            raw_text,
+        )
+        try:
+            loaded = yaml.safe_load(quoted)
+            if isinstance(loaded, dict):
+                return loaded
+        except yaml.YAMLError:
+            pass
+        return _safe_load_dbt_yaml(yml_path)
 
 
 def _load_postgres_profile_target(
@@ -106,7 +188,7 @@ def _load_postgres_profile_target(
         cand = (base_dir / "profiles.yml").resolve()
         if not cand.is_file() or not cand.is_relative_to(project.repo_root.resolve()):
             continue
-        loaded = _safe_load_dbt_yaml(cand)
+        loaded = _load_profiles_yaml_preserving_jinja(cand)
         if not loaded:
             continue
 
@@ -123,7 +205,13 @@ def _load_postgres_profile_target(
         outputs = entry.get("outputs")
         if not isinstance(outputs, dict) or not outputs:
             continue
-        target_name = str(entry.get("target") or "").strip() or None
+        raw_target = entry.get("target")
+        if isinstance(raw_target, str):
+            try:
+                raw_target = _expand_env_vars(raw_target)
+            except ValueError:
+                raw_target = None
+        target_name = str(raw_target or "").strip() or None
         target_cfg = outputs.get(target_name) if target_name else None
         if not isinstance(target_cfg, dict):
             if isinstance(outputs.get("dev"), dict):
@@ -233,12 +321,13 @@ def _dsn_to_dbt_output_config(
     parsed = psycopg.conninfo.conninfo_to_dict(dsn)
     raw_port = parsed.get("port")
     port = int(raw_port) if raw_port is not None and str(raw_port).isdigit() else 5432
+    raw_pw = parsed.get("password")
     cfg: dict[str, Any] = {
         "type": "postgres",
         "host": str(parsed.get("host") or "localhost"),
         "port": port,
         "user": str(parsed.get("user") or "postgres"),
-        "pass": str(parsed.get("password") or ""),
+        "pass": str(raw_pw) if raw_pw is not None else "{{ env_var('PGPASSWORD', '') }}",
         "dbname": str(parsed.get("dbname") or "postgres"),
         "schema": shadow_schema,
         "threads": threads,
@@ -248,47 +337,90 @@ def _dsn_to_dbt_output_config(
     return cfg
 
 
+def _format_pg_range(val: Range[Any]) -> str:
+    if val.isempty:
+        return "empty"
+    left = "[" if val.lower_inc else "("
+    right = "]" if val.upper_inc else ")"
+    lower = "" if val.lower is None else str(_normalize_cell_value(val.lower))
+    upper = "" if val.upper is None else str(_normalize_cell_value(val.upper))
+    return f"{left}{lower},{upper}{right}"
+
+
 def _normalize_cell_value(value: Any) -> Any:
+    if value is None:
+        return None
     if isinstance(value, memoryview):
         return value.tobytes().hex()
     if isinstance(value, bytes):
         return value.hex()
-    return value
+    if isinstance(value, Range):
+        return _format_pg_range(value)
+    if isinstance(value, (list, tuple)):
+        return [_normalize_cell_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _normalize_cell_value(v) for k, v in value.items()}
+    if isinstance(value, _JSON_SCALAR_TYPES):
+        return value
+    return str(value)
+
+
+def _list_postgres_relations(cur: Any, schema_name: str) -> list[tuple[str, str]]:
+    cur.execute(
+        """
+        SELECT c.relname, c.relkind::text
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = %s
+          AND c.relkind IN ('r', 'p', 'm', 'v')
+          AND NOT c.relispartition
+        ORDER BY CASE c.relkind
+            WHEN 'r' THEN 0
+            WHEN 'p' THEN 1
+            WHEN 'm' THEN 2
+            ELSE 3
+        END, c.relname
+        """,
+        (schema_name,),
+    )
+    return [(str(r[0]), str(r[1])) for r in cur.fetchall()]
 
 
 def _describe_postgres_relation(
     cur: Any,
     schema_name: str,
     table_name: str,
-) -> list[tuple[str, str, str, int | None, int | None, int | None, int | None]]:
+) -> list[tuple[str, str, str]]:
     cur.execute(
         """
         SELECT
-            column_name,
-            data_type,
-            udt_name,
-            character_maximum_length,
-            numeric_precision,
-            numeric_scale,
-            datetime_precision
-        FROM information_schema.columns
-        WHERE table_schema = %s AND table_name = %s
-        ORDER BY ordinal_position
+            a.attname,
+            pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type,
+            t.typname
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        WHERE n.nspname = %s
+          AND c.relname = %s
+          AND c.relkind IN ('r', 'p', 'm', 'v')
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+        ORDER BY a.attnum
         """,
         (schema_name, table_name),
     )
-    return [
-        (
-            str(r[0]),
-            str(r[1]),
-            str(r[2]),
-            int(r[3]) if r[3] is not None else None,
-            int(r[4]) if r[4] is not None else None,
-            int(r[5]) if r[5] is not None else None,
-            int(r[6]) if r[6] is not None else None,
-        )
-        for r in cur.fetchall()
-    ]
+    return [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+
+
+def _resolve_pg_column(columns: Sequence[str], target: str) -> str | None:
+    if target in columns:
+        return target
+    target_ci = target.lower()
+    for col in columns:
+        if col.lower() == target_ci:
+            return col
+    return None
 
 
 def _execute_with_text_fallback(
@@ -328,7 +460,6 @@ def compare_postgres_relations(
     """Compare prod vs. shadow relations in PostgreSQL using NULL-safe, multiset-aware SQL."""
     prod_ref = sql.Identifier(prod_schema, table_name)
     shadow_ref = sql.Identifier(shadow_schema, table_name)
-    key_ident = sql.Identifier(key_column)
 
     with con.cursor() as cur:
         prod_desc = _describe_postgres_relation(cur, prod_schema, table_name)
@@ -339,8 +470,12 @@ def compare_postgres_relations(
             )
         prod_cols = [col for col, *_rest in prod_desc]
         shadow_cols = [col for col, *_rest in shadow_desc]
-        if key_column not in prod_cols or key_column not in shadow_cols:
+        prod_key = _resolve_pg_column(prod_cols, key_column)
+        shadow_key = _resolve_pg_column(shadow_cols, key_column)
+        if prod_key is None or shadow_key is None:
             raise KeyError(f"Key column {key_column!r} missing from table {table_name!r}")
+        prod_key_ident = sql.Identifier(prod_key)
+        shadow_key_ident = sql.Identifier(shadow_key)
 
         cur.execute(sql.SQL("SELECT COUNT(*) FROM {tbl}").format(tbl=prod_ref))
         prod_count = int(cur.fetchone()[0])
@@ -351,20 +486,30 @@ def compare_postgres_relations(
             con,
             cur,
             sql.SQL(
-                "SELECT DISTINCT CAST(s.{key} AS TEXT) "
+                "SELECT DISTINCT CAST(s.{skey} AS TEXT) "
                 "FROM {shadow} s "
                 "WHERE NOT EXISTS ("
-                "SELECT 1 FROM {prod} p WHERE s.{key} IS NOT DISTINCT FROM p.{key}"
+                "SELECT 1 FROM {prod} p WHERE s.{skey} IS NOT DISTINCT FROM p.{pkey}"
                 ") ORDER BY 1"
-            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+            ).format(
+                skey=shadow_key_ident,
+                pkey=prod_key_ident,
+                shadow=shadow_ref,
+                prod=prod_ref,
+            ),
             sql.SQL(
-                "SELECT DISTINCT CAST(s.{key} AS TEXT) "
+                "SELECT DISTINCT CAST(s.{skey} AS TEXT) "
                 "FROM {shadow} s "
                 "WHERE NOT EXISTS ("
                 "SELECT 1 FROM {prod} p "
-                "WHERE CAST(s.{key} AS TEXT) IS NOT DISTINCT FROM CAST(p.{key} AS TEXT)"
+                "WHERE CAST(s.{skey} AS TEXT) IS NOT DISTINCT FROM CAST(p.{pkey} AS TEXT)"
                 ") ORDER BY 1"
-            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+            ).format(
+                skey=shadow_key_ident,
+                pkey=prod_key_ident,
+                shadow=shadow_ref,
+                prod=prod_ref,
+            ),
         )
         added_keys = [str(r[0]) for r in added_rows]
 
@@ -372,20 +517,30 @@ def compare_postgres_relations(
             con,
             cur,
             sql.SQL(
-                "SELECT DISTINCT CAST(p.{key} AS TEXT) "
+                "SELECT DISTINCT CAST(p.{pkey} AS TEXT) "
                 "FROM {prod} p "
                 "WHERE NOT EXISTS ("
-                "SELECT 1 FROM {shadow} s WHERE p.{key} IS NOT DISTINCT FROM s.{key}"
+                "SELECT 1 FROM {shadow} s WHERE p.{pkey} IS NOT DISTINCT FROM s.{skey}"
                 ") ORDER BY 1"
-            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+            ).format(
+                pkey=prod_key_ident,
+                skey=shadow_key_ident,
+                shadow=shadow_ref,
+                prod=prod_ref,
+            ),
             sql.SQL(
-                "SELECT DISTINCT CAST(p.{key} AS TEXT) "
+                "SELECT DISTINCT CAST(p.{pkey} AS TEXT) "
                 "FROM {prod} p "
                 "WHERE NOT EXISTS ("
                 "SELECT 1 FROM {shadow} s "
-                "WHERE CAST(p.{key} AS TEXT) IS NOT DISTINCT FROM CAST(s.{key} AS TEXT)"
+                "WHERE CAST(p.{pkey} AS TEXT) IS NOT DISTINCT FROM CAST(s.{skey} AS TEXT)"
                 ") ORDER BY 1"
-            ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+            ).format(
+                pkey=prod_key_ident,
+                skey=shadow_key_ident,
+                shadow=shadow_ref,
+                prod=prod_ref,
+            ),
         )
         removed_keys = [str(r[0]) for r in removed_rows]
 
@@ -396,20 +551,30 @@ def compare_postgres_relations(
                 con,
                 cur,
                 sql.SQL(
-                    "SELECT DISTINCT CAST(s.{key} AS TEXT) "
+                    "SELECT DISTINCT CAST(s.{skey} AS TEXT) "
                     "FROM {shadow} s "
                     "WHERE EXISTS ("
-                    "SELECT 1 FROM {prod} p WHERE s.{key} IS NOT DISTINCT FROM p.{key}"
+                    "SELECT 1 FROM {prod} p WHERE s.{skey} IS NOT DISTINCT FROM p.{pkey}"
                     ") ORDER BY 1"
-                ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+                ).format(
+                    skey=shadow_key_ident,
+                    pkey=prod_key_ident,
+                    shadow=shadow_ref,
+                    prod=prod_ref,
+                ),
                 sql.SQL(
-                    "SELECT DISTINCT CAST(s.{key} AS TEXT) "
+                    "SELECT DISTINCT CAST(s.{skey} AS TEXT) "
                     "FROM {shadow} s "
                     "WHERE EXISTS ("
                     "SELECT 1 FROM {prod} p "
-                    "WHERE CAST(s.{key} AS TEXT) IS NOT DISTINCT FROM CAST(p.{key} AS TEXT)"
+                    "WHERE CAST(s.{skey} AS TEXT) IS NOT DISTINCT FROM CAST(p.{pkey} AS TEXT)"
                     ") ORDER BY 1"
-                ).format(key=key_ident, shadow=shadow_ref, prod=prod_ref),
+                ).format(
+                    skey=shadow_key_ident,
+                    pkey=prod_key_ident,
+                    shadow=shadow_ref,
+                    prod=prod_ref,
+                ),
             )
             changed_keys = [str(r[0]) for r in changed_rows]
         elif prod_cols:
@@ -423,19 +588,22 @@ def compare_postgres_relations(
                 "shadow_only AS (SELECT {cols} FROM {shadow} EXCEPT ALL SELECT {cols} FROM {prod}), "
                 "prod_only AS (SELECT {cols} FROM {prod} EXCEPT ALL SELECT {cols} FROM {shadow}), "
                 "diff_rows AS (SELECT * FROM shadow_only UNION ALL SELECT * FROM prod_only) "
-                "SELECT DISTINCT CAST(d.{key} AS TEXT) FROM diff_rows d "
+                "SELECT DISTINCT CAST(d.{pkey} AS TEXT) FROM diff_rows d "
                 "WHERE EXISTS (SELECT 1 FROM {prod} p WHERE {join_p}) "
                 "AND EXISTS (SELECT 1 FROM {shadow} s WHERE {join_s}) "
                 "ORDER BY 1"
             )
-            native_p = sql.SQL("d.{key} IS NOT DISTINCT FROM p.{key}").format(key=key_ident)
-            native_s = sql.SQL("d.{key} IS NOT DISTINCT FROM s.{key}").format(key=key_ident)
+            native_p = sql.SQL("d.{pkey} IS NOT DISTINCT FROM p.{pkey}").format(pkey=prod_key_ident)
+            native_s = sql.SQL("d.{pkey} IS NOT DISTINCT FROM s.{skey}").format(
+                pkey=prod_key_ident,
+                skey=shadow_key_ident,
+            )
             text_p = sql.SQL(
-                "CAST(d.{key} AS TEXT) IS NOT DISTINCT FROM CAST(p.{key} AS TEXT)"
-            ).format(key=key_ident)
+                "CAST(d.{pkey} AS TEXT) IS NOT DISTINCT FROM CAST(p.{pkey} AS TEXT)"
+            ).format(pkey=prod_key_ident)
             text_s = sql.SQL(
-                "CAST(d.{key} AS TEXT) IS NOT DISTINCT FROM CAST(s.{key} AS TEXT)"
-            ).format(key=key_ident)
+                "CAST(d.{pkey} AS TEXT) IS NOT DISTINCT FROM CAST(s.{skey} AS TEXT)"
+            ).format(pkey=prod_key_ident, skey=shadow_key_ident)
             changed_rows = _execute_with_text_fallback(
                 con,
                 cur,
@@ -443,7 +611,7 @@ def compare_postgres_relations(
                     cols=raw_cols,
                     shadow=shadow_ref,
                     prod=prod_ref,
-                    key=key_ident,
+                    pkey=prod_key_ident,
                     join_p=native_p,
                     join_s=native_s,
                 ),
@@ -451,7 +619,7 @@ def compare_postgres_relations(
                     cols=text_cols,
                     shadow=shadow_ref,
                     prod=prod_ref,
-                    key=key_ident,
+                    pkey=prod_key_ident,
                     join_p=text_p,
                     join_s=text_s,
                 ),
@@ -463,7 +631,7 @@ def compare_postgres_relations(
     )
     return DataDiffSummary(
         table_name=table_name,
-        key_column=key_column,
+        key_column=prod_key,
         prod_row_count=prod_count,
         shadow_row_count=shadow_count,
         added_keys=added_keys,
@@ -480,13 +648,19 @@ class PostgresAdapter(StorageAdapter):
         self,
         dsn: str | None = None,
         *,
-        prod_schema: str = "public",
+        prod_schema: str | None = None,
         statement_timeout_ms: int = 30_000,
         project: ResolvedProject | None = None,
         connect_fn: Callable[[str], Any] | None = None,
     ) -> None:
         self._dsn = dsn.strip() if isinstance(dsn, str) and dsn.strip() else None
-        self.prod_schema = prod_schema.strip() or "public"
+        cleaned_schema = (
+            prod_schema.strip()
+            if isinstance(prod_schema, str) and prod_schema.strip()
+            else None
+        )
+        self._explicit_prod_schema = cleaned_schema
+        self.prod_schema = cleaned_schema or "public"
         self.statement_timeout_ms = max(1, int(statement_timeout_ms))
         self._project = project
         self._connect_fn = connect_fn or psycopg.connect
@@ -509,7 +683,7 @@ class PostgresAdapter(StorageAdapter):
             except ValueError:
                 return cls(
                     dsn=dsn,
-                    prod_schema=prod_schema or "public",
+                    prod_schema=prod_schema,
                     statement_timeout_ms=statement_timeout_ms,
                     project=project,
                     connect_fn=connect_fn,
@@ -528,7 +702,9 @@ class PostgresAdapter(StorageAdapter):
         if self._dsn:
             return self._dsn, self.prod_schema
         if self._project is not None:
-            info = resolve_postgres_connection(self._project, prod_schema=self.prod_schema)
+            info = resolve_postgres_connection(
+                self._project, prod_schema=self._explicit_prod_schema
+            )
             self._dsn = info.dsn
             self.prod_schema = info.prod_schema
             return info.dsn, info.prod_schema
@@ -622,35 +798,36 @@ class PostgresAdapter(StorageAdapter):
 
 def _is_protected_or_prod_schema(schema_name: str, prod_schema: str) -> bool:
     lowered = schema_name.strip().lower()
+    prod_lower = prod_schema.strip().lower()
     return (
         not lowered
         or lowered in _PG_PROTECTED_SCHEMAS
-        or lowered == prod_schema.strip().lower()
+        or lowered == prod_lower
+        or (bool(prod_lower) and lowered.startswith(f"{prod_lower}_"))
         or lowered.startswith("pg_")
     )
 
 
-def _clone_schema_relations(cur: Any, src_schema: str, dst_schema: str) -> list[str]:
-    cur.execute(
-        """
-        SELECT table_name
-        FROM information_schema.tables
-        WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
-        ORDER BY CASE WHEN table_type = 'BASE TABLE' THEN 0 ELSE 1 END, table_name
-        """,
-        (src_schema,),
-    )
-    relations = [str(row[0]) for row in cur.fetchall()]
+def _clone_schema_relations(
+    cur: Any, src_schema: str, dst_schema: str
+) -> tuple[list[str], list[str]]:
+    relations = _list_postgres_relations(cur, src_schema)
     cloned: list[str] = []
-    for rel_name in relations:
-        cur.execute(
-            sql.SQL("CREATE TABLE {} AS SELECT * FROM {}").format(
-                sql.Identifier(dst_schema, rel_name),
-                sql.Identifier(src_schema, rel_name),
+    skipped_broken_views: list[str] = []
+    for rel_name, rel_kind in relations:
+        try:
+            cur.execute(
+                sql.SQL("CREATE TABLE {} AS SELECT * FROM {}").format(
+                    sql.Identifier(dst_schema, rel_name),
+                    sql.Identifier(src_schema, rel_name),
+                )
             )
-        )
-        cloned.append(rel_name)
-    return cloned
+            cloned.append(rel_name)
+        except psycopg.Error:
+            if rel_kind != "v":
+                raise
+            skipped_broken_views.append(rel_name)
+    return cloned, skipped_broken_views
 
 
 def _collect_dbt_child_schemas(target_dir: Path, shadow_schema: str) -> list[str]:
@@ -672,11 +849,58 @@ def _collect_dbt_child_schemas(target_dir: Path, shadow_schema: str) -> list[str
     for node in nodes.values():
         if not isinstance(node, dict):
             continue
-        schema_name = str(node.get("schema") or "").strip()
-        if schema_name.startswith(prefix) and schema_name not in seen:
-            seen.add(schema_name)
-            found.append(schema_name)
+        raw_schema = str(node.get("schema") or "").strip()
+        if raw_schema.startswith(prefix):
+            schema_name = raw_schema[:_PG_MAX_IDENT_LEN]
+            if schema_name not in seen:
+                seen.add(schema_name)
+                found.append(schema_name)
     return found
+
+
+def _validate_dbt_manifest_isolation(
+    target_dir: Path,
+    shadow_schema: str,
+    prod_schema: str,
+) -> list[str]:
+    manifest_path = target_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return []
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    nodes = payload.get("nodes")
+    if not isinstance(nodes, dict):
+        return []
+
+    shadow_lower = shadow_schema.lower()
+    shadow_prefix = f"{shadow_lower}_"
+    violations: list[str] = []
+    for node_id, node in sorted(nodes.items()):
+        if not isinstance(node, dict):
+            continue
+        if node.get("resource_type") not in {"model", "seed", "snapshot"}:
+            continue
+        cfg = node.get("config")
+        if isinstance(cfg, dict):
+            if cfg.get("enabled") is False:
+                continue
+            if str(cfg.get("materialized") or "").strip().lower() == "ephemeral":
+                continue
+        compiled_schema = str(node.get("schema") or "").strip()
+        compiled_lower = compiled_schema.lower()
+        inside_shadow = compiled_lower == shadow_lower or compiled_lower.startswith(shadow_prefix)
+        if not inside_shadow or _is_protected_or_prod_schema(compiled_schema, prod_schema):
+            label = str(node.get("name") or node_id)
+            violations.append(
+                f"Shadow isolation violation: dbt {node.get('resource_type')} {label!r} "
+                f"targets non-shadow schema {compiled_schema!r} "
+                f"(expected {shadow_schema!r} or '{shadow_schema}_*')."
+            )
+    return violations
 
 
 class PostgresShadowBackend:
@@ -756,18 +980,39 @@ class PostgresShadowBackend:
         shadow_root.mkdir(parents=True, exist_ok=True)
 
         cloned_relations: list[str] = []
-        cloned_schema_pairs: list[list[str]] = [[info.prod_schema, shadow_schema]]
+        skipped_broken_views: list[str] = []
+        cloned_schema_pairs: list[list[str]] = []
         child_schemas: list[str] = []
         created_schemas: list[str] = []
         shadow_prefix_clean = (
             _PG_IDENT_SANITIZE_RE.sub("_", self.schema_prefix.strip().lower()).strip("_")
             or "shadow"
         ) + "_"
+        resolved_prod_schema = info.prod_schema
 
         con = self._connect_fn(info.dsn)
         try:
             con.autocommit = True
             with con.cursor() as cur:
+                cur.execute(
+                    "SELECT nspname FROM pg_namespace WHERE nspname = %s LIMIT 1",
+                    (info.prod_schema,),
+                )
+                if cur.fetchone() is None:
+                    cur.execute(
+                        "SELECT nspname FROM pg_namespace WHERE LOWER(nspname) = LOWER(%s) LIMIT 1",
+                        (info.prod_schema,),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        resolved_prod_schema = str(row[0])
+
+                if _is_protected_or_prod_schema(shadow_schema, resolved_prod_schema):
+                    raise ValueError(
+                        "Refusing to provision protected or production schema as shadow: "
+                        f"{shadow_schema!r}"
+                    )
+
                 try:
                     cur.execute(
                         sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
@@ -776,21 +1021,10 @@ class PostgresShadowBackend:
                     )
                     cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(shadow_schema)))
                     created_schemas.append(shadow_schema)
-                    cloned_relations = _clone_schema_relations(cur, info.prod_schema, shadow_schema)
-
-                    resolved_prod_schema = info.prod_schema
-                    cur.execute(
-                        "SELECT nspname FROM pg_namespace WHERE nspname = %s LIMIT 1",
-                        (info.prod_schema,),
+                    cloned_relations, skipped_broken_views = _clone_schema_relations(
+                        cur, resolved_prod_schema, shadow_schema
                     )
-                    if cur.fetchone() is None:
-                        cur.execute(
-                            "SELECT nspname FROM pg_namespace WHERE LOWER(nspname) = LOWER(%s) LIMIT 1",
-                            (info.prod_schema,),
-                        )
-                        row = cur.fetchone()
-                        if row and row[0]:
-                            resolved_prod_schema = str(row[0])
+                    cloned_schema_pairs.append([resolved_prod_schema, shadow_schema])
 
                     prod_child_prefix = f"{resolved_prod_schema}_"
                     cur.execute(
@@ -814,11 +1048,11 @@ class PostgresShadowBackend:
                         suffix = prod_child[len(prod_child_prefix) :]
                         if not suffix:
                             continue
-                        shadow_child = f"{shadow_schema}_{suffix}"
+                        shadow_child = f"{shadow_schema}_{suffix}"[:_PG_MAX_IDENT_LEN]
                         if (
-                            _is_protected_or_prod_schema(shadow_child, info.prod_schema)
+                            _is_protected_or_prod_schema(shadow_child, resolved_prod_schema)
                             or shadow_child.lower() == lower_child
-                            or len(shadow_child) > _PG_MAX_IDENT_LEN
+                            or shadow_child.lower() in {s.lower() for s in created_schemas}
                         ):
                             continue
                         cur.execute(
@@ -830,12 +1064,15 @@ class PostgresShadowBackend:
                             sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(shadow_child))
                         )
                         created_schemas.append(shadow_child)
-                        _clone_schema_relations(cur, prod_child, shadow_child)
+                        _child_cloned, child_skipped = _clone_schema_relations(
+                            cur, prod_child, shadow_child
+                        )
+                        skipped_broken_views.extend(child_skipped)
                         cloned_schema_pairs.append([prod_child, shadow_child])
                         child_schemas.append(shadow_child)
                 except Exception:
                     for schema_name in reversed(created_schemas):
-                        if not _is_protected_or_prod_schema(schema_name, info.prod_schema):
+                        if not _is_protected_or_prod_schema(schema_name, resolved_prod_schema):
                             cur.execute(
                                 sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
                                     sql.Identifier(schema_name)
@@ -846,13 +1083,15 @@ class PostgresShadowBackend:
             con.close()
 
         metadata: dict[str, Any] = {
-            "prod_schema": info.prod_schema,
+            "prod_schema": resolved_prod_schema,
             "cloned_relations": cloned_relations,
             "cloned_schema_pairs": cloned_schema_pairs,
             **_sanitize_dsn_metadata(info.dsn),
         }
         if child_schemas:
             metadata["child_schemas"] = child_schemas
+        if skipped_broken_views:
+            metadata["skipped_broken_views"] = skipped_broken_views
 
         return ShadowContext(
             run_id=run_id,
@@ -872,7 +1111,8 @@ class PostgresShadowBackend:
         assert ctx.shadow_schema is not None
         dbt_cfg = _read_dbt_project_yml(dbt_dir, ctx.worktree_dir)
         profile_name = str(dbt_cfg.get("profile") or info.profile_name or "default").strip() or "default"
-        target_name = info.target_name or "dev"
+        # Always force a non-prod target name so prod-gated generate_schema_name macros stay isolated.
+        target_name = "shadow"
 
         profiles_dir = ctx.shadow_root / "_dbt_profiles"
         profiles_dir.mkdir(parents=True, exist_ok=True)
@@ -905,6 +1145,7 @@ class PostgresShadowBackend:
                 failure_reasons=["PostgresShadowBackend context is missing shadow_schema."]
             )
         info = self._connection_info()
+        prod_schema = str(ctx.metadata.get("prod_schema") or info.prod_schema)
         _rel, resolved_dbt_dir = resolve_dbt_subdir(ctx.worktree_dir, self._effective_dbt_rel())
         profiles_dir = self._write_shadow_profiles_yml(ctx, resolved_dbt_dir, info)
         target_dir = ctx.shadow_root / "_dbt_target"
@@ -914,6 +1155,33 @@ class PostgresShadowBackend:
 
         shadow_schema = ctx.shadow_schema
         try:
+            if (
+                self._custom_dbt_executor is None
+                and (resolved_dbt_dir / "dbt_project.yml").is_file()
+            ):
+                parse_proc = self._run_dbt_cli(
+                    resolved_dbt_dir,
+                    profiles_dir,
+                    shadow_schema,
+                    ["parse"],
+                    target_dir=target_dir,
+                    log_dir=log_dir,
+                )
+                if parse_proc.returncode == 0:
+                    violations = _validate_dbt_manifest_isolation(
+                        target_dir, shadow_schema, prod_schema
+                    )
+                    if violations:
+                        return ShadowExecutionResult(
+                            spark_runs=[],
+                            silver_overrides=dict(ctx.silver_overrides),
+                            dbt_run_ok=False,
+                            dbt_test_ok=False,
+                            dbt_stdout=parse_proc.stdout,
+                            dbt_stderr=parse_proc.stderr,
+                            failure_reasons=violations,
+                        )
+
             outcome = run_dbt_subset_commands(
                 code_workspace=ctx.worktree_dir,
                 changed_files=changed_files,
@@ -986,29 +1254,6 @@ class PostgresShadowBackend:
             return []
         info = self._connection_info()
         prod_schema = str(ctx.metadata.get("prod_schema") or info.prod_schema)
-        schema_pairs: list[tuple[str, str]] = []
-        seen_pairs: set[tuple[str, str]] = set()
-
-        def _add_pair(p_schema: str, s_schema: str) -> None:
-            key = (p_schema, s_schema)
-            if p_schema and s_schema and key not in seen_pairs:
-                seen_pairs.add(key)
-                schema_pairs.append(key)
-
-        _add_pair(prod_schema, ctx.shadow_schema)
-        for pair in ctx.metadata.get("cloned_schema_pairs") or []:
-            if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                _add_pair(str(pair[0]), str(pair[1]))
-        child_prefix = f"{ctx.shadow_schema}_"
-        for s_child in [
-            *(str(item) for item in (ctx.metadata.get("child_schemas") or []) if item),
-            *_collect_dbt_child_schemas(ctx.shadow_root / "_dbt_target", ctx.shadow_schema),
-        ]:
-            if s_child.startswith(child_prefix):
-                suffix = s_child[len(child_prefix) :]
-                if suffix:
-                    _add_pair(f"{prod_schema}_{suffix}", s_child)
-
         adapter = PostgresAdapter(
             info.dsn,
             prod_schema=prod_schema,
@@ -1019,27 +1264,91 @@ class PostgresShadowBackend:
         try:
             diffs: list[DataDiffSummary] = []
             mart_targets = discover_mart_diff_targets(self.lineage_adapter)
-            with con.cursor() as cur:
-                for pair_prod_schema, pair_shadow_schema in schema_pairs:
-                    cur.execute(
-                        """
-                        SELECT table_name
-                        FROM information_schema.tables
-                        WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
-                        """,
-                        (pair_prod_schema,),
-                    )
-                    prod_tables_ci = {str(r[0]).lower(): str(r[0]) for r in cur.fetchall()}
+            all_nodes_fn = getattr(self.lineage_adapter, "all_nodes", None) if self.lineage_adapter else None
+            all_nodes = all_nodes_fn() if callable(all_nodes_fn) else {}
+            if not isinstance(all_nodes, dict):
+                all_nodes = {}
+            all_mart_names = [
+                node.name
+                for node in all_nodes.values()
+                if getattr(node, "engine", None) == "dbt" and getattr(node, "layer", None) == "mart"
+            ]
 
-                    cur.execute(
-                        """
-                        SELECT table_name
-                        FROM information_schema.tables
-                        WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW')
-                        """,
-                        (pair_shadow_schema,),
+            with con.cursor() as cur:
+                cur.execute(
+                    "SELECT nspname FROM pg_namespace WHERE LOWER(nspname) = LOWER(%s) LIMIT 1",
+                    (prod_schema,),
+                )
+                row = cur.fetchone()
+                if row and row[0]:
+                    prod_schema = str(row[0])
+
+                schema_pairs: list[tuple[str, str]] = []
+                seen_pairs: set[tuple[str, str]] = set()
+
+                def _add_pair(p_schema: str, s_schema: str) -> None:
+                    key = (p_schema, s_schema)
+                    if p_schema and s_schema and key not in seen_pairs:
+                        seen_pairs.add(key)
+                        schema_pairs.append(key)
+
+                _add_pair(prod_schema, ctx.shadow_schema)
+                for pair in ctx.metadata.get("cloned_schema_pairs") or []:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        _add_pair(str(pair[0]), str(pair[1]))
+                child_prefix = f"{ctx.shadow_schema}_"
+                manifest_raw_children: list[str] = []
+                manifest_file = ctx.shadow_root / "_dbt_target" / "manifest.json"
+                if manifest_file.is_file():
+                    try:
+                        m_payload = json.loads(manifest_file.read_text(encoding="utf-8"))
+                        for m_node in (m_payload.get("nodes") or {}).values():
+                            if isinstance(m_node, dict):
+                                m_sch = str(m_node.get("schema") or "").strip()
+                                if m_sch.startswith(child_prefix):
+                                    manifest_raw_children.append(m_sch)
+                    except (OSError, json.JSONDecodeError):
+                        pass
+
+                for s_child_raw in list(
+                    dict.fromkeys(
+                        [
+                            *(str(item) for item in (ctx.metadata.get("child_schemas") or []) if item),
+                            *manifest_raw_children,
+                        ]
                     )
-                    shadow_tables_ci = {str(r[0]).lower(): str(r[0]) for r in cur.fetchall()}
+                ):
+                    if not s_child_raw.startswith(child_prefix):
+                        continue
+                    suffix = s_child_raw[len(child_prefix) :]
+                    if not suffix:
+                        continue
+                    s_child_norm = s_child_raw[:_PG_MAX_IDENT_LEN]
+                    prefixed_prod = f"{prod_schema}_{suffix}"[:_PG_MAX_IDENT_LEN]
+                    _add_pair(prefixed_prod, s_child_norm)
+                    bare_prod = suffix[:_PG_MAX_IDENT_LEN]
+                    if (
+                        bare_prod.lower() != prod_schema.lower()
+                        and not _is_protected_or_prod_schema(bare_prod, prod_schema)
+                        and not bare_prod.lower().startswith("shadow_")
+                    ):
+                        cur.execute(
+                            "SELECT nspname FROM pg_namespace WHERE LOWER(nspname) = LOWER(%s) LIMIT 1",
+                            (bare_prod,),
+                        )
+                        bare_row = cur.fetchone()
+                        if bare_row and bare_row[0]:
+                            _add_pair(str(bare_row[0]), s_child_norm)
+
+                for pair_prod_schema, pair_shadow_schema in schema_pairs:
+                    prod_tables_ci = {
+                        rel_name.lower(): rel_name
+                        for rel_name, _kind in _list_postgres_relations(cur, pair_prod_schema)
+                    }
+                    shadow_tables_ci = {
+                        rel_name.lower(): rel_name
+                        for rel_name, _kind in _list_postgres_relations(cur, pair_shadow_schema)
+                    }
 
                     shared_ci = {
                         k: v for k, v in prod_tables_ci.items() if k in shadow_tables_ci
@@ -1057,6 +1366,23 @@ class PostgresShadowBackend:
                         for tbl, key_col in targets
                         if tbl.lower() in shared_ci
                     ]
+                    covered_ci = {tbl.lower() for tbl, _key_col in filtered_targets}
+
+                    if all_mart_names:
+                        extra_pairs = match_materialized_targets(
+                            [(name, "__infer__") for name in sorted(set(all_mart_names))],
+                            shared_ci,
+                            self.lineage_adapter,
+                        )
+                        for resolved_tbl, _placeholder in extra_pairs:
+                            if resolved_tbl.lower() in shared_ci and resolved_tbl.lower() not in covered_ci:
+                                inferred_key = self._infer_shared_table_key(
+                                    cur, pair_prod_schema, shared_ci[resolved_tbl.lower()]
+                                )
+                                if inferred_key:
+                                    filtered_targets.append((shared_ci[resolved_tbl.lower()], inferred_key))
+                                    covered_ci.add(resolved_tbl.lower())
+
                     if not filtered_targets:
                         for _lower_name, tbl_name in sorted(shared_ci.items()):
                             inferred_key = self._infer_shared_table_key(
