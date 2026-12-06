@@ -686,7 +686,11 @@ def assemble_run_runtime(
     )
 
     pre_hooks: list[PreToolUseHook] = [
-        PolicyRbacHook(policies=policies, workspace_dir=tool_workspace),
+        PolicyRbacHook(
+            policies=policies,
+            workspace_dir=tool_workspace,
+            dialect=sql_guard_dialect,
+        ),
         SqlGuardHook(
             policies=policies,
             workspace_dir=tool_workspace,

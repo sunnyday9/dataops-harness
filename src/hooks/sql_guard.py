@@ -103,6 +103,11 @@ _ALWAYS_BLOCKED_FILE_FUNCS = frozenset(
         "lo_unlink",
         "pg_rotate_logfile",
         "pg_switch_wal",
+        "pg_config",
+        "pg_notify",
+        "pg_sleep",
+        "pg_sleep_for",
+        "pg_sleep_until",
         "cursor_to_xml",
         "query_to_xml_and_xmlschema",
         "reflect",
@@ -131,8 +136,29 @@ _ALWAYS_BLOCKED_FILE_FUNCS = frozenset(
     }
 )
 
-_BLOCKED_FUNC_PREFIXES = ("pragma_", "duckdb_", "pg_ls_", "pg_file_", "dblink_")
+_BLOCKED_FUNC_PREFIXES = (
+    "pragma_",
+    "duckdb_",
+    "pg_ls_",
+    "pg_file_",
+    "dblink_",
+    "pg_advisory_",
+    "pg_try_advisory_",
+)
 _BLOCKED_FUNC_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
+_BLOCKED_SYSTEM_TABLES = frozenset(
+    {
+        "pg_settings",
+        "pg_file_settings",
+        "pg_hba_file_rules",
+        "pg_stat_activity",
+        "pg_stat_ssl",
+        "pg_stat_gssapi",
+        "pg_config",
+        "pg_shadow",
+        "pg_authid",
+    }
+)
 
 
 def is_blocked_escape_func(name: str) -> bool:
@@ -687,6 +713,8 @@ class SqlGuardHook(PreToolUseHook):
             if isinstance(node, exp.Table):
                 is_literal_path = isinstance(node.this, exp.Literal) and node.this.is_string
                 raw_name = node.name or ""
+                if raw_name.lower() in _BLOCKED_SYSTEM_TABLES:
+                    return f"Access to sensitive system view/table {raw_name!r} is blocked."
                 looks_like_path = "/" in raw_name or "\\" in raw_name or "://" in raw_name
                 is_format_table = (
                     (node.db or "").lower() in _SPARK_FILE_FORMATS
@@ -715,19 +743,28 @@ class SqlGuardHook(PreToolUseHook):
         max_limit = self.policies.sql_guard.max_limit
         for limit_node in [*stmt.find_all(exp.Limit), *stmt.find_all(exp.Fetch)]:
             limit_options = limit_node.args.get("limit_options")
-            if limit_options is not None and limit_options.args.get("percent"):
+            if limit_node.args.get("percent") or (
+                limit_options is not None and limit_options.args.get("percent")
+            ):
                 return f"PERCENT row limits are forbidden; use explicit LIMIT <= {max_limit}."
+            if limit_node.args.get("with_ties") or (
+                limit_options is not None and limit_options.args.get("with_ties")
+            ):
+                return f"WITH TIES row limits are forbidden; use explicit LIMIT <= {max_limit}."
             expr = (
                 limit_node.args.get("count")
                 if isinstance(limit_node, exp.Fetch)
                 else limit_node.expression
             )
-            if not isinstance(expr, exp.Literal) or expr.is_string:
-                return f"Explicit LIMIT must be an integer <= {max_limit}."
-            try:
-                value = int(expr.this)
-            except ValueError:
-                return f"Invalid LIMIT value: {expr.this!r}"
+            if expr is None and isinstance(limit_node, exp.Fetch):
+                value = 1
+            else:
+                if not isinstance(expr, exp.Literal) or expr.is_string:
+                    return f"Explicit LIMIT must be an integer <= {max_limit}."
+                try:
+                    value = int(expr.this)
+                except ValueError:
+                    return f"Invalid LIMIT value: {expr.this!r}"
             if value < 0 or value > max_limit:
                 return f"LIMIT {value} exceeds maximum allowed limit ({max_limit})."
         return None
