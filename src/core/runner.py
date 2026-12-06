@@ -16,7 +16,7 @@ from src.adapters.alert_ingestion import (
     ingest_openlineage_alerts,
     ingest_text_alert,
 )
-from src.adapters.base import LakehousePaths
+from src.adapters.base import LakehousePaths, StorageAdapter
 from src.adapters.duckdb_adapter import DuckDBAdapter
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import (
@@ -26,6 +26,7 @@ from src.adapters.model_adapter import (
     build_model_adapter,
     load_model_configs,
 )
+from src.adapters.postgres_adapter import PostgresAdapter
 from src.core.aggregator import _SEVERITY_RANK, AggregatedIncident, RawAlert
 from src.core.context import (
     CheckpointStore,
@@ -632,7 +633,15 @@ def assemble_run_runtime(
     static_prompt = build_static_system_prompt(resolved_skills_dir)
 
     paths = LakehousePaths.from_project(project)
-    duckdb_adapter = DuckDBAdapter(paths)
+    use_postgres = project.manifest.shadow.backend == "postgres" or (
+        project.manifest.shadow.backend is None and project.sql_dialect == "postgres"
+    )
+    storage_adapter: StorageAdapter = (
+        PostgresAdapter.from_project(project, lazy=True)
+        if use_postgres
+        else DuckDBAdapter(paths)
+    )
+    sql_guard_dialect = "postgres" if use_postgres else None
 
     worktree_dir: Path | None = None
     stop_hooks: list[StopHook] = []
@@ -671,7 +680,7 @@ def assemble_run_runtime(
         workspace_dir=tool_workspace,
         skills_dir=resolved_skills_dir,
         lineage_adapter=lineage,
-        duckdb_adapter=duckdb_adapter,
+        storage_adapter=storage_adapter,
         lakehouse_paths=paths,
     )
 
@@ -680,6 +689,7 @@ def assemble_run_runtime(
         SqlGuardHook(
             policies=policies,
             workspace_dir=tool_workspace,
+            dialect=sql_guard_dialect,
             lakehouse_dir=paths.raw_dir.parent,
         ),
     ]

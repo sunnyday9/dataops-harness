@@ -23,6 +23,7 @@ from src.adapters.shadow_backend import (
     CompositeShadowBackend,
     DuckDBShadowBackend,
     NoOpShadowBackend,
+    PostgresShadowBackend,
     ShadowBackend,
     ShadowContext,
     ShadowExecutionResult,
@@ -651,9 +652,39 @@ def test_shadow_backend_registry_factory_and_promotion_decoupling(tmp_path: Path
 
     pg_repo = tmp_path / "pg_repo"
     pg_repo.mkdir()
-    (pg_repo / "dataops-harness.yaml").write_text("version: 1\nshadow:\n  backend: postgres\n", encoding="utf-8")
-    with pytest.raises(NotImplementedError, match="postgres"):
-        create_shadow_backend(discover_project(pg_repo))
+    (pg_repo / "dataops-harness.yaml").write_text(
+        "version: 1\nshadow:\n  backend: postgres\n",
+        encoding="utf-8",
+    )
+    pg_backend = create_shadow_backend(discover_project(pg_repo))
+    assert isinstance(pg_backend, PostgresShadowBackend)
+    assert pg_backend.backend_name == "postgres"
+
+    auto_pg_repo = tmp_path / "auto_pg_repo"
+    auto_pg_repo.mkdir()
+    (auto_pg_repo / "dbt_project.yml").write_text(
+        "name: auto_pg\nprofile: auto_pg_prof\n",
+        encoding="utf-8",
+    )
+    (auto_pg_repo / "profiles.yml").write_text(
+        "auto_pg_prof:\n  target: dev\n  outputs:\n    dev:\n      type: postgres\n",
+        encoding="utf-8",
+    )
+    auto_pg_backend = create_shadow_backend(discover_project(auto_pg_repo))
+    assert isinstance(auto_pg_backend, PostgresShadowBackend)
+
+    snowflake_repo = tmp_path / "snowflake_repo"
+    snowflake_repo.mkdir()
+    (snowflake_repo / "dbt_project.yml").write_text(
+        "name: sf_proj\nprofile: sf_prof\n",
+        encoding="utf-8",
+    )
+    (snowflake_repo / "profiles.yml").write_text(
+        "sf_prof:\n  target: dev\n  outputs:\n    dev:\n      type: snowflake\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(NotImplementedError, match="snowflake"):
+        create_shadow_backend(discover_project(snowflake_repo))
 
     dual_repo = tmp_path / "dual_repo"
     (dual_repo / "spark_jobs").mkdir(parents=True)

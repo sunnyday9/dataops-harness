@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 import duckdb
+import psycopg
 
 from src.adapters.base import LakehousePaths, LineageAdapterBase, StorageAdapter
 from src.adapters.model_adapter import ToolDefinition
+from src.adapters.postgres_adapter import PostgresAdapter
 from src.adapters.spark_adapter import discover_java_home
 from src.core.context import ToolCall, ToolResult
 from src.core.worktree import extract_raw_patch_paths
@@ -163,11 +165,15 @@ class ToolRegistry:
         lineage_adapter: LineageAdapterBase | None = None,
         duckdb_adapter: StorageAdapter | None = None,
         lakehouse_paths: LakehousePaths | None = None,
+        *,
+        storage_adapter: StorageAdapter | None = None,
     ) -> None:
         self.workspace_dir = workspace_dir.resolve()
         self.skills_dir = skills_dir.resolve() if skills_dir else None
         self.lineage_adapter = lineage_adapter
-        self.duckdb_adapter = duckdb_adapter
+        resolved_storage = storage_adapter if storage_adapter is not None else duckdb_adapter
+        self.storage_adapter = resolved_storage
+        self.duckdb_adapter = resolved_storage
         self.lakehouse_paths = lakehouse_paths
 
     def definitions(self) -> list[ToolDefinition]:
@@ -393,16 +399,32 @@ class ToolRegistry:
 
     def _tool_run_sql_readonly(self, args: dict[str, Any]) -> ToolResult:
         sql = str(args.get("sql") or "")
-        engine = str(args.get("engine") or "duckdb")
+        engine = str(args.get("engine") or "duckdb").strip().lower()
         if engine == "duckdb":
-            if self.duckdb_adapter is None:
+            adapter = self.storage_adapter
+            if adapter is None:
                 return ToolResult(
                     tool_call_id="",
                     name="run_sql_readonly",
                     output="DuckDBAdapter is not configured.",
                     is_error=True,
                 )
-            res = self.duckdb_adapter.execute_readonly(sql)
+            res = adapter.execute_readonly(sql)
+            return ToolResult(
+                tool_call_id="",
+                name="run_sql_readonly",
+                output=res.model_dump_json(indent=2),
+            )
+        if engine == "postgres":
+            adapter = self.storage_adapter
+            if not isinstance(adapter, PostgresAdapter):
+                return ToolResult(
+                    tool_call_id="",
+                    name="run_sql_readonly",
+                    output="PostgresAdapter is not configured.",
+                    is_error=True,
+                )
+            res = adapter.execute_readonly(sql)
             return ToolResult(
                 tool_call_id="",
                 name="run_sql_readonly",
@@ -665,6 +687,7 @@ class ToolRegistry:
             re.error,
             subprocess.SubprocessError,
             duckdb.Error,
+            psycopg.Error,
             RuntimeError,
         ) as exc:
             return ToolResult(
