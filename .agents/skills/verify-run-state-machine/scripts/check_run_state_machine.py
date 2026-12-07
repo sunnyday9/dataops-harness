@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -1160,6 +1161,78 @@ def run_live_code_conformance() -> dict[str, Any]:
                     f"TerminalStatesAbsorbing violated: HarnessLoop.resume() allowed continuing "
                     f"terminal status {term_status!r}."
                 )
+
+            # Subcheck 5b: Concurrent approve() and reject() serialize atomically via run_hitl_lock.
+            ws_race = _init_mini_git_workspace(tmp / "ws_race")
+            race_pre_sha = _head_sha(ws_race)
+            wt_race, _, _ = _prepare_awaiting_approval_run(
+                ws_race,
+                runs_dir,
+                "formal-race",
+                "dbt_project/models/marts/fct_daily_gmv.sql",
+                incident_id="INC-RACE",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_race"),
+            )
+            race_svc = PromotionService(
+                ws_race,
+                runs_dir,
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_race_exec"),
+                dbt_executor=_ok_dbt,
+            )
+            barrier = threading.Barrier(2, timeout=5.0)
+            outcomes: dict[str, str] = {}
+            outcome_lock = threading.Lock()
+
+            def _run_approve() -> None:
+                barrier.wait()
+                try:
+                    race_svc.approve("formal-race")
+                    res_tag = "ok"
+                except ValueError:
+                    res_tag = "rejected"
+                with outcome_lock:
+                    outcomes["approve"] = res_tag
+
+            def _run_reject() -> None:
+                barrier.wait()
+                try:
+                    race_svc.reject("formal-race", "Concurrent formal check rejection")
+                    res_tag = "ok"
+                except ValueError:
+                    res_tag = "rejected"
+                with outcome_lock:
+                    outcomes["reject"] = res_tag
+
+            t_app = threading.Thread(target=_run_approve)
+            t_rej = threading.Thread(target=_run_reject)
+            t_app.start()
+            t_rej.start()
+            t_app.join(timeout=30.0)
+            t_rej.join(timeout=30.0)
+            assert not t_app.is_alive() and not t_rej.is_alive(), (
+                "Concurrent approve/reject threads timed out."
+            )
+            race_store = CheckpointStore(runs_dir, "formal-race")
+            final_race_state = race_store.load_latest()
+            race_events = [e.get("event_type") for e in race_store.read_events()]
+            if outcomes.get("approve") == "ok":
+                assert outcomes.get("reject") == "rejected", (
+                    f"Concurrent reject succeeded alongside approve: {outcomes}"
+                )
+                assert final_race_state.status == "RESOLVED"
+                assert _head_sha(ws_race) != race_pre_sha
+                assert "hitl_rejected" not in race_events
+            else:
+                assert outcomes == {"approve": "rejected", "reject": "ok"}, (
+                    f"Concurrent approve/reject produced invalid outcome set: {outcomes}"
+                )
+                assert final_race_state.status == "RUNNING"
+                assert final_race_state.rejection_count == 1
+                assert _head_sha(ws_race) == race_pre_sha
+                assert "run_promoted" not in race_events
+            RunWorktreeManager.cleanup(ws_race, wt_race)
 
         _run_named_check("terminal_resolved_absorbing", checks, _check_terminal_states_absorbing)
 
