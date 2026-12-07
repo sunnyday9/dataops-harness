@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -34,6 +33,7 @@ from src.adapters.model_adapter import (
     FakeReplayModelAdapter,
     ModelAdapter,
     PricingConfig,
+    RequestPacer,
     TurnRequest,
     TurnResponse,
     build_model_adapter,
@@ -331,50 +331,11 @@ class _ArmToolRegistry(ToolRegistry):
         return super().execute(tool_call)
 
 
-class RequestPacer:
-    """Thread-safe inter-request pacer enforcing a minimum interval across model calls."""
-
-    def __init__(
-        self,
-        min_interval_seconds: float,
-        *,
-        clock: Callable[[], float] = time.monotonic,
-        sleep_fn: Callable[[float], None] = time.sleep,
-    ) -> None:
-        if not math.isfinite(min_interval_seconds) or min_interval_seconds < 0.0:
-            raise ValueError(
-                f"min_interval_seconds must be a finite non-negative number, got {min_interval_seconds!r}."
-            )
-        self.min_interval_seconds = float(min_interval_seconds)
-        self._clock = clock
-        self._sleep_fn = sleep_fn
-        self._lock = threading.Lock()
-        self._last_request_at: float | None = None
-        self.requests_paced = 0
-        self.total_wait_seconds = 0.0
-
-    def wait_before_request(self) -> float:
-        """Wait if needed so successive outbound calls maintain `min_interval_seconds`."""
-        with self._lock:
-            now = self._clock()
-            waited = 0.0
-            if self._last_request_at is not None and self.min_interval_seconds > 0.0:
-                remaining = self.min_interval_seconds - (now - self._last_request_at)
-                if remaining > 0.0:
-                    self._sleep_fn(remaining)
-                    waited = remaining
-                    now = self._clock()
-            self._last_request_at = now
-            self.requests_paced += 1
-            self.total_wait_seconds += waited
-            return waited
-
-
 class _RatePacedModelAdapter(ModelAdapter):
     """Adapter wrapper enforcing a shared RequestPacer before every outbound model turn."""
 
     def __init__(self, inner: ModelAdapter, pacer: RequestPacer) -> None:
-        super().__init__(inner.config)
+        super().__init__(inner.config, pacer=pacer)
         self.inner = inner
         self.pacer = pacer
 
@@ -383,6 +344,16 @@ class _RatePacedModelAdapter(ModelAdapter):
         return getattr(self.inner, "recorded_requests", [])
 
     def complete(self, request: TurnRequest) -> TurnResponse:
+        if getattr(self.inner, "_pacer_aware", False):
+            prev = getattr(self.inner, "pacer", None)
+            if prev is None:
+                self.inner.pacer = self.pacer
+                try:
+                    return self.inner.complete(request)
+                finally:
+                    self.inner.pacer = None
+            if prev is self.pacer:
+                return self.inner.complete(request)
         self.pacer.wait_before_request()
         return self.inner.complete(request)
 
@@ -1964,8 +1935,8 @@ class AblationBenchmarkRunner:
                             raise
                         interrupted_by_rate_limit = True
                         interrupted_reason = redact_url_credentials(
-                            f"{type(exc).__name__}: {str(exc)[:300]}"
-                        )
+                            f"{type(exc).__name__}: {exc}"
+                        )[:300]
                         if checkpoint is not None and self.checkpoint_path is not None:
                             checkpoint.status = "rate_limited"
                             checkpoint.interrupted_reason = interrupted_reason
@@ -1991,7 +1962,13 @@ class AblationBenchmarkRunner:
             and self.checkpoint_path is not None
             and not interrupted_by_rate_limit
         ):
-            checkpoint.status = "completed"
+            expected_keys = (
+                _pair_key(sid, arm_id)
+                for sid in checkpoint.scenario_ids
+                for arm_id in checkpoint.arms
+            )
+            all_pairs_done = all(key in checkpoint.completed_records for key in expected_keys)
+            checkpoint.status = "completed" if all_pairs_done else "in_progress"
             checkpoint.interrupted_reason = None
             checkpoint.interrupted_pair = None
             checkpoint.updated_at = datetime.now(UTC).isoformat()
@@ -2305,7 +2282,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         report = runner.run(scenario_ids=scenario_ids_arg, arms=selected_arms)
     except (KeyError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {redact_url_credentials(str(exc))}", file=sys.stderr)
         return 2
 
     markdown = render_markdown_report(report)

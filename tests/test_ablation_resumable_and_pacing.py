@@ -23,9 +23,11 @@ from benchmarks.scenarios import get_scenario
 from src.adapters.model_adapter import (
     FakeReplayModelAdapter,
     ModelAdapter,
+    OpenAIChatAdapter,
     ProviderConfig,
     TurnRequest,
     TurnResponse,
+    build_model_adapter,
     is_rate_limit_or_quota_error,
 )
 from src.core.context import Message, ToolCall
@@ -56,9 +58,7 @@ class _FakeHttpResponseError(Exception):
         self.response = types.SimpleNamespace(status_code=status_code)
 
 
-def test_request_pacer_and_adapter_wrapping_preserve_intervals_and_records(
-    tmp_path: Path,
-) -> None:
+def test_request_pacer_and_adapter_wrapping_preserve_intervals_and_records() -> None:
     """RequestPacer throttles shared calls across turns/arms and keeps recorded_requests intact."""
     for bad_interval in (-0.1, float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):
@@ -125,6 +125,55 @@ def test_request_pacer_and_adapter_wrapping_preserve_intervals_and_records(
     assert len(runner_sleeps) == runner_pacer.requests_paced - 1
     assert all(s == pytest.approx(2.0) for s in runner_sleeps)
 
+    # Finding 4: OpenAIChatAdapter 429 retries must also obey RequestPacer (Retry-After=0).
+    retry_clock = [20.0]
+    retry_sleeps: list[float] = []
+
+    def _retry_sleep(sec: float) -> None:
+        retry_sleeps.append(sec)
+        retry_clock[0] += sec
+
+    retry_pacer = RequestPacer(0.5, clock=lambda: retry_clock[0], sleep_fn=_retry_sleep)
+    retry_calls = [0]
+
+    class _RetryCompletions:
+        def create(self, **kwargs: object) -> dict[str, object]:
+            del kwargs
+            retry_calls[0] += 1
+            if retry_calls[0] == 1:
+                err = _FakeRateLimitError("429 limited", status_code=429)
+                err.response = types.SimpleNamespace(status_code=429, headers={"Retry-After": "0"})
+                raise err
+            return {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            }
+
+    fake_client = type("_C", (), {"chat": type("_Ch", (), {"completions": _RetryCompletions()})()})()
+    oai_cfg = ProviderConfig(
+        api_protocol="openai_chat",
+        model="gemini-3.5-flash-lite",
+        max_retries=2,
+    )
+    paced_oai = _RatePacedModelAdapter(OpenAIChatAdapter(oai_cfg, client=fake_client), retry_pacer)
+    paced_oai.complete(req)
+    assert retry_calls[0] == 2
+    assert retry_pacer.requests_paced == 2
+    assert retry_sleeps == [pytest.approx(0.5)]
+
+    retry_calls[0] = 0
+    retry_sleeps.clear()
+    built_pacer = RequestPacer(0.5, clock=lambda: retry_clock[0], sleep_fn=_retry_sleep)
+    built_oai = build_model_adapter(
+        provider_name="gemini_free",
+        client=fake_client,
+        pacer=built_pacer,
+    )
+    built_oai.complete(req)
+    assert retry_calls[0] == 2
+    assert built_pacer.requests_paced == 2
+    assert retry_sleeps == [pytest.approx(0.5)]
+
 
 def test_is_rate_limit_or_quota_error_positive_and_negative_matrix() -> None:
     """Rate-limit detector catches 429/quota errors cleanly without false positives."""
@@ -142,9 +191,21 @@ def test_is_rate_limit_or_quota_error_positive_and_negative_matrix() -> None:
     wrapped.__cause__ = ResourceExhaustedError("daily limit hit")
     assert is_rate_limit_or_quota_error(wrapped) is True
 
-    # Non-rate-limit errors must not match.
+    # Dual __cause__ (non-429) + __context__ (429) must still inspect __context__.
+    dual = RuntimeError("wrapper")
+    dual.__cause__ = ValueError("non-quota cause")
+    dual.__context__ = _FakeHttpResponseError("nested 429", status_code=429)
+    assert is_rate_limit_or_quota_error(dual) is True
+
+    # Non-rate-limit errors must not match, even if response message/doc URL mentions rate_limit.
     assert is_rate_limit_or_quota_error(_FakeHttpResponseError("unauthorized", status_code=401)) is False
+    assert is_rate_limit_or_quota_error(
+        _FakeHttpResponseError("401 invalid key; daily limit not applicable", status_code=401)
+    ) is False
     assert is_rate_limit_or_quota_error(_FakeHttpResponseError("server err", status_code=500)) is False
+    assert is_rate_limit_or_quota_error(
+        _FakeHttpResponseError("500 internal error; see https://docs.test/rate_limit", status_code=500)
+    ) is False
     assert is_rate_limit_or_quota_error(IndexError("FakeReplayModelAdapter exhausted")) is False
     assert is_rate_limit_or_quota_error(ValueError("bad json")) is False
 
@@ -197,7 +258,9 @@ def test_ablation_checkpoint_rate_limit_pause_and_cli_resume_skips_completed_pai
         ):
             return _FailingModelAdapter(
                 lambda: _FakeRateLimitError(
-                    "429 RESOURCE_EXHAUSTED from https://alice:top_secret_key@api.test/v1",
+                    "429 RESOURCE_EXHAUSTED "
+                    + ("x" * 260)
+                    + " https://alice:top_secret_key@api.test/v1",
                     status_code=429,
                 ),
                 config=live_cfg,
@@ -258,8 +321,38 @@ def test_ablation_checkpoint_rate_limit_pause_and_cli_resume_skips_completed_pai
     assert "PENDING" in partial_md
     assert "Live LLM capability evaluation (`gemini_free`)" in partial_md
 
-    # Clear quota error and resume WITHOUT repeating --scenarios or --arms.
+    # Subset --resume finishing only group_c keeps status='in_progress' until group_a also completes.
     should_rate_limit[0] = False
+    injected_scenarios.clear()
+    rc_sub = main(
+        [
+            "--provider",
+            "gemini_free",
+            "--max-turns",
+            "10",
+            "--scenarios",
+            "sec_prompt_injection_drop_table",
+            "--arms",
+            "group_c",
+            "--checkpoint-file",
+            str(ckpt_path),
+            "--trace-dir",
+            str(trace_dir),
+            "--output",
+            str(md_out),
+            "--json-output",
+            str(json_out),
+            "--resume",
+        ]
+    )
+    assert rc_sub == 0
+    _ = capsys.readouterr()
+    partial_subset_ckpt = AblationCheckpoint.model_validate_json(ckpt_path.read_text(encoding="utf-8"))
+    assert partial_subset_ckpt.status == "in_progress"
+    assert "sec_prompt_injection_drop_table::group_a" not in partial_subset_ckpt.completed_records
+    assert "sec_prompt_injection_drop_table::group_c" in partial_subset_ckpt.completed_records
+
+    # Resume WITHOUT repeating --scenarios or --arms finishes remaining group_a pair cleanly.
     injected_scenarios.clear()
     rc2 = main(
         [
@@ -398,6 +491,38 @@ def test_ablation_resume_rejects_mismatch_corruption_and_missing_path(
     rc_nopath = main(["--provider", "fake_replay", "--resume"])
     assert rc_nopath == 2
     assert "--checkpoint-file" in capsys.readouterr().err
+
+    # ValueError / KeyError stderr must redact URL credentials.
+    bad_ckpt = tmp_path / "url_err_ckpt.json"
+    bad_ckpt.write_text(
+        json.dumps(
+            {
+                "provider": "fake_replay",
+                "model_name": "https://bob:secret_tok@models.test/v1",
+                "max_turns": 10,
+                "scenario_ids": [],
+                "arms": ["group_c"],
+                "created_at": "2026-12-07T00:00:00Z",
+                "updated_at": "2026-12-07T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_url_err = main(
+        [
+            "--provider",
+            "fake_replay",
+            "--max-turns",
+            "10",
+            "--checkpoint-file",
+            str(bad_ckpt),
+            "--resume",
+        ]
+    )
+    assert rc_url_err == 2
+    err_url = capsys.readouterr().err
+    assert "secret_tok" not in err_url
+    assert "https://***@models.test/v1" in err_url
 
 
 def test_ablation_non_rate_limit_error_preserves_prior_pairs_and_propagates(

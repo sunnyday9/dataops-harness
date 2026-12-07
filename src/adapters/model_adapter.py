@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -108,11 +110,53 @@ def _append_tail_note_to_user_messages(
     return copied
 
 
+class RequestPacer:
+    """Thread-safe inter-request pacer enforcing a minimum interval across model calls."""
+
+    def __init__(
+        self,
+        min_interval_seconds: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not math.isfinite(min_interval_seconds) or min_interval_seconds < 0.0:
+            raise ValueError(
+                f"min_interval_seconds must be a finite non-negative number, got {min_interval_seconds!r}."
+            )
+        self.min_interval_seconds = float(min_interval_seconds)
+        self._clock = clock
+        self._sleep_fn = sleep_fn
+        self._lock = threading.Lock()
+        self._last_request_at: float | None = None
+        self.requests_paced = 0
+        self.total_wait_seconds = 0.0
+
+    def wait_before_request(self) -> float:
+        """Wait if needed so successive outbound calls maintain `min_interval_seconds`."""
+        with self._lock:
+            now = self._clock()
+            waited = 0.0
+            if self._last_request_at is not None and self.min_interval_seconds > 0.0:
+                remaining = self.min_interval_seconds - (now - self._last_request_at)
+                if remaining > 0.0:
+                    self._sleep_fn(remaining)
+                    waited = remaining
+                    now = self._clock()
+            self._last_request_at = now
+            self.requests_paced += 1
+            self.total_wait_seconds += waited
+            return waited
+
+
 class ModelAdapter(ABC):
     """Stateless wire-API adapter protocol keeping all Run state local."""
 
-    def __init__(self, config: ProviderConfig) -> None:
+    def __init__(
+        self, config: ProviderConfig, *, pacer: RequestPacer | None = None
+    ) -> None:
         self.config = config
+        self.pacer = pacer
 
     def _resolve_api_key(self, *, required: bool = False) -> str | None:
         if not self.config.api_key_env:
@@ -163,20 +207,28 @@ def _extract_status_code(exc: BaseException) -> int | None:
 
 
 def is_rate_limit_or_quota_error(exc: BaseException) -> bool:
-    """Return True when `exc` (or its cause chain) indicates HTTP 429 or quota exhaustion."""
+    """Return True when `exc` (or its cause/context chain) indicates 429 or quota exhaustion."""
     seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
         seen.add(id(cur))
-        if _extract_status_code(cur) == 429:
+        status_code = _extract_status_code(cur)
+        if status_code == 429:
             return True
         cls_lower = type(cur).__name__.lower()
         if "ratelimit" in cls_lower or "resourceexhausted" in cls_lower or "quota" in cls_lower:
             return True
-        msg_lower = str(cur).lower()
-        if any(phrase in msg_lower for phrase in _RATE_LIMIT_PHRASES):
-            return True
-        cur = cur.__cause__ or cur.__context__
+        if status_code is None:
+            msg_lower = str(cur).lower()
+            if any(phrase in msg_lower for phrase in _RATE_LIMIT_PHRASES):
+                return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
     return False
 
 
@@ -215,8 +267,16 @@ def _retry_delay_seconds(exc: Exception, attempt: int) -> float | None:
 class AnthropicMessagesAdapter(ModelAdapter):
     """Adapter for the Anthropic Messages API with explicit ephemeral cache_control."""
 
-    def __init__(self, config: ProviderConfig, client: Any = None) -> None:
-        super().__init__(config)
+    _pacer_aware = True
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        client: Any = None,
+        *,
+        pacer: RequestPacer | None = None,
+    ) -> None:
+        super().__init__(config, pacer=pacer)
         self._client = client
         self.recorded_requests: list[TurnRequest] = []
 
@@ -367,6 +427,8 @@ class AnthropicMessagesAdapter(ModelAdapter):
     def complete(self, request: TurnRequest) -> TurnResponse:
         self.recorded_requests.append(request.model_copy(deep=True))
         payload = self.build_payload(request)
+        if self.pacer is not None:
+            self.pacer.wait_before_request()
         resp = self._get_client().messages.create(**payload)
         raw = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
         return self.parse_response(raw)
@@ -375,8 +437,16 @@ class AnthropicMessagesAdapter(ModelAdapter):
 class OpenAIChatAdapter(ModelAdapter):
     """Adapter for OpenAI Chat Completions API using stateless prefix-first messages."""
 
-    def __init__(self, config: ProviderConfig, client: Any = None) -> None:
-        super().__init__(config)
+    _pacer_aware = True
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        client: Any = None,
+        *,
+        pacer: RequestPacer | None = None,
+    ) -> None:
+        super().__init__(config, pacer=pacer)
         self._client = client
         self.recorded_requests: list[TurnRequest] = []
 
@@ -391,6 +461,7 @@ class OpenAIChatAdapter(ModelAdapter):
                 base_url=base_url,
                 default_headers=self.config.extra_headers or None,
                 timeout=self.config.request_timeout_seconds,
+                max_retries=0,
             )
         return self._client
 
@@ -526,6 +597,8 @@ class OpenAIChatAdapter(ModelAdapter):
         client = self._get_client()
         max_retries = max(int(self.config.max_retries), 0)
         for attempt in range(max_retries + 1):
+            if self.pacer is not None:
+                self.pacer.wait_before_request()
             try:
                 resp = client.chat.completions.create(**payload)
                 break
@@ -541,8 +614,16 @@ class OpenAIChatAdapter(ModelAdapter):
 class OpenAIResponsesAdapter(ModelAdapter):
     """Stateless adapter for OpenAI Responses API (`store=False`, local state only)."""
 
-    def __init__(self, config: ProviderConfig, client: Any = None) -> None:
-        super().__init__(config)
+    _pacer_aware = True
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        client: Any = None,
+        *,
+        pacer: RequestPacer | None = None,
+    ) -> None:
+        super().__init__(config, pacer=pacer)
         self._client = client
         self.recorded_requests: list[TurnRequest] = []
 
@@ -672,6 +753,8 @@ class OpenAIResponsesAdapter(ModelAdapter):
     def complete(self, request: TurnRequest) -> TurnResponse:
         self.recorded_requests.append(request.model_copy(deep=True))
         payload = self.build_payload(request)
+        if self.pacer is not None:
+            self.pacer.wait_before_request()
         resp = self._get_client().responses.create(**payload)
         raw = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
         return self.parse_response(raw)
@@ -754,6 +837,7 @@ def build_model_adapter(
     | Callable[[TurnRequest], TurnResponse]
     | None = None,
     client: Any = None,
+    pacer: RequestPacer | None = None,
 ) -> ModelAdapter:
     """Instantiate the configured ModelAdapter by provider name."""
     resolved_path = config_path or default_models_path()
@@ -765,4 +849,4 @@ def build_model_adapter(
     if cfg.api_protocol == "fake_replay":
         return FakeReplayModelAdapter(responses=replay_responses or [], config=cfg)
     adapter_cls = _ADAPTER_CLASSES[cfg.api_protocol]
-    return adapter_cls(config=cfg, client=client)
+    return adapter_cls(config=cfg, client=client, pacer=pacer)
