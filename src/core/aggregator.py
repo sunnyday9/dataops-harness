@@ -452,13 +452,19 @@ class AlertStormAggregator:
             incidents = list(items)  # type: ignore[arg-type]
 
         ctx = user_context or UserContext()
-        dispatched_ids: set[str] = set()
+        dispatched_keys: set[tuple[str, tuple[str, ...], str, str]] = set()
         results: list[RunState] = []
 
         for incident in incidents:
-            if incident.incident_id in dispatched_ids:
+            dispatch_key = (
+                incident.incident_id,
+                tuple(sorted(incident.alert_ids)),
+                _to_utc(incident.window_start).isoformat(),
+                _to_utc(incident.window_end).isoformat(),
+            )
+            if dispatch_key in dispatched_keys:
                 continue
-            dispatched_ids.add(incident.incident_id)
+            dispatched_keys.add(dispatch_key)
             incident_input = incident.to_incident_input()
 
             run_fn = getattr(runner, "run", None)

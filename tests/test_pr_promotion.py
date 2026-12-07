@@ -660,6 +660,10 @@ def _install_fake_gh_binary(tmp_path: Path, state_file: Path) -> Path:
                 "state": "OPEN",
                 "draft": "--draft" in args,
                 "labels": labels,
+                "isCrossRepository": False,
+                "headRepositoryOwner": {{
+                    "login": repo.split("/", 1)[0] if repo and "/" in repo else "",
+                }},
             }}
             data["prs"].append(rec)
             save()

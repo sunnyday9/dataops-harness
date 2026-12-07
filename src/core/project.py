@@ -15,6 +15,7 @@ from src.core.context import PrincipalRole, ResolutionMode
 from src.core.policy import normalize_sql_dialect
 
 MANIFEST_FILENAMES: tuple[str, ...] = ("dataops-harness.yaml", "dataops-harness.yml")
+MAX_BRANCH_PREFIX_LEN = 188
 _SKIP_SCAN_DIRS = frozenset(
     {
         ".git",
@@ -90,7 +91,7 @@ class ManifestPromotionConfig(BaseModel):
     github_repo: str | None = None
     draft: bool = False
     labels: list[str] = Field(default_factory=list)
-    lock_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    lock_timeout_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
 
     @field_validator("branch_prefix")
     @classmethod
@@ -106,7 +107,12 @@ class ManifestPromotionConfig(BaseModel):
             raise ValueError(f"branch_prefix must not start with '/': {value!r}")
         body = cleaned.rstrip("/")
         validated = _validate_git_ref_fragment(body, label="branch_prefix")
-        return f"{validated}/"
+        result = f"{validated}/"
+        if len(result) > MAX_BRANCH_PREFIX_LEN:
+            raise ValueError(
+                f"branch_prefix length {len(result)} exceeds maximum {MAX_BRANCH_PREFIX_LEN}."
+            )
+        return result
 
     @field_validator("remote")
     @classmethod

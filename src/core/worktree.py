@@ -104,6 +104,70 @@ def _split_c_quoted_tokens(rest: str) -> list[str] | None:
     return tokens
 
 
+def _split_diff_lines(patch_text: str) -> list[str]:
+    """Split unified diff text strictly on `\\n` to match git hunk line counting."""
+    lines = patch_text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
+def _needs_git_c_quoting(path: str) -> bool:
+    return any(
+        ch.isspace() or ch in ('"', "\\") or ord(ch) < 32 or ord(ch) == 127 or ord(ch) > 127
+        for ch in path
+    )
+
+
+def _quote_git_path(path: str) -> str:
+    esc_map = {
+        "\a": "\\a",
+        "\b": "\\b",
+        "\f": "\\f",
+        "\n": "\\n",
+        "\r": "\\r",
+        "\t": "\\t",
+        "\v": "\\v",
+        "\\": "\\\\",
+        '"': '\\"',
+    }
+    out: list[str] = ['"']
+    for ch in path:
+        if ch in esc_map:
+            out.append(esc_map[ch])
+        elif ord(ch) < 32 or ord(ch) == 127 or ord(ch) > 127:
+            for byte in ch.encode("utf-8"):
+                out.append(f"\\{byte:03o}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _normalize_header_token(raw_token: str, prefix: str) -> str:
+    stripped = raw_token.strip()
+    if not stripped or stripped == "/dev/null":
+        return stripped
+    was_quoted = len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"'
+    unquoted = _unescape_git_c_quoted(stripped) if was_quoted else stripped
+    if not unquoted or unquoted in {"/dev/null", ".."} or unquoted.startswith(("/", "../")):
+        return stripped
+    if unquoted.startswith("./"):
+        cleaned = unquoted
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        if not cleaned or cleaned == ".." or cleaned.startswith("../"):
+            return stripped
+        normalized = f"{prefix}{cleaned}"
+    elif unquoted.startswith(("a/", "b/")):
+        return stripped
+    else:
+        normalized = f"{prefix}{unquoted}"
+    if was_quoted or _needs_git_c_quoting(normalized):
+        return _quote_git_path(normalized)
+    return normalized
+
+
 def _clean_patch_path(raw: str, *, strip_ab_prefix: bool = True) -> str:
     cleaned = raw.strip()
     if not cleaned or cleaned == "/dev/null":
@@ -112,6 +176,10 @@ def _clean_patch_path(raw: str, *, strip_ab_prefix: bool = True) -> str:
         cleaned = _unescape_git_c_quoted(cleaned)
     if not cleaned or cleaned == "/dev/null":
         return ""
+    if cleaned.startswith("./"):
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        return cleaned
     if strip_ab_prefix and cleaned.startswith(("a/", "b/")):
         cleaned = cleaned[2:]
     return cleaned
@@ -144,7 +212,7 @@ def extract_raw_patch_paths(patch_text: str) -> list[str]:
         pending_diff_line = None
         block_has_explicit_headers = False
 
-    for line in patch_text.splitlines():
+    for line in _split_diff_lines(patch_text):
         if old_rem > 0 or new_rem > 0:
             if line.startswith("-"):
                 old_rem = max(old_rem - 1, 0)
@@ -191,6 +259,12 @@ def extract_raw_patch_paths(patch_text: str) -> list[str]:
                 if candidate and rest == f"a/{candidate} b/{candidate}":
                     _record(candidate)
                     resolved_line = True
+            elif len(rest) >= 3 and (len(rest) - 1) % 2 == 0:
+                half = (len(rest) - 1) // 2
+                candidate = rest[:half]
+                if candidate and rest[half] == " " and rest == f"{candidate} {candidate}":
+                    _add(candidate, strip_ab_prefix=True)
+                    resolved_line = True
             if not resolved_line:
                 pending_diff_line = line
                 block_has_explicit_headers = False
@@ -214,6 +288,96 @@ def extract_raw_patch_paths(patch_text: str) -> list[str]:
     if not targets:
         raise ValueError("Patch contains no valid target files.")
     return targets
+
+
+def normalize_unified_diff_headers(patch_text: str) -> str:
+    """Normalize non-`a/`/`b/` diff headers so `git apply -p1` matches extracted targets."""
+    lines = _split_diff_lines(patch_text)
+    out: list[str] = []
+    old_rem = 0
+    new_rem = 0
+    idx = 0
+
+    while idx < len(lines):
+        line = lines[idx]
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith("-"):
+                old_rem = max(old_rem - 1, 0)
+            elif line.startswith("+"):
+                new_rem = max(new_rem - 1, 0)
+            elif not line.startswith("\\ No newline"):
+                old_rem = max(old_rem - 1, 0)
+                new_rem = max(new_rem - 1, 0)
+            out.append(line)
+            idx += 1
+            continue
+
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match:
+            old_rem = int(hunk_match.group(1)) if hunk_match.group(1) is not None else 1
+            new_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            out.append(line)
+            idx += 1
+            continue
+
+        if line.startswith("diff --git "):
+            rest = line[len("diff --git ") :]
+            if '"' in rest:
+                tokens = _split_c_quoted_tokens(rest)
+                if tokens is None or len(tokens) != 2:
+                    try:
+                        shlex_tokens = shlex.split(line)
+                    except ValueError:
+                        shlex_tokens = []
+                    tokens = shlex_tokens[2:] if len(shlex_tokens) == 4 else None
+                if tokens is not None and len(tokens) == 2:
+                    norm_a = _normalize_header_token(tokens[0], "a/")
+                    norm_b = _normalize_header_token(tokens[1], "b/")
+                    out.append(f"diff --git {norm_a} {norm_b}")
+                    idx += 1
+                    continue
+            elif rest.startswith("a/") and len(rest) >= 5 and (len(rest) - 5) % 2 == 0:
+                half = (len(rest) - 5) // 2
+                cand = rest[2 : 2 + half]
+                if cand and rest == f"a/{cand} b/{cand}":
+                    out.append(line)
+                    idx += 1
+                    continue
+            elif len(rest) >= 3 and (len(rest) - 1) % 2 == 0:
+                half = (len(rest) - 1) // 2
+                cand = rest[:half]
+                if cand and rest[half] == " " and rest == f"{cand} {cand}":
+                    norm_a = _normalize_header_token(cand, "a/")
+                    norm_b = _normalize_header_token(cand, "b/")
+                    out.append(f"diff --git {norm_a} {norm_b}")
+                    idx += 1
+                    continue
+            parts = rest.split()
+            if len(parts) == 2:
+                norm_a = _normalize_header_token(parts[0], "a/")
+                norm_b = _normalize_header_token(parts[1], "b/")
+                out.append(f"diff --git {norm_a} {norm_b}")
+                idx += 1
+                continue
+
+        if (
+            line.startswith("--- ")
+            and idx + 1 < len(lines)
+            and lines[idx + 1].startswith("+++ ")
+        ):
+            old_body, old_sep, old_tail = line[4:].partition("\t")
+            new_body, new_sep, new_tail = lines[idx + 1][4:].partition("\t")
+            norm_old = _normalize_header_token(old_body, "a/")
+            norm_new = _normalize_header_token(new_body, "b/")
+            out.append(f"--- {norm_old}{old_sep}{old_tail}")
+            out.append(f"+++ {norm_new}{new_sep}{new_tail}")
+            idx += 2
+            continue
+
+        out.append(line)
+        idx += 1
+
+    return ("\n".join(out) + "\n") if out else ""
 
 _IGNORED_PREFIXES = (
     ".scratch/",
@@ -306,7 +470,21 @@ class RunWorktreeManager:
 
         if tracked_paths:
             diff_proc = subprocess.run(
-                ["git", "-C", str(resolved), "diff", "HEAD", "--", *tracked_paths],
+                [
+                    "git",
+                    "-C",
+                    str(resolved),
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "HEAD",
+                    "--",
+                    *tracked_paths,
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -320,8 +498,14 @@ class RunWorktreeManager:
                     "git",
                     "-C",
                     str(resolved),
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "-c",
+                    "diff.noprefix=false",
                     "diff",
                     "--no-index",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
                     "--",
                     "/dev/null",
                     rel,

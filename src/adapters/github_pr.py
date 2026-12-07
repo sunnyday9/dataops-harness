@@ -4,6 +4,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -18,7 +19,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
-from src.core.context import RunState
+from src.core.context import CheckpointStore, RunState
 from src.core.project import _validate_git_ref_fragment
 from src.core.rca import ApprovalPacket
 
@@ -36,9 +37,10 @@ _CONVERGED_MARKER_RE = re.compile(
 )
 _INCIDENT_MARKER_RE = re.compile(r"<!--\s*dataops-harness:incident=.*?-->")
 _OPEN_DIFF_FENCE_RE = re.compile(r"^(`{3,})diff\s*$")
+_ANY_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _MANAGED_START_MARKER = "<!-- dataops-harness:managed-start -->"
 _MANAGED_END_MARKER = "<!-- dataops-harness:managed-end -->"
-_URL_CREDENTIALS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+)@")
+_URL_CREDENTIALS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s'\"<>]+)@")
 _MAX_BRANCH_LEN = 200
 
 
@@ -192,9 +194,9 @@ class GhCliPullRequestClient:
                 "--base",
                 base_branch,
                 "--json",
-                "number,url,title,body,headRefName,baseRefName,state",
+                "number,url,title,body,headRefName,baseRefName,state,isCrossRepository,headRepositoryOwner",
                 "--limit",
-                "10",
+                "100",
             ]
         )
         raw_list = self._parse_json(stdout, context="gh pr list")
@@ -204,9 +206,21 @@ class GhCliPullRequestClient:
             except TypeError as exc:
                 raise RuntimeError(f"Malformed JSON from gh pr list: {exc}") from exc
 
+        expected_owner = repo_slug.split("/", 1)[0].strip().lower() if "/" in repo_slug else ""
         matches: list[PullRequestRecord] = []
         for item in raw_list:
             record = _record_from_gh_payload(item, context="gh pr list")
+            if item.get("isCrossRepository") is True:
+                continue
+            owner_info = item.get("headRepositoryOwner")
+            if expected_owner and owner_info is not None:
+                login = (
+                    owner_info.get("login")
+                    if isinstance(owner_info, dict)
+                    else owner_info
+                )
+                if not isinstance(login, str) or login.strip().lower() != expected_owner:
+                    continue
             if (
                 record.head_branch == head_branch
                 and record.base_branch == base_branch
@@ -381,11 +395,15 @@ def _resolve_git_common_dir(repo_root: Path) -> Path:
     return cand.resolve() if cand.is_absolute() else (resolved_root / cand).resolve()
 
 
-def _promotion_lock_path(common_git_dir: Path) -> Path:
-    digest = hashlib.sha256(str(common_git_dir).encode("utf-8")).hexdigest()[:24]
+def _lock_file_path(prefix: str, target: Path) -> Path:
+    digest = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:24]
     lock_dir = Path(tempfile.gettempdir()) / "dataops-harness-locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
-    return (lock_dir / f"repo-promo-{digest}.lock").resolve()
+    return (lock_dir / f"{prefix}-{digest}.lock").resolve()
+
+
+def _promotion_lock_path(common_git_dir: Path) -> Path:
+    return _lock_file_path("repo-promo", common_git_dir)
 
 
 def _thread_promotion_locks() -> dict[Path, list[Any]]:
@@ -401,6 +419,7 @@ def _acquire_exclusive_flock(
     target: Path,
     *,
     timeout_seconds: float,
+    lock_label: str = "exclusive repository promotion lock",
 ) -> None:
     deadline = time.monotonic() + max(0.0, timeout_seconds)
     while True:
@@ -412,26 +431,32 @@ def _acquire_exclusive_flock(
                 raise
             if time.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"Timed out waiting for exclusive repository promotion lock on "
+                    f"Timed out waiting for {lock_label} on "
                     f"{target} after {timeout_seconds:.2f}s"
                 ) from exc
             time.sleep(0.02)
 
 
 @contextmanager
-def repo_promotion_lock(
-    repo_root: Path,
+def _acquire_reentrant_file_lock(
+    lock_path: Path,
+    target_label: Path,
     *,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float,
+    reentrant: bool,
+    lock_label: str = "exclusive repository promotion lock",
+    conflict_message: str = "",
 ) -> Iterator[Path]:
-    """Acquire a re-entrant exclusive POSIX `flock` per repository git common dir."""
-    if timeout_seconds <= 0:
-        raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}.")
-    common_dir = _resolve_git_common_dir(repo_root)
-    lock_path = _promotion_lock_path(common_dir)
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError(f"timeout_seconds must be positive and finite, got {timeout_seconds}.")
+
     held = _thread_promotion_locks()
     existing = held.get(lock_path)
     if existing is not None:
+        if not reentrant:
+            raise ValueError(
+                conflict_message or f"Lock is already held in the current thread for {target_label}."
+            )
         existing[1] += 1
         try:
             yield lock_path
@@ -442,7 +467,12 @@ def repo_promotion_lock(
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False
     try:
-        _acquire_exclusive_flock(fd, common_dir, timeout_seconds=timeout_seconds)
+        _acquire_exclusive_flock(
+            fd,
+            target_label,
+            timeout_seconds=timeout_seconds,
+            lock_label=lock_label,
+        )
         acquired = True
         held[lock_path] = [fd, 1]
         yield lock_path
@@ -461,6 +491,50 @@ def repo_promotion_lock(
                 except OSError:
                     pass
             os.close(fd)
+
+
+@contextmanager
+def repo_promotion_lock(
+    repo_root: Path,
+    *,
+    timeout_seconds: float = 30.0,
+) -> Iterator[Path]:
+    """Acquire a re-entrant exclusive POSIX `flock` per repository git common dir."""
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError(f"timeout_seconds must be positive and finite, got {timeout_seconds}.")
+    common_dir = _resolve_git_common_dir(repo_root)
+    lock_path = _promotion_lock_path(common_dir)
+    with _acquire_reentrant_file_lock(
+        lock_path,
+        common_dir,
+        timeout_seconds=timeout_seconds,
+        reentrant=True,
+        lock_label="exclusive repository promotion lock",
+    ) as acquired_path:
+        yield acquired_path
+
+
+@contextmanager
+def run_hitl_lock(
+    runs_dir: Path,
+    run_id: str,
+    *,
+    timeout_seconds: float = 30.0,
+) -> Iterator[Path]:
+    """Acquire a non-re-entrant exclusive POSIX `flock` per `(runs_dir, run_id)` checkpoint."""
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError(f"timeout_seconds must be positive and finite, got {timeout_seconds}.")
+    state_path = CheckpointStore(runs_dir, run_id).state_path.resolve()
+    lock_path = _lock_file_path("run-hitl", state_path)
+    with _acquire_reentrant_file_lock(
+        lock_path,
+        state_path,
+        timeout_seconds=timeout_seconds,
+        reentrant=False,
+        lock_label="exclusive run HiTL lock",
+        conflict_message=f"Concurrent HiTL state transition already active for Run {run_id!r}.",
+    ) as acquired_path:
+        yield acquired_path
 
 
 def _escape_html_comment(text: str) -> str:
@@ -511,15 +585,78 @@ def _strip_legacy_managed_section(prior_body: str) -> str:
     return "\n\n".join(part for part in (before, after) if part)
 
 
+def _neutralize_managed_markers(text: str) -> str:
+    return text.replace(
+        _MANAGED_START_MARKER, "<!-- dataops-harness:managed-start (escaped) -->"
+    ).replace(_MANAGED_END_MARKER, "<!-- dataops-harness:managed-end (escaped) -->")
+
+
+def _update_fence_state(
+    line: str,
+    active_fence: tuple[str, int] | None,
+) -> tuple[str, int] | None:
+    if active_fence is None:
+        match = _ANY_FENCE_OPEN_RE.match(line)
+        if match is None:
+            return None
+        seq, info = match.group(1), match.group(2)
+        if seq[0] == "`" and "`" in info:
+            return None
+        return (seq[0], len(seq))
+    fchar, flen = active_fence
+    if re.match(rf"^ {{0,3}}{re.escape(fchar)}{{{flen},}}[ \t]*$", line):
+        return None
+    return active_fence
+
+
+def _find_managed_block_bounds(lines: list[str]) -> tuple[int, int] | None:
+    active_fence: tuple[str, int] | None = None
+    candidate_starts: list[int] = []
+    for idx, line in enumerate(lines):
+        if active_fence is None and line.strip() == _MANAGED_START_MARKER:
+            candidate_starts.append(idx)
+        active_fence = _update_fence_state(line, active_fence)
+
+    if not candidate_starts:
+        return None
+
+    start_idx = candidate_starts[0]
+    for cand in candidate_starts:
+        lookahead = lines[cand + 1 : min(len(lines), cand + 4)]
+        if any(_INCIDENT_MARKER_RE.search(ln) for ln in lookahead):
+            start_idx = cand
+            break
+
+    active_fence = None
+    for idx in range(start_idx + 1, len(lines)):
+        line = lines[idx]
+        if active_fence is None and line.strip() == _MANAGED_END_MARKER:
+            return start_idx, idx
+        active_fence = _update_fence_state(line, active_fence)
+    return None
+
+
+def _open_fence_closing_suffix(text: str) -> str:
+    active_fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        active_fence = _update_fence_state(line, active_fence)
+    if active_fence is None:
+        return ""
+    fchar, flen = active_fence
+    return f"\n{fchar * flen}"
+
+
 def _extract_human_notes(prior_body: str | None) -> str:
     if not prior_body:
         return ""
-    start_idx = prior_body.find(_MANAGED_START_MARKER)
-    end_idx = prior_body.find(_MANAGED_END_MARKER)
-    if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
-        before = prior_body[:start_idx].strip()
-        after = prior_body[end_idx + len(_MANAGED_END_MARKER) :].strip()
+    lines = prior_body.splitlines()
+    bounds = _find_managed_block_bounds(lines)
+    if bounds is not None:
+        start_idx, end_idx = bounds
+        before = "\n".join(lines[:start_idx]).strip()
+        after = "\n".join(lines[end_idx + 1 :]).strip()
         return "\n\n".join(part for part in (before, after) if part)
+    start_idx = prior_body.find(_MANAGED_START_MARKER)
     if start_idx != -1:
         before = prior_body[:start_idx].strip()
         legacy_after = _strip_legacy_managed_section(
@@ -532,7 +669,14 @@ def _extract_human_notes(prior_body: str | None) -> str:
 def _extract_converged_metadata(prior_body: str | None) -> tuple[list[str], list[str]]:
     if not prior_body:
         return [], []
-    match = _CONVERGED_MARKER_RE.search(prior_body)
+    lines = prior_body.splitlines()
+    bounds = _find_managed_block_bounds(lines)
+    search_text = (
+        "\n".join(lines[bounds[0] : bounds[1] + 1])
+        if bounds is not None
+        else prior_body
+    )
+    match = _CONVERGED_MARKER_RE.search(search_text)
     if match is None:
         return [], []
     try:
@@ -608,11 +752,15 @@ def render_promotion_pr_body(
         oracle_line = f"`{shadow.oracle_verdict.oracle_name}`: **{status_word}**{reasons_tail}"
 
     top_markers = f"{_MANAGED_START_MARKER}\n{incident_marker}\n{converged_marker}"
+    safe_title = _neutralize_managed_markers(state.incident.title)
+    safe_root_summary = _neutralize_managed_markers(rca.root_cause_summary)
+    safe_fix_summary = _neutralize_managed_markers(rca.proposed_fix_summary)
+    safe_oracle = _neutralize_managed_markers(oracle_line)
     lines: list[str] = [
         "",
         "## Incident & Run Summary",
         f"- **Incident ID**: `{state.incident.incident_id}`",
-        f"- **Title**: {state.incident.title}",
+        f"- **Title**: {safe_title}",
         f"- **Latest Run ID**: `{state.run_id}`",
         f"- **Branch**: `{branch_name}` -> `{base_branch}`",
         f"- **Commit SHA**: `{commit_sha}`",
@@ -627,8 +775,8 @@ def render_promotion_pr_body(
         "## RCA Report",
         f"- **Engine**: `{rca.engine}`",
         f"- **Confidence**: `{rca.confidence}`",
-        f"- **Root Cause Summary**: {rca.root_cause_summary}",
-        f"- **Proposed Fix Summary**: {rca.proposed_fix_summary}",
+        f"- **Root Cause Summary**: {safe_root_summary}",
+        f"- **Proposed Fix Summary**: {safe_fix_summary}",
         f"- **Affected Assets**: {', '.join(f'`{a}`' for a in rca.affected_assets)}",
         (
             "- **Patched Files**: "
@@ -637,7 +785,7 @@ def render_promotion_pr_body(
         "- **Evidence**:",
     ]
     for item in rca.evidence:
-        lines.append(f"  - {item}")
+        lines.append(f"  - {_neutralize_managed_markers(item)}")
 
     lines.extend(
         [
@@ -648,7 +796,7 @@ def render_promotion_pr_body(
                 f"- **Shadow Passed**: `{shadow.passed}` "
                 f"(dbt_run_ok=`{shadow.dbt_run_ok}`, dbt_test_ok=`{shadow.dbt_test_ok}`)"
             ),
-            f"- **Oracle Verdict**: {oracle_line}",
+            f"- **Oracle Verdict**: {safe_oracle}",
             "",
         ]
     )
@@ -730,14 +878,35 @@ def render_promotion_pr_body(
 
     meta_budget = max(0, total_budget - len(notes_block))
     if len(metadata_text) + len(meta_notice) <= meta_budget:
-        kept_meta = metadata_text + meta_notice
+        close_fence = _open_fence_closing_suffix(metadata_text)
+        if len(metadata_text) + len(close_fence) + len(meta_notice) <= meta_budget:
+            kept_meta = f"{metadata_text}{close_fence}{meta_notice}"
+        else:
+            avail_meta = max(0, meta_budget - len(meta_notice) - len(close_fence))
+            snippet = metadata_text[:avail_meta]
+            if "\n" in snippet:
+                snippet = snippet.rsplit("\n", 1)[0]
+            close_fence = _open_fence_closing_suffix(snippet)
+            kept_meta = f"{snippet}{close_fence}{meta_notice}"[:meta_budget]
     else:
         avail_meta = meta_budget - len(meta_notice)
         if avail_meta >= 0:
             snippet = metadata_text[:avail_meta]
             if "\n" in snippet:
                 snippet = snippet.rsplit("\n", 1)[0]
-            kept_meta = snippet + meta_notice
+            for _ in range(4):
+                close_fence = _open_fence_closing_suffix(snippet)
+                total_len = len(snippet) + len(close_fence) + len(meta_notice)
+                if total_len <= meta_budget:
+                    break
+                trim_target = max(0, len(snippet) - (total_len - meta_budget))
+                snippet = snippet[:trim_target]
+                if "\n" in snippet:
+                    snippet = snippet.rsplit("\n", 1)[0]
+            close_fence = _open_fence_closing_suffix(snippet)
+            kept_meta = f"{snippet}{close_fence}{meta_notice}"
+            if len(kept_meta) > meta_budget:
+                kept_meta = kept_meta[:meta_budget]
         else:
             kept_meta = metadata_text[:meta_budget]
 
@@ -755,4 +924,5 @@ __all__ = [
     "render_promotion_pr_body",
     "render_promotion_pr_title",
     "repo_promotion_lock",
+    "run_hitl_lock",
 ]

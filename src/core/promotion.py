@@ -20,6 +20,7 @@ from src.adapters.github_pr import (
     render_promotion_pr_body,
     render_promotion_pr_title,
     repo_promotion_lock,
+    run_hitl_lock,
 )
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.shadow_backend import (
@@ -36,7 +37,11 @@ from src.core.policy import PoliciesConfig, load_policies
 from src.core.project import PromotionStrategy, ResolvedProject, discover_project
 from src.core.rca import ApprovalPacket
 from src.core.telemetry import JsonlTraceExporter, get_or_create_trace_id, start_span
-from src.core.worktree import RunWorktreeManager, extract_raw_patch_paths
+from src.core.worktree import (
+    RunWorktreeManager,
+    extract_raw_patch_paths,
+    normalize_unified_diff_headers,
+)
 
 
 class PromotionResult(BaseModel):
@@ -195,6 +200,48 @@ def _verify_staged_checkout_safety(
             raise PermissionError(
                 f"Patch target ancestor for {rel_path!r} resolves outside checkout root."
             )
+
+
+def _list_untracked_files(repo_root: Path) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard", "-z"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    return {
+        posixpath.normpath(tok.decode("utf-8", errors="replace").replace("\\", "/"))
+        for tok in proc.stdout.split(b"\0")
+        if tok
+    }
+
+
+def _list_dirty_paths(repo_root: Path) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    tokens = [tok.decode("utf-8", errors="replace") for tok in proc.stdout.split(b"\0") if tok]
+    dirty: set[str] = set()
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if len(tok) > 3:
+            status_code = tok[:2]
+            path_part = posixpath.normpath(tok[3:].replace("\\", "/"))
+            dirty.add(path_part)
+            if (status_code[0] in ("R", "C") or status_code[1] in ("R", "C")) and (
+                idx + 1 < len(tokens)
+            ):
+                orig = posixpath.normpath(tokens[idx + 1].replace("\\", "/"))
+                dirty.add(orig)
+                idx += 1
+        idx += 1
+    return dirty
 
 
 def _run_git(
@@ -403,6 +450,12 @@ class PromotionService:
 
         normalized_diff = diff_text if diff_text.endswith("\n") else diff_text + "\n"
         patch_paths = _validate_lexical_patch_paths(extract_raw_patch_paths(normalized_diff))
+        normalized_diff = normalize_unified_diff_headers(normalized_diff)
+        normalized_paths = _validate_lexical_patch_paths(extract_raw_patch_paths(normalized_diff))
+        if set(normalized_paths) != set(patch_paths):
+            raise PermissionError(
+                "Patch target paths changed unexpectedly during diff header normalization."
+            )
         validated_shadow_files = (
             _validate_lexical_patch_paths(shadow.changed_files)
             if shadow.changed_files
@@ -421,33 +474,36 @@ class PromotionService:
         cleanup_worktree: bool,
         trace_id: str | None = None,
     ) -> PromotionResult:
-        _packet, _normalized_diff, _patch_paths, _changed_files, _all_patch_paths = (
-            self._validate_ready_state(run_id, state)
-        )
-
         project = self._project or discover_project(self.prod_workspace)
         strategy = resolve_promotion_strategy(
             project,
             self.prod_workspace,
             override_strategy=self._promotion_strategy,
         )
-        if strategy == "github_pr":
-            return self._approve_github_pr(
+        lock_timeout = project.manifest.promotion.lock_timeout_seconds
+        with run_hitl_lock(self.runs_dir, run_id, timeout_seconds=lock_timeout):
+            state = store.load_latest()
+            if trace_id and not state.metadata.get("trace_id"):
+                state.metadata["trace_id"] = trace_id
+            self._validate_ready_state(run_id, state)
+
+            if strategy == "github_pr":
+                return self._approve_github_pr(
+                    run_id=run_id,
+                    store=store,
+                    state=state,
+                    project=project,
+                    cleanup_worktree=cleanup_worktree,
+                    trace_id=trace_id,
+                )
+
+            return self._approve_local_replay(
                 run_id=run_id,
                 store=store,
-                state=state,
                 project=project,
                 cleanup_worktree=cleanup_worktree,
                 trace_id=trace_id,
             )
-
-        return self._approve_local_replay(
-            run_id=run_id,
-            store=store,
-            project=project,
-            cleanup_worktree=cleanup_worktree,
-            trace_id=trace_id,
-        )
 
     def _approve_local_replay(
         self,
@@ -513,6 +569,8 @@ class PromotionService:
                     f"Production git apply --check failed: {check_proc.stderr.strip()}"
                 )
 
+            pre_untracked = _list_untracked_files(self.prod_workspace)
+            pre_dirty = _list_dirty_paths(self.prod_workspace)
             newly_created_files = [
                 rel
                 for rel in dict.fromkeys([*changed_files, *patch_paths])
@@ -532,11 +590,20 @@ class PromotionService:
                 if apply_proc.returncode != 0:
                     raise RuntimeError(f"Production git apply failed: {apply_proc.stderr.strip()}")
 
-                subprocess.run(
-                    ["git", "-C", str(self.prod_workspace), "add", "-A", "--", *all_patch_paths],
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                newly_dirty = _list_dirty_paths(self.prod_workspace) - pre_dirty
+                unexpected_dirty = sorted(newly_dirty - set(all_patch_paths))
+                if unexpected_dirty:
+                    raise PermissionError(
+                        f"Production patch modified unexpected workspace path(s): {unexpected_dirty}"
+                    )
+
+                _run_git(
+                    self.prod_workspace,
+                    "add",
+                    "-A",
+                    "--",
+                    *all_patch_paths,
+                    error_context="Production git add failed",
                 )
                 _verify_staged_checkout_safety(self.prod_workspace, all_patch_paths)
 
@@ -597,10 +664,18 @@ class PromotionService:
                     capture_output=True,
                     text=True,
                 )
-                for created_rel in newly_created_files:
+                new_untracked = _list_untracked_files(self.prod_workspace) - pre_untracked
+                for created_rel in dict.fromkeys([*newly_created_files, *sorted(new_untracked)]):
                     created_path = self.prod_workspace / created_rel
                     if created_path.is_file() or created_path.is_symlink():
                         created_path.unlink()
+                        parent = created_path.parent
+                        while parent != self.prod_workspace:
+                            try:
+                                parent.rmdir()
+                            except OSError:
+                                break
+                            parent = parent.parent
                 try:
                     replay_backend.restore_production(snapshot)
                 finally:
@@ -780,6 +855,7 @@ class PromotionService:
             )
 
             try:
+                pre_wt_dirty = _list_dirty_paths(promo_wt)
                 _run_git(
                     promo_wt,
                     "apply",
@@ -795,6 +871,12 @@ class PromotionService:
                     input_text=normalized_diff,
                     error_context="Promotion git apply failed",
                 )
+                wt_newly_dirty = _list_dirty_paths(promo_wt) - pre_wt_dirty
+                wt_unexpected = sorted(wt_newly_dirty - set(all_patch_paths))
+                if wt_unexpected:
+                    raise PermissionError(
+                        f"Promotion patch modified unexpected path(s): {wt_unexpected}"
+                    )
                 _run_git(
                     promo_wt,
                     "add",
@@ -844,6 +926,7 @@ class PromotionService:
                     remote_tree_sha=remote_tree_sha,
                     commit_msg=commit_msg,
                     has_open_pr=(existing_pr is not None),
+                    all_patch_paths=all_patch_paths,
                 )
             finally:
                 RunWorktreeManager.cleanup(self.prod_workspace, promo_wt)
@@ -933,6 +1016,7 @@ class PromotionService:
         remote_tree_sha: str | None,
         commit_msg: str,
         has_open_pr: bool,
+        all_patch_paths: Sequence[str],
     ) -> str:
         target_ref = f"refs/heads/{branch_name}"
         if remote_branch_sha is None:
@@ -955,6 +1039,158 @@ class PromotionService:
         if has_open_pr and is_base_ancestor:
             if target_tree_sha == remote_tree_sha:
                 return remote_branch_sha
+
+            log_out = _run_git(
+                promo_wt,
+                "log",
+                "--format=%H\t%ce",
+                f"{base_sha}..{remote_branch_sha}",
+                error_context=f"Failed to inspect commit history for {branch_name!r}",
+            )
+            human_commits: list[str] = []
+            for raw_line in log_out.splitlines():
+                if not raw_line.strip():
+                    continue
+                c_sha, _sep, c_email = raw_line.partition("\t")
+                if c_sha.strip() and c_email.strip().lower() != "harness@dataops.local":
+                    human_commits.append(c_sha.strip())
+
+            if human_commits:
+                if all_patch_paths:
+                    diff_same = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(promo_wt),
+                            "diff",
+                            "--quiet",
+                            base_commit_sha,
+                            remote_branch_sha,
+                            "--",
+                            *all_patch_paths,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if diff_same.returncode == 0:
+                        return remote_branch_sha
+                    if diff_same.returncode not in (0, 1):
+                        raise RuntimeError(
+                            redact_url_credentials(
+                                f"Failed to compare PR changes on {branch_name!r}: "
+                                f"{diff_same.stderr.strip()}"
+                            )
+                        )
+
+                human_touched_paths: set[str] = set()
+                for h_sha in human_commits:
+                    tree_proc = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(promo_wt),
+                            "diff-tree",
+                            "--no-commit-id",
+                            "--name-only",
+                            "-r",
+                            "-m",
+                            "--first-parent",
+                            "-z",
+                            h_sha,
+                        ],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if tree_proc.returncode != 0:
+                        err = tree_proc.stderr.decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(
+                            redact_url_credentials(
+                                f"Failed to inspect human commit {h_sha} on {branch_name!r}: {err}"
+                            )
+                        )
+                    for tok in tree_proc.stdout.split(b"\0"):
+                        if tok:
+                            human_touched_paths.add(
+                                posixpath.normpath(
+                                    tok.decode("utf-8", errors="replace").replace("\\", "/")
+                                )
+                            )
+
+                overlap = sorted(set(all_patch_paths) & human_touched_paths)
+                if overlap:
+                    raise RuntimeError(
+                        f"Refusing to overwrite human commit(s) on open PR branch "
+                        f"{branch_name!r} touching {overlap}"
+                    )
+
+                _run_git(
+                    promo_wt,
+                    "checkout",
+                    "--force",
+                    "--detach",
+                    remote_branch_sha,
+                    error_context=f"Failed to check out PR head {remote_branch_sha}",
+                )
+                for rel in all_patch_paths:
+                    exists_in_base = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(promo_wt),
+                            "cat-file",
+                            "-e",
+                            f"{base_commit_sha}:{rel}",
+                        ],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if exists_in_base.returncode == 0:
+                        _run_git(
+                            promo_wt,
+                            "checkout",
+                            base_commit_sha,
+                            "--",
+                            rel,
+                            error_context=f"Failed to stage updated file {rel!r} onto PR branch",
+                        )
+                    else:
+                        _run_git(
+                            promo_wt,
+                            "rm",
+                            "-f",
+                            "--ignore-unmatch",
+                            "--",
+                            rel,
+                            error_context=f"Failed to remove deleted file {rel!r} from PR branch",
+                        )
+                _verify_staged_checkout_safety(promo_wt, all_patch_paths)
+                _run_git(
+                    promo_wt,
+                    "-c",
+                    "user.name=DataOps-Harness",
+                    "-c",
+                    "user.email=harness@dataops.local",
+                    "commit",
+                    "-m",
+                    commit_msg,
+                    error_context=f"Failed to commit update onto PR branch {branch_name!r}",
+                )
+                ff_sha = _run_git(
+                    promo_wt,
+                    "rev-parse",
+                    "HEAD",
+                    error_context=f"Failed to resolve updated commit SHA on {branch_name!r}",
+                )
+                _run_git(
+                    promo_wt,
+                    "push",
+                    remote,
+                    f"{ff_sha}:{target_ref}",
+                    error_context=f"Failed to push fast-forward update to {branch_name!r}",
+                )
+                return ff_sha
+
             commit_env = os.environ.copy()
             commit_env["GIT_AUTHOR_NAME"] = "DataOps-Harness"
             commit_env["GIT_AUTHOR_EMAIL"] = "harness@dataops.local"
@@ -1059,58 +1295,69 @@ class PromotionService:
         *,
         loop: HarnessLoop | None,
     ) -> RunState:
-        if state.status != "AWAITING_APPROVAL":
-            raise ValueError(
-                f"Run {run_id!r} cannot be rejected in status {state.status!r}; "
-                "expected 'AWAITING_APPROVAL'."
-            )
-
+        project = self._project or discover_project(self.prod_workspace)
+        lock_timeout = project.manifest.promotion.lock_timeout_seconds
+        initial_trace_id = str(state.metadata.get("trace_id") or "")
         limits = self.policies.limits
-        if state.rejection_count >= limits.max_rejections:
-            raise ValueError(
-                f"Run {run_id!r} reached max rejections ({limits.max_rejections})."
+        ext = limits.rejection_turn_extension
+        feedback = ""
+
+        with run_hitl_lock(self.runs_dir, run_id, timeout_seconds=lock_timeout):
+            state = store.load_latest()
+            if initial_trace_id and not state.metadata.get("trace_id"):
+                state.metadata["trace_id"] = initial_trace_id
+            if state.status != "AWAITING_APPROVAL":
+                raise ValueError(
+                    f"Run {run_id!r} cannot be rejected in status {state.status!r}; "
+                    "expected 'AWAITING_APPROVAL'."
+                )
+
+            if state.rejection_count >= limits.max_rejections:
+                raise ValueError(
+                    f"Run {run_id!r} reached max rejections ({limits.max_rejections})."
+                )
+
+            state.rejection_count += 1
+            rejections = state.metadata.setdefault("rejections", [])
+            rejections.append(
+                {
+                    "attempt": state.rejection_count,
+                    "reason": cleaned_reason,
+                    "ts": datetime.now(UTC).isoformat(),
+                }
             )
 
-        ext = limits.rejection_turn_extension
-        state.rejection_count += 1
-        rejections = state.metadata.setdefault("rejections", [])
-        rejections.append(
-            {
-                "attempt": state.rejection_count,
-                "reason": cleaned_reason,
-                "ts": datetime.now(UTC).isoformat(),
-            }
-        )
+            feedback = (
+                f"[HiTL REJECTION {state.rejection_count}/{limits.max_rejections}] "
+                f"Reviewer rejected proposed fix: {cleaned_reason}\n"
+                f"Granted +{ext} extra turns; revise your investigation and shadow patch cleanly."
+            )
 
-        feedback = (
-            f"[HiTL REJECTION {state.rejection_count}/{limits.max_rejections}] "
-            f"Reviewer rejected proposed fix: {cleaned_reason}\n"
-            f"Granted +{ext} extra turns; revise your investigation and shadow patch cleanly."
-        )
+            state.status = "RUNNING"
+            if loop is not None:
+                store.append(
+                    "hitl_rejected",
+                    state,
+                    detail={"attempt": state.rejection_count, "reason": cleaned_reason},
+                )
+            else:
+                state.max_turns += ext
+                state.messages.append(Message(role="user", content=feedback))
+                store.append(
+                    "hitl_rejected",
+                    state,
+                    detail={
+                        "attempt": state.rejection_count,
+                        "reason": cleaned_reason,
+                        "extra_turns": ext,
+                    },
+                )
 
         if loop is not None:
-            store.append(
-                "hitl_rejected",
-                state,
-                detail={"attempt": state.rejection_count, "reason": cleaned_reason},
-            )
             return loop.resume(
                 run_id,
                 extra_message=feedback,
                 extra_turns=ext,
                 is_rejection_extension=True,
             )
-
-        state.max_turns += ext
-        state.messages.append(Message(role="user", content=feedback))
-        state.status = "RUNNING"
-        store.append(
-            "hitl_rejected",
-            state,
-            detail={
-                "attempt": state.rejection_count,
-                "reason": cleaned_reason,
-                "extra_turns": ext,
-            },
-        )
         return state
