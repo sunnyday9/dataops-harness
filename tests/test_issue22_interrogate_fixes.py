@@ -207,7 +207,12 @@ class _TinyLineage(LineageAdapterBase):
         return self.shared_ancestors(table_names)
 
     def affected_downstream(self, changed_paths: list[str]) -> AffectedSubgraph:
-        return AffectedSubgraph(changed_paths=changed_paths)
+        return AffectedSubgraph(
+            changed_paths=changed_paths,
+            spark_jobs=[],
+            dbt_models=[],
+            affected_assets=[],
+        )
 
 
 def _init_repo(
@@ -1084,6 +1089,7 @@ def test_f10_manifest_promotion_config_rejects_non_finite_and_overlong_prefix() 
 
 def test_r1_leading_zero_octal_symlink_submodule_and_grep_search_blocked(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R1: Leading-zero octal symlink/submodule modes and grep_search symlinks are blocked."""
     secret = tmp_path / "host_secret.txt"
@@ -1099,7 +1105,17 @@ def test_r1_leading_zero_octal_symlink_submodule_and_grep_search_blocked(
     _git(ws, "commit", "-m", "init")
 
     reg = ToolRegistry(workspace_dir=ws)
-    for octal_mode in ("0120000", "00120000", "0160000"):
+    for octal_mode in (
+        "0120000",
+        "00120000",
+        "0160000",
+        " 120000",
+        "+120000",
+        "+0120000",
+        "\t120000",
+        " 160000",
+        "+160000",
+    ):
         patch = (
             f"diff --git a/spark_jobs/leak b/spark_jobs/leak\n"
             f"new file mode {octal_mode}\n"
@@ -1113,6 +1129,28 @@ def test_r1_leading_zero_octal_symlink_submodule_and_grep_search_blocked(
         assert res.is_error is True
         assert res.blocked is True
         assert not (ws / "spark_jobs" / "leak").exists()
+
+    for hdr_variant in (
+        "deleted file mode  120000",
+        "deleted file mode +120000",
+        "new mode  +120000",
+        "index 1111111..2222222  120000",
+        "index 1111111..2222222 +120000",
+        "index 1111111..2222222  +160000",
+    ):
+        bad_hdr_patch = (
+            "diff --git a/spark_jobs/job.py b/spark_jobs/job.py\n"
+            f"{hdr_variant}\n"
+            "--- a/spark_jobs/job.py\n"
+            "+++ b/spark_jobs/job.py\n"
+            "@@ -1 +1 @@\n"
+            "-print(1)\n"
+            "+print(2)\n"
+        )
+        with pytest.raises(PermissionError):
+            extract_raw_patch_paths(bad_hdr_patch)
+        res = reg.execute(ToolCall(id=f"h-{hdr_variant}", name="apply_patch", arguments={"patch": bad_hdr_patch}))
+        assert res.is_error is True and res.blocked is True
 
     # Even if an external symlink already exists inside workspace, grep_search must skip it.
     os.symlink(secret, ws / "spark_jobs" / "ext_leak.txt")
@@ -1128,6 +1166,37 @@ def test_r1_leading_zero_octal_symlink_submodule_and_grep_search_blocked(
         )
     )
     assert grep_direct.is_error is True and grep_direct.blocked is True
+
+    # Rollback in local_replay must also clean up newly created empty directories at patch targets.
+    rb_repo, _ = _init_repo(tmp_path, "rb_empty_dir", with_bare=False)
+    rb_runs = tmp_path / "rb_runs"
+    dir_patch = (
+        "diff --git a/models/submod b/models/submod\n"
+        "new file mode 100644\n"
+        "index 0000000..e69de29\n"
+    )
+    _record_awaiting(
+        rb_runs,
+        "rb-dir",
+        "INC-RB-DIR",
+        dir_patch,
+        ["models/submod"],
+        workspace=rb_repo,
+    )
+    orig_run = subprocess.run
+
+    def _dir_side_effect_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and cmd[-2:] == ["apply", "-"]:
+            (rb_repo / "models" / "submod").mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("src.core.promotion.create_shadow_backend", lambda *a, **kw: _FakeReplayBackend())
+    monkeypatch.setattr("src.core.promotion.subprocess.run", _dir_side_effect_run)
+    svc = PromotionService(rb_repo, rb_runs, lineage_adapter=_TinyLineage())
+    with pytest.raises(RuntimeError, match="Production git commit failed"):
+        svc.approve("rb-dir")
+    assert not (rb_repo / "models" / "submod").exists()
 
 
 def test_r2_pr_body_unclosed_tilde_fence_and_incident_id_marker_neutralized(

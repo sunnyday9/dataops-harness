@@ -7,12 +7,13 @@ import subprocess
 from pathlib import Path
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-_FORBIDDEN_MODE_LINE_RE = re.compile(
-    r"^(?:new file |deleted file |old file |old |new )?mode 0*(?:120|160)\d*\b",
+_ALLOWED_PATCH_MODES = frozenset({"100644", "100755"})
+_MODE_HEADER_RE = re.compile(
+    r"^(?:new\s+file\s+|deleted\s+file\s+|old\s+file\s+|old\s+|new\s+)?mode(?:\s+(.*))?$",
     re.IGNORECASE,
 )
-_FORBIDDEN_INDEX_MODE_RE = re.compile(
-    r"^index [0-9a-f]+\.\.[0-9a-f]+ 0*(?:120|160)\d*\b",
+_INDEX_HEADER_RE = re.compile(
+    r"^index\s+[0-9a-f]+\.\.[0-9a-f]+(?:\s+(.*))?$",
     re.IGNORECASE,
 )
 _GIT_C_ESCAPE_MAP = {
@@ -224,10 +225,20 @@ def extract_raw_patch_paths(patch_text: str) -> list[str]:
             new_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
             continue
 
-        if _FORBIDDEN_MODE_LINE_RE.match(hdr) or _FORBIDDEN_INDEX_MODE_RE.match(hdr):
-            raise PermissionError(
-                "Symbolic link or submodule modifications in apply_patch are forbidden."
-            )
+        mode_match = _MODE_HEADER_RE.match(hdr)
+        if mode_match is not None:
+            mode_val = (mode_match.group(1) or "").strip()
+            if mode_val not in _ALLOWED_PATCH_MODES:
+                raise PermissionError(
+                    "Symbolic link or submodule (non-regular file mode) in apply_patch is forbidden."
+                )
+        index_match = _INDEX_HEADER_RE.match(hdr)
+        if index_match is not None:
+            index_mode = (index_match.group(1) or "").strip()
+            if index_mode and index_mode not in _ALLOWED_PATCH_MODES:
+                raise PermissionError(
+                    "Symbolic link or submodule (non-regular file mode) in apply_patch is forbidden."
+                )
 
         if hdr.startswith("diff --git "):
             _flush_pending_diff()

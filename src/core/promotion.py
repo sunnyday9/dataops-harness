@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import shutil
 import subprocess
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -161,7 +162,7 @@ def _verify_staged_checkout_safety(
         entry = raw_entry.decode("utf-8", errors="replace")
         meta, _sep, staged_path = entry.partition("\t")
         mode = meta.split(None, 1)[0] if meta.strip() else ""
-        if mode.startswith(("120", "160")):
+        if mode not in {"100644", "100755"}:
             raise PermissionError(
                 f"Symbolic link or submodule staged at {staged_path!r} (mode {mode}) is forbidden."
             )
@@ -542,7 +543,7 @@ class PromotionService:
             state = store.load_latest()
             if trace_id and not state.metadata.get("trace_id"):
                 state.metadata["trace_id"] = trace_id
-            packet, normalized_diff, patch_paths, changed_files, all_patch_paths = (
+            packet, normalized_diff, _patch_paths, changed_files, all_patch_paths = (
                 self._validate_ready_state(run_id, state)
             )
             shadow = packet.shadow_verification
@@ -573,8 +574,9 @@ class PromotionService:
             pre_dirty = _list_dirty_paths(self.prod_workspace)
             newly_created_files = [
                 rel
-                for rel in dict.fromkeys([*changed_files, *patch_paths])
+                for rel in dict.fromkeys([*changed_files, *all_patch_paths])
                 if not (self.prod_workspace / rel).exists()
+                and not (self.prod_workspace / rel).is_symlink()
             ]
             snapshot = replay_backend.snapshot_production(
                 run_id, self.runs_dir, affected=affected
@@ -665,17 +667,22 @@ class PromotionService:
                     text=True,
                 )
                 new_untracked = _list_untracked_files(self.prod_workspace) - pre_untracked
+                newly_created_set = set(newly_created_files)
                 for created_rel in dict.fromkeys([*newly_created_files, *sorted(new_untracked)]):
                     created_path = self.prod_workspace / created_rel
                     if created_path.is_file() or created_path.is_symlink():
                         created_path.unlink()
-                        parent = created_path.parent
-                        while parent != self.prod_workspace:
-                            try:
-                                parent.rmdir()
-                            except OSError:
-                                break
-                            parent = parent.parent
+                    elif created_path.is_dir() and created_rel in newly_created_set:
+                        shutil.rmtree(created_path)
+                    else:
+                        continue
+                    parent = created_path.parent
+                    while parent != self.prod_workspace:
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            break
+                        parent = parent.parent
                 try:
                     replay_backend.restore_production(snapshot)
                 finally:
