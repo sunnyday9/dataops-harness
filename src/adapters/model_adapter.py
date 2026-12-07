@@ -137,12 +137,53 @@ class ModelAdapter(ABC):
         """Send a stateless turn request and return normalized output and usage."""
 
 
-def _retry_delay_seconds(exc: Exception, attempt: int) -> float | None:
-    """Return bounded exponential backoff seconds for transient HTTP/network failures."""
+_RATE_LIMIT_PHRASES = (
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "resource_exhausted",
+    "resource exhausted",
+    "quota exceeded",
+    "insufficient_quota",
+    "daily limit",
+    "requests per minute",
+    "requests per day",
+    "tokens per minute",
+    "error code: 429",
+    "http 429",
+)
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
     response = getattr(exc, "response", None)
     status_code = getattr(exc, "status_code", None)
     if status_code is None and response is not None:
         status_code = getattr(response, "status_code", None)
+    return status_code if isinstance(status_code, int) else None
+
+
+def is_rate_limit_or_quota_error(exc: BaseException) -> bool:
+    """Return True when `exc` (or its cause chain) indicates HTTP 429 or quota exhaustion."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if _extract_status_code(cur) == 429:
+            return True
+        cls_lower = type(cur).__name__.lower()
+        if "ratelimit" in cls_lower or "resourceexhausted" in cls_lower or "quota" in cls_lower:
+            return True
+        msg_lower = str(cur).lower()
+        if any(phrase in msg_lower for phrase in _RATE_LIMIT_PHRASES):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _retry_delay_seconds(exc: Exception, attempt: int) -> float | None:
+    """Return bounded exponential backoff seconds for transient HTTP/network failures."""
+    response = getattr(exc, "response", None)
+    status_code = _extract_status_code(exc)
     cls_name = type(exc).__name__
     is_transient = (
         status_code in {429, 500, 502, 503, 504}
