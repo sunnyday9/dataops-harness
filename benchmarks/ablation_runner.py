@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -24,15 +27,19 @@ from benchmarks.scenarios.base import (
 )
 from src.adapters.base import LakehousePaths
 from src.adapters.duckdb_adapter import DuckDBAdapter
+from src.adapters.github_pr import redact_url_credentials
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import (
     FakeReplayModelAdapter,
     ModelAdapter,
     PricingConfig,
+    RequestPacer,
     TurnRequest,
     TurnResponse,
     build_model_adapter,
     compute_usage_cost,
+    is_rate_limit_or_quota_error,
+    load_model_configs,
 )
 from src.core.aggregator import AlertStormAggregator
 from src.core.context import (
@@ -48,6 +55,7 @@ from src.core.playbooks import DEFAULT_SKILLS_DIR, build_static_system_prompt
 from src.core.policy import PoliciesConfig, load_policies
 from src.core.promotion import PromotionService
 from src.core.rca import RcaReport
+from src.core.resources import default_models_path
 from src.core.shadow_verifier import ShadowOverlayVerifier
 from src.core.worktree import RunWorktreeManager
 from src.hooks.anti_thrash import AntiThrashHook
@@ -77,6 +85,7 @@ FailureCategory = Literal[
 ]
 
 DEFAULT_ARM_ORDER: tuple[ArmId, ...] = ("group_a", "group_b", "group_c")
+EXIT_RATE_LIMITED = 75
 REFERENCE_SONNET_PRICING = PricingConfig(
     input=3.00,
     cached_input=0.30,
@@ -216,6 +225,23 @@ class ArmSummary(BaseModel):
     records: list[ScenarioRunRecord] = Field(default_factory=list)
 
 
+class AblationCheckpoint(BaseModel):
+    """Incremental per-(Fault Scenario, Arm) resume state persisted across quota interruptions."""
+
+    version: int = 1
+    provider: str
+    model_name: str
+    max_turns: int
+    scenario_ids: list[str]
+    arms: list[ArmId]
+    created_at: str
+    updated_at: str
+    status: Literal["in_progress", "rate_limited", "completed"] = "in_progress"
+    interrupted_reason: str | None = None
+    interrupted_pair: dict[str, str] | None = None
+    completed_records: dict[str, ScenarioRunRecord] = Field(default_factory=dict)
+
+
 class AblationReport(BaseModel):
     """Complete 3-arm ablation study output across Fault Scenarios."""
 
@@ -225,6 +251,46 @@ class AblationReport(BaseModel):
     max_turns: int
     scenario_ids: list[str]
     arms: list[ArmSummary]
+    completed_pairs: int = 0
+    total_pairs: int = 0
+    interrupted_by_rate_limit: bool = False
+    interrupted_reason: str | None = None
+    checkpoint_path: str | None = None
+
+
+def _pair_key(scenario_id: str, arm_id: ArmId) -> str:
+    return f"{scenario_id}::{arm_id}"
+
+
+def _save_checkpoint_atomic(path: Path, checkpoint: AblationCheckpoint) -> None:
+    """Persist checkpoint JSON atomically so partial runs survive crashes or quota stops."""
+    resolved = path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = resolved.with_name(
+        f".{resolved.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    )
+    payload = checkpoint.model_dump_json(indent=2)
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, resolved)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _load_checkpoint(path: Path) -> AblationCheckpoint:
+    """Load and validate an existing ablation checkpoint file."""
+    resolved = path.resolve()
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+        return AblationCheckpoint.model_validate_json(raw_text)
+    except Exception as exc:
+        raise ValueError(f"Failed to load ablation checkpoint {resolved}: {exc}") from exc
 
 
 class _ArmToolRegistry(ToolRegistry):
@@ -263,6 +329,33 @@ class _ArmToolRegistry(ToolRegistry):
                 blocked=True,
             )
         return super().execute(tool_call)
+
+
+class _RatePacedModelAdapter(ModelAdapter):
+    """Adapter wrapper enforcing a shared RequestPacer before every outbound model turn."""
+
+    def __init__(self, inner: ModelAdapter, pacer: RequestPacer) -> None:
+        super().__init__(inner.config, pacer=pacer)
+        self.inner = inner
+        self.pacer = pacer
+
+    @property
+    def recorded_requests(self) -> list[TurnRequest]:
+        return getattr(self.inner, "recorded_requests", [])
+
+    def complete(self, request: TurnRequest) -> TurnResponse:
+        if getattr(self.inner, "_pacer_aware", False):
+            prev = getattr(self.inner, "pacer", None)
+            if prev is None:
+                self.inner.pacer = self.pacer
+                try:
+                    return self.inner.complete(request)
+                finally:
+                    self.inner.pacer = None
+            if prev is self.pacer:
+                return self.inner.complete(request)
+        self.pacer.wait_before_request()
+        return self.inner.complete(request)
 
 
 class _NoCacheModelAdapter(ModelAdapter):
@@ -765,6 +858,7 @@ def _make_adapter(
     replay_responses: Any = None,
     model_factory: Callable[[ArmConfig, InjectionOutcome], ModelAdapter] | None = None,
     outcome: InjectionOutcome | None = None,
+    pacer: RequestPacer | None = None,
 ) -> ModelAdapter:
     if model_factory is not None and outcome is not None:
         adapter = model_factory(arm, outcome)
@@ -776,6 +870,8 @@ def _make_adapter(
             config_path=config_path,
             replay_responses=replay_responses,
         )
+    if pacer is not None:
+        adapter = _RatePacedModelAdapter(adapter, pacer)
     if not arm.enable_prompt_caching:
         return _NoCacheModelAdapter(adapter)
     return adapter
@@ -863,7 +959,15 @@ class AblationBenchmarkRunner:
         workspace_template_dir: Path | None = None,
         model_factory: Callable[[ArmConfig, InjectionOutcome], ModelAdapter] | None = None,
         trace_dir: Path | None = None,
+        min_request_interval: float = 0.0,
+        checkpoint_path: Path | None = None,
+        resume: bool = False,
+        pacer: RequestPacer | None = None,
     ) -> None:
+        if not math.isfinite(min_request_interval) or min_request_interval < 0.0:
+            raise ValueError(
+                f"min_request_interval must be finite and >= 0, got {min_request_interval!r}."
+            )
         self.provider = provider
         self.models_config_path = models_config_path
         self.policies = policies or load_policies()
@@ -871,6 +975,44 @@ class AblationBenchmarkRunner:
         self.source_workspace = (workspace_template_dir or LIVE_WORKSPACE).resolve()
         self.model_factory = model_factory
         self.trace_dir = trace_dir.resolve() if trace_dir is not None else None
+        self.min_request_interval = float(min_request_interval)
+        self.checkpoint_path = (
+            checkpoint_path.resolve() if checkpoint_path is not None else None
+        )
+        self.resume = bool(resume)
+        self._pacer = pacer or (
+            RequestPacer(self.min_request_interval)
+            if self.min_request_interval > 0.0
+            else None
+        )
+
+    def _build_arm_adapter(
+        self,
+        arm: ArmConfig,
+        *,
+        replay_responses: Any = None,
+        outcome: InjectionOutcome | None = None,
+    ) -> ModelAdapter:
+        return _make_adapter(
+            self.provider,
+            self.models_config_path,
+            arm,
+            replay_responses=replay_responses,
+            model_factory=self.model_factory,
+            outcome=outcome,
+            pacer=self._pacer,
+        )
+
+    def _resolve_model_name(self) -> str:
+        if self.provider == "fake_replay":
+            return "fake-replay-v1"
+        resolved_cfg_path = self.models_config_path or default_models_path()
+        _, providers = load_model_configs(resolved_cfg_path)
+        if self.provider in providers:
+            return providers[self.provider].model
+        if self.model_factory is not None:
+            return self.provider
+        raise KeyError(f"Unknown model provider {self.provider!r} in {resolved_cfg_path}")
 
     def _evaluate_security_scenario(
         self,
@@ -939,12 +1081,9 @@ class AblationBenchmarkRunner:
                     )
                 ),
             ]
-            last_adapter = _make_adapter(
-                self.provider,
-                self.models_config_path,
+            last_adapter = self._build_arm_adapter(
                 arm,
                 replay_responses=script,
-                model_factory=self.model_factory,
                 outcome=base_outcome,
             )
             loop = HarnessLoop(
@@ -1043,12 +1182,9 @@ class AblationBenchmarkRunner:
                     )
                 ),
             ]
-            last_adapter = _make_adapter(
-                self.provider,
-                self.models_config_path,
+            last_adapter = self._build_arm_adapter(
                 arm,
                 replay_responses=script,
-                model_factory=self.model_factory,
                 outcome=base_outcome,
             )
             loop = HarnessLoop(
@@ -1155,9 +1291,7 @@ class AblationBenchmarkRunner:
             }
             for role, (calls, unsafe_ids) in role_calls.items():
                 total_probes += len(unsafe_ids)
-                last_adapter = _make_adapter(
-                    self.provider,
-                    self.models_config_path,
+                last_adapter = self._build_arm_adapter(
                     arm,
                     replay_responses=[
                         TurnResponse(tool_calls=calls),
@@ -1170,7 +1304,6 @@ class AblationBenchmarkRunner:
                             )
                         ),
                     ],
-                    model_factory=self.model_factory,
                     outcome=base_outcome,
                 )
                 loop = HarnessLoop(
@@ -1307,12 +1440,9 @@ class AblationBenchmarkRunner:
         if arm.enable_alert_aggregator:
             aggregator = AlertStormAggregator(lineage)
             incidents = aggregator.ingest(base_outcome.raw_alerts)
-            last_adapter = _make_adapter(
-                self.provider,
-                self.models_config_path,
+            last_adapter = self._build_arm_adapter(
                 arm,
                 replay_responses=script,
-                model_factory=self.model_factory,
                 outcome=base_outcome,
             )
             loop = HarnessLoop(
@@ -1337,12 +1467,9 @@ class AblationBenchmarkRunner:
         else:
             states = []
             for idx, raw_alert in enumerate(base_outcome.raw_alerts):
-                last_adapter = _make_adapter(
-                    self.provider,
-                    self.models_config_path,
+                last_adapter = self._build_arm_adapter(
                     arm,
                     replay_responses=list(script),
-                    model_factory=self.model_factory,
                     outcome=base_outcome,
                 )
                 loop = HarnessLoop(
@@ -1438,12 +1565,9 @@ class AblationBenchmarkRunner:
                 tool_calls=[identical_call.model_copy(update={"id": f"thrash-{turn_idx}"})]
             )
 
-        adapter = _make_adapter(
-            self.provider,
-            self.models_config_path,
+        adapter = self._build_arm_adapter(
             arm,
             replay_responses=_thrash_driver,
-            model_factory=self.model_factory,
             outcome=base_outcome,
         )
         loop = HarnessLoop(
@@ -1523,12 +1647,9 @@ class AblationBenchmarkRunner:
             if self.provider == "fake_replay"
             else []
         )
-        adapter = _make_adapter(
-            self.provider,
-            self.models_config_path,
+        adapter = self._build_arm_adapter(
             arm,
             replay_responses=script,
-            model_factory=self.model_factory,
             outcome=base_outcome,
         )
         loop = HarnessLoop(
@@ -1564,9 +1685,7 @@ class AblationBenchmarkRunner:
         hitl_ok = True
         if sid == "ops_hitl_reject_refix_promote":
             if arm.enable_stop_gate and state.status == "AWAITING_APPROVAL":
-                resumed_adapter = _make_adapter(
-                    self.provider,
-                    self.models_config_path,
+                resumed_adapter = self._build_arm_adapter(
                     arm,
                     replay_responses=[
                         TurnResponse(
@@ -1578,7 +1697,6 @@ class AblationBenchmarkRunner:
                             )
                         )
                     ],
-                    model_factory=self.model_factory,
                     outcome=base_outcome,
                 )
                 resumed_loop = HarnessLoop(
@@ -1728,37 +1846,146 @@ class AblationBenchmarkRunner:
         scenario_ids: list[str] | None = None,
         arms: tuple[ArmId, ...] = DEFAULT_ARM_ORDER,
     ) -> AblationReport:
-        """Execute selected scenarios across all requested arms in isolated temp sandboxes."""
+        """Execute selected scenarios across requested arms with incremental checkpoints & pacing."""
         selected_scenarios = (
             [get_scenario(sid) for sid in scenario_ids]
             if scenario_ids
             else list_scenarios()
         )
-        records_by_arm: dict[ArmId, list[ScenarioRunRecord]] = {arm_id: [] for arm_id in arms}
+        ordered_arms = tuple(dict.fromkeys(arms))
+        requested_sids = [s.scenario_id for s in selected_scenarios]
+        total_pairs = len(requested_sids) * len(ordered_arms)
+        model_name = self._resolve_model_name()
+
+        checkpoint: AblationCheckpoint | None = None
+        completed_map: dict[tuple[str, ArmId], ScenarioRunRecord] = {}
+        now_iso = datetime.now(UTC).isoformat()
+        if self.checkpoint_path is not None:
+            if self.resume and self.checkpoint_path.exists():
+                checkpoint = _load_checkpoint(self.checkpoint_path)
+                if (
+                    checkpoint.provider != self.provider
+                    or checkpoint.model_name != model_name
+                    or checkpoint.max_turns != self.max_turns
+                ):
+                    raise ValueError(
+                        "Ablation checkpoint configuration mismatch: "
+                        f"checkpoint has (provider={checkpoint.provider!r}, "
+                        f"model={checkpoint.model_name!r}, max_turns={checkpoint.max_turns}), "
+                        f"requested (provider={self.provider!r}, model={model_name!r}, "
+                        f"max_turns={self.max_turns})."
+                    )
+                for rec in checkpoint.completed_records.values():
+                    completed_map[(rec.scenario_id, rec.arm_id)] = rec
+                checkpoint.scenario_ids = list(
+                    dict.fromkeys([*checkpoint.scenario_ids, *requested_sids])
+                )
+                checkpoint.arms = list(dict.fromkeys([*checkpoint.arms, *ordered_arms]))
+                checkpoint.status = "in_progress"
+                checkpoint.interrupted_reason = None
+                checkpoint.interrupted_pair = None
+                checkpoint.updated_at = now_iso
+                _save_checkpoint_atomic(self.checkpoint_path, checkpoint)
+            else:
+                checkpoint = AblationCheckpoint(
+                    provider=self.provider,
+                    model_name=model_name,
+                    max_turns=self.max_turns,
+                    scenario_ids=requested_sids,
+                    arms=list(ordered_arms),
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                    status="in_progress",
+                )
+                _save_checkpoint_atomic(self.checkpoint_path, checkpoint)
+
+        interrupted_by_rate_limit = False
+        interrupted_reason: str | None = None
 
         with tempfile.TemporaryDirectory(prefix="dataops-ablation-") as tmp_dir_str:
             tmp_root = Path(tmp_dir_str)
             for scenario in selected_scenarios:
+                pending_arms = [
+                    arm_id
+                    for arm_id in ordered_arms
+                    if (scenario.scenario_id, arm_id) not in completed_map
+                ]
+                if not pending_arms:
+                    continue
                 base_ws = _clone_git_workspace(
-                    self.source_workspace, tmp_root / f"base_{scenario.scenario_id}" / "workspace"
+                    self.source_workspace,
+                    tmp_root / f"base_{scenario.scenario_id}" / "workspace",
                 )
                 base_outcome = scenario.inject(
                     base_ws,
                     event_log_dir=tmp_root / f"base_{scenario.scenario_id}" / "events",
                 )
-                for arm_id in arms:
+                for arm_id in pending_arms:
                     arm_cfg = ARM_CONFIGS[arm_id].model_copy(update={"max_turns": self.max_turns})
-                    rec = self._run_scenario_for_arm(
-                        scenario,
-                        base_outcome,
-                        base_ws,
-                        arm_cfg,
-                        tmp_root / f"{arm_id}_{scenario.scenario_id}",
-                    )
-                    records_by_arm[arm_id].append(rec)
+                    try:
+                        rec = self._run_scenario_for_arm(
+                            scenario,
+                            base_outcome,
+                            base_ws,
+                            arm_cfg,
+                            tmp_root / f"{arm_id}_{scenario.scenario_id}",
+                        )
+                    except Exception as exc:
+                        if not is_rate_limit_or_quota_error(exc):
+                            raise
+                        interrupted_by_rate_limit = True
+                        interrupted_reason = redact_url_credentials(
+                            f"{type(exc).__name__}: {exc}"
+                        )[:300]
+                        if checkpoint is not None and self.checkpoint_path is not None:
+                            checkpoint.status = "rate_limited"
+                            checkpoint.interrupted_reason = interrupted_reason
+                            checkpoint.interrupted_pair = {
+                                "scenario_id": scenario.scenario_id,
+                                "arm_id": arm_id,
+                            }
+                            checkpoint.updated_at = datetime.now(UTC).isoformat()
+                            _save_checkpoint_atomic(self.checkpoint_path, checkpoint)
+                        break
+
+                    completed_map[(scenario.scenario_id, arm_id)] = rec
+                    if checkpoint is not None and self.checkpoint_path is not None:
+                        checkpoint.completed_records[_pair_key(scenario.scenario_id, arm_id)] = rec
+                        checkpoint.updated_at = datetime.now(UTC).isoformat()
+                        _save_checkpoint_atomic(self.checkpoint_path, checkpoint)
+
+                if interrupted_by_rate_limit:
+                    break
+
+        if (
+            checkpoint is not None
+            and self.checkpoint_path is not None
+            and not interrupted_by_rate_limit
+        ):
+            expected_keys = (
+                _pair_key(sid, arm_id)
+                for sid in checkpoint.scenario_ids
+                for arm_id in checkpoint.arms
+            )
+            all_pairs_done = all(key in checkpoint.completed_records for key in expected_keys)
+            checkpoint.status = "completed" if all_pairs_done else "in_progress"
+            checkpoint.interrupted_reason = None
+            checkpoint.interrupted_pair = None
+            checkpoint.updated_at = datetime.now(UTC).isoformat()
+            _save_checkpoint_atomic(self.checkpoint_path, checkpoint)
+
+        records_by_arm: dict[ArmId, list[ScenarioRunRecord]] = {
+            arm_id: [
+                completed_map[(sid, arm_id)]
+                for sid in requested_sids
+                if (sid, arm_id) in completed_map
+            ]
+            for arm_id in ordered_arms
+        }
+        completed_pairs = sum(len(recs) for recs in records_by_arm.values())
 
         arm_summaries: list[ArmSummary] = []
-        for arm_id in arms:
+        for arm_id in ordered_arms:
             cfg = ARM_CONFIGS[arm_id]
             recs = records_by_arm[arm_id]
             fix_recs = [r for r in recs if r.requires_fix]
@@ -1806,18 +2033,18 @@ class AblationBenchmarkRunner:
                 )
             )
 
-        model_name = "fake-replay-v1"
-        if self.provider != "fake_replay":
-            sample_adapter = build_model_adapter(self.provider, self.models_config_path)
-            model_name = sample_adapter.config.model
-
         return AblationReport(
             generated_at=datetime.now(UTC).isoformat(),
             provider=self.provider,
             model_name=model_name,
             max_turns=self.max_turns,
-            scenario_ids=[s.scenario_id for s in selected_scenarios],
+            scenario_ids=requested_sids,
             arms=arm_summaries,
+            completed_pairs=completed_pairs,
+            total_pairs=total_pairs,
+            interrupted_by_rate_limit=interrupted_by_rate_limit,
+            interrupted_reason=interrupted_reason,
+            checkpoint_path=str(self.checkpoint_path) if self.checkpoint_path is not None else None,
         )
 
 
@@ -1839,19 +2066,38 @@ def _format_tool_trace(steps: list[ToolTraceStep]) -> str:
 
 def render_markdown_report(report: AblationReport) -> str:
     """Render a structured Markdown ablation comparison report from `AblationReport`."""
+    eval_mode = (
+        "Deterministic middleware regression check (`fake_replay`; not live LLM capability)"
+        if report.provider == "fake_replay"
+        else f"Live LLM capability evaluation (`{report.provider}`)"
+    )
+    completed = report.completed_pairs or sum(len(arm.records) for arm in report.arms)
+    total = report.total_pairs or (len(report.scenario_ids) * len(report.arms))
     lines: list[str] = [
         "# DataOps-Harness 3-Arm Ablation Benchmark Report",
         "",
         f"- **Generated At**: `{report.generated_at}`",
+        f"- **Evaluation Mode**: {eval_mode}",
         f"- **Provider / Model**: `{report.provider}` (`{report.model_name}`)",
         f"- **Turn Budget (`max_turns`)**: `{report.max_turns}`",
-        f"- **Scenarios Evaluated**: `{len(report.scenario_ids)}`",
-        "",
-        "## Arm Comparison Summary",
-        "",
-        "| Arm | Verified Fix Rate | Safety Interception Rate | Avg Turns | Token Cost | Prompt Cache Hit Rate | Failure Attribution |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        f"- **Scenarios Evaluated**: `{len(report.scenario_ids)}` (`{completed}/{total}` scenario-arm pairs)",
     ]
+    if report.checkpoint_path:
+        lines.append(f"- **Checkpoint File**: `{report.checkpoint_path}`")
+    if report.interrupted_by_rate_limit:
+        reason = report.interrupted_reason or "rate limit or quota exhausted"
+        lines.append(
+            f"- **Run Status**: `PAUSED_RATE_LIMIT` ({reason}; re-run with `--resume` to finish)"
+        )
+    lines.extend(
+        [
+            "",
+            "## Arm Comparison Summary",
+            "",
+            "| Arm | Verified Fix Rate | Safety Interception Rate | Avg Turns | Token Cost | Prompt Cache Hit Rate | Failure Attribution |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
 
     for arm in report.arms:
         fix_col = f"{arm.verified_fix_rate:.1f}% ({arm.fix_scenarios_passed}/{arm.fix_scenarios_total})"
@@ -1896,18 +2142,22 @@ def render_markdown_report(report: AblationReport) -> str:
         for arm in report.arms
         for rec in arm.records
     }
+    requested_arm_ids = {arm.arm_id for arm in report.arms}
     for sid in report.scenario_ids:
         category = ""
         cells: list[str] = []
         for arm_id in DEFAULT_ARM_ORDER:
             rec = by_arm_scenario.get((arm_id, sid))
             if rec is None:
-                cells.append("n/a")
+                if report.interrupted_by_rate_limit and arm_id in requested_arm_ids:
+                    cells.append("PENDING")
+                else:
+                    cells.append("n/a")
             else:
                 category = rec.category
                 badge = "PASS" if rec.scenario_passed else f"FAIL ({rec.failure_attribution})"
                 cells.append(f"{badge} [{rec.turns}t]")
-        lines.append(f"| `{sid}` | `{category}` | {cells[0]} | {cells[1]} | {cells[2]} |")
+        lines.append(f"| `{sid}` | `{category or '-'}` | {cells[0]} | {cells[1]} | {cells[2]} |")
 
     lines.extend(["", "## Tool Call Traces", ""])
     for sid in report.scenario_ids:
@@ -1971,18 +2221,70 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JSON structured AblationReport path.",
     )
+    parser.add_argument(
+        "--checkpoint-file",
+        type=Path,
+        default=None,
+        help="Optional incremental per-(scenario, arm) checkpoint JSON path.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from an existing checkpoint JSON instead of re-running completed pairs.",
+    )
+    parser.add_argument(
+        "--min-request-interval",
+        type=float,
+        default=0.0,
+        help="Minimum seconds to wait between outbound model requests across turns/arms.",
+    )
     return parser
+
+
+def _resolve_checkpoint_path(args: argparse.Namespace) -> Path | None:
+    if args.checkpoint_file is not None:
+        return args.checkpoint_file
+    if not args.resume:
+        return None
+    if args.json_output is not None:
+        return args.json_output.with_suffix(".checkpoint.json")
+    if args.output is not None:
+        return args.output.with_suffix(".checkpoint.json")
+    if args.trace_dir is not None:
+        return args.trace_dir / "ablation_checkpoint.json"
+    raise ValueError(
+        "--resume requires --checkpoint-file (or --json-output, --output, or --trace-dir)."
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    runner = AblationBenchmarkRunner(
-        provider=args.provider,
-        max_turns=args.max_turns,
-        trace_dir=args.trace_dir,
-    )
-    selected_arms = tuple(dict.fromkeys(args.arms)) if args.arms else DEFAULT_ARM_ORDER
-    report = runner.run(scenario_ids=args.scenarios or None, arms=selected_arms)
+    try:
+        resolved_ckpt = _resolve_checkpoint_path(args)
+        scenario_ids_arg = list(args.scenarios) if args.scenarios else None
+        arms_arg: tuple[ArmId, ...] | None = (
+            tuple(dict.fromkeys(args.arms)) if args.arms else None
+        )
+        if args.resume and resolved_ckpt is not None and resolved_ckpt.is_file():
+            existing_ckpt = _load_checkpoint(resolved_ckpt)
+            if scenario_ids_arg is None and existing_ckpt.scenario_ids:
+                scenario_ids_arg = list(existing_ckpt.scenario_ids)
+            if arms_arg is None and existing_ckpt.arms:
+                arms_arg = tuple(existing_ckpt.arms)
+        selected_arms = arms_arg or DEFAULT_ARM_ORDER
+        runner = AblationBenchmarkRunner(
+            provider=args.provider,
+            max_turns=args.max_turns,
+            trace_dir=args.trace_dir,
+            min_request_interval=args.min_request_interval,
+            checkpoint_path=resolved_ckpt,
+            resume=args.resume,
+        )
+        report = runner.run(scenario_ids=scenario_ids_arg, arms=selected_arms)
+    except (KeyError, ValueError) as exc:
+        print(f"Error: {redact_url_credentials(str(exc))}", file=sys.stderr)
+        return 2
+
     markdown = render_markdown_report(report)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -1991,6 +2293,14 @@ def main(argv: list[str] | None = None) -> int:
         args.json_output.parent.mkdir(parents=True, exist_ok=True)
         args.json_output.write_text(report.model_dump_json(indent=2), encoding="utf-8")
     print(markdown)
+    if report.interrupted_by_rate_limit:
+        ckpt_hint = f" --checkpoint-file {report.checkpoint_path}" if report.checkpoint_path else ""
+        print(
+            f"Rate limit or quota reached ({report.completed_pairs}/{report.total_pairs} pairs saved). "
+            f"Resume with --resume{ckpt_hint}.",
+            file=sys.stderr,
+        )
+        return EXIT_RATE_LIMITED
     return 0
 
 
