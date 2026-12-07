@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
+import threading
+import time
 import types
+import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
+import anthropic
+import httpx
+import openai
 import pytest
 
 import benchmarks.ablation_runner as ablation_mod
@@ -16,14 +25,17 @@ from benchmarks.ablation_runner import (
     RequestPacer,
     _NoCacheModelAdapter,
     _RatePacedModelAdapter,
+    _save_checkpoint_atomic,
     main,
     render_markdown_report,
 )
 from benchmarks.scenarios import get_scenario
 from src.adapters.model_adapter import (
+    AnthropicMessagesAdapter,
     FakeReplayModelAdapter,
     ModelAdapter,
     OpenAIChatAdapter,
+    OpenAIResponsesAdapter,
     ProviderConfig,
     TurnRequest,
     TurnResponse,
@@ -597,3 +609,730 @@ def test_render_markdown_report_distinguishes_fake_replay_and_live_providers() -
     live_md = render_markdown_report(live_report)
     assert "Live LLM capability evaluation (`gemini_free`)" in live_md
     assert ARM_CONFIGS["group_c"].label in live_md
+
+
+def test_rate_limit_detector_quota_status_codes_and_edquot_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Detect non-429 quota payloads (403/402/502/529/400) while rejecting OSError EDQUOT."""
+    req = httpx.Request(
+        "POST", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    exc_403_oai = openai.PermissionDeniedError(
+        "Error code: 403",
+        response=httpx.Response(403, request=req),
+        body={
+            "error": {
+                "code": "insufficient_quota",
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded",
+            }
+        },
+    )
+    exc_402_oai = openai.APIStatusError(
+        "Error code: 402",
+        response=httpx.Response(402, request=req),
+        body={"error": {"code": 402, "message": "Rate limit exceeded: free-models-per-day"}},
+    )
+    exc_502_oai = openai.APIStatusError(
+        "Error code: 502",
+        response=httpx.Response(502, request=req),
+        body={
+            "error": {
+                "code": 502,
+                "metadata": {"raw": "429 Too Many Requests / RESOURCE_EXHAUSTED"},
+            }
+        },
+    )
+    exc_529_anth = anthropic.APIStatusError(
+        "Error code: 529",
+        response=httpx.Response(529, request=req),
+        body={"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
+    )
+    exc_403_anth = anthropic.PermissionDeniedError(
+        "Error code: 403",
+        response=httpx.Response(403, request=req),
+        body={
+            "type": "error",
+            "error": {"type": "rate_limit_error", "message": "Daily token quota exceeded"},
+        },
+    )
+    exc_400_oai = openai.BadRequestError(
+        "Error code: 400",
+        response=httpx.Response(400, request=req),
+        body={"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota exceeded"}},
+    )
+    urllib_429 = urllib.error.HTTPError("https://api.test/v1", 429, "Quota Exhausted", {}, None)
+
+    class _StrStatusErr(Exception):
+        status_code = "429"
+
+    assert is_rate_limit_or_quota_error(exc_403_oai) is True
+    assert is_rate_limit_or_quota_error(exc_402_oai) is True
+    assert is_rate_limit_or_quota_error(exc_502_oai) is True
+    assert is_rate_limit_or_quota_error(exc_529_anth) is True
+    assert is_rate_limit_or_quota_error(exc_403_anth) is True
+    assert is_rate_limit_or_quota_error(exc_400_oai) is True
+    assert is_rate_limit_or_quota_error(urllib_429) is True
+    assert is_rate_limit_or_quota_error(_StrStatusErr("Quota exhausted")) is True
+    assert is_rate_limit_or_quota_error(RuntimeError("API rate-limit reached, retry later")) is True
+
+    # Negative cases: disk quota OSError and non-quota 403 must NOT match.
+    edquot_err = OSError(errno.EDQUOT, os.strerror(errno.EDQUOT))
+    assert is_rate_limit_or_quota_error(edquot_err) is False
+    non_quota_403 = openai.PermissionDeniedError(
+        "Error code: 403",
+        response=httpx.Response(403, request=req),
+        body={"error": {"message": "Invalid organization access"}},
+    )
+    assert is_rate_limit_or_quota_error(non_quota_403) is False
+
+    # CLI exits with EXIT_RATE_LIMITED (75) and saves rate_limited status on HTTP 403 RESOURCE_EXHAUSTED.
+    ckpt_403 = tmp_path / "ckpt_403.json"
+    monkeypatch.setattr(
+        ablation_mod,
+        "build_model_adapter",
+        lambda **kw: _FailingModelAdapter(lambda: exc_403_oai),
+    )
+    rc_403 = main(
+        [
+            "--provider",
+            "gemini_free",
+            "--scenarios",
+            "ops_alert_storm_convergence",
+            "--arms",
+            "group_c",
+            "--checkpoint-file",
+            str(ckpt_403),
+        ]
+    )
+    assert rc_403 == EXIT_RATE_LIMITED
+    assert AblationCheckpoint.model_validate_json(
+        ckpt_403.read_text(encoding="utf-8")
+    ).status == "rate_limited"
+
+    # Runner must NOT swallow local OSError(EDQUOT) during scenario workspace clone.
+    ckpt_edquot = tmp_path / "ckpt_edquot.json"
+    orig_clone = ablation_mod._clone_git_workspace
+    clone_calls = [0]
+
+    def _edquot_clone(src: Path, dst: Path, *, preserve_git: bool = False) -> Path:
+        clone_calls[0] += 1
+        if clone_calls[0] == 2:
+            raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT))
+        return orig_clone(src, dst, preserve_git=preserve_git)
+
+    monkeypatch.setattr(ablation_mod, "_clone_git_workspace", _edquot_clone)
+    with pytest.raises(OSError) as exc_info:
+        AblationBenchmarkRunner(provider="fake_replay", checkpoint_path=ckpt_edquot).run(
+            scenario_ids=["ops_alert_storm_convergence"],
+            arms=("group_c",),
+        )
+    assert exc_info.value.errno == errno.EDQUOT
+    assert AblationCheckpoint.model_validate_json(
+        ckpt_edquot.read_text(encoding="utf-8")
+    ).status == "in_progress"
+
+
+def test_secret_redaction_strips_query_keys_and_bearer_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Query-param API keys and Bearer tokens never leak into checkpoint, reports, stdout, or stderr."""
+    ckpt = tmp_path / "sec_ckpt.json"
+    md_out = tmp_path / "sec_rep.md"
+    json_out = tmp_path / "sec_rep.json"
+    secret_msg = (
+        "429 RESOURCE_EXHAUSTED POST "
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        "?key=AIzaSyQUERY_SECRET_777&api_key=sk-proj-SECRET_888 "
+        "Authorization: Bearer sk-or-v1-BEARER_999"
+    )
+    monkeypatch.setattr(
+        ablation_mod,
+        "build_model_adapter",
+        lambda **kw: _FailingModelAdapter(lambda: _FakeRateLimitError(secret_msg, status_code=429)),
+    )
+    rc = main(
+        [
+            "--provider",
+            "gemini_free",
+            "--scenarios",
+            "ops_alert_storm_convergence",
+            "--arms",
+            "group_c",
+            "--checkpoint-file",
+            str(ckpt),
+            "--output",
+            str(md_out),
+            "--json-output",
+            str(json_out),
+        ]
+    )
+    assert rc == EXIT_RATE_LIMITED
+    captured = capsys.readouterr()
+    for text in (
+        ckpt.read_text(encoding="utf-8"),
+        md_out.read_text(encoding="utf-8"),
+        json_out.read_text(encoding="utf-8"),
+        captured.out,
+        captured.err,
+    ):
+        assert "AIzaSyQUERY_SECRET_777" not in text
+        assert "sk-proj-SECRET_888" not in text
+        assert "sk-or-v1-BEARER_999" not in text
+
+    bad_ckpt = tmp_path / "stderr_secret.json"
+    bad_ckpt.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "provider": "fake_replay",
+                "model_name": "https://api.test/v1?key=AIzaSySTDERR_456 Bearer sk-proj-STDERR_999",
+                "max_turns": 10,
+                "scenario_ids": [],
+                "arms": ["group_c"],
+                "created_at": "2026-12-07T00:00:00Z",
+                "updated_at": "2026-12-07T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_err = main(
+        [
+            "--provider",
+            "fake_replay",
+            "--max-turns",
+            "10",
+            "--checkpoint-file",
+            str(bad_ckpt),
+            "--resume",
+        ]
+    )
+    assert rc_err == 2
+    err_text = capsys.readouterr().err
+    assert "AIzaSySTDERR_456" not in err_text
+    assert "sk-proj-STDERR_999" not in err_text
+
+
+def test_all_adapters_enforce_pacer_across_retries_preflight_keys_and_wrappers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAIResponses, AnthropicMessages, FakeReplay, and wrapped adapters obey RequestPacer cleanly."""
+    req = TurnRequest(static_system_prompt="SYS", messages=[Message(role="user", content="hi")])
+
+    # 1. OpenAIResponsesAdapter disables SDK hidden retries and paces across HTTP retries.
+    req_times: list[float] = []
+
+    class _Resp429Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            return None
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            req_times.append(time.monotonic())
+            if len(req_times) <= 2:
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", "0")
+                body = json.dumps(
+                    {"error": {"message": "rate limited", "type": "rate_limit_error"}}
+                ).encode("utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            body = json.dumps(
+                {
+                    "id": "resp_1",
+                    "status": "completed",
+                    "output": [
+                        {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}
+                    ],
+                    "usage": {"input_tokens": 5, "output_tokens": 2},
+                }
+            ).encode("utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _Resp429Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("OPENAI_API_KEY", "test-oai-key")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anth-key")
+        resp_clock = [10.0]
+        resp_sleeps: list[float] = []
+
+        def _resp_sleep(sec: float) -> None:
+            resp_sleeps.append(sec)
+            resp_clock[0] += sec
+
+        resp_pacer = RequestPacer(0.5, clock=lambda: resp_clock[0], sleep_fn=_resp_sleep)
+        resp_adapter = OpenAIResponsesAdapter(
+            ProviderConfig(
+                api_protocol="openai_responses",
+                model="gpt-4.1",
+                api_key_env="OPENAI_API_KEY",
+                base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                max_retries=3,
+            ),
+            pacer=resp_pacer,
+        )
+        assert resp_adapter._get_client().max_retries == 0
+        resp_out = resp_adapter.complete(req)
+        assert resp_out.content == "ok"
+        assert len(req_times) == 3
+        assert resp_pacer.requests_paced == 3
+        assert resp_sleeps == [pytest.approx(0.5), pytest.approx(0.5)]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. AnthropicMessagesAdapter sets SDK max_retries=0 and paces retry attempts via RequestPacer.
+    anth_default = AnthropicMessagesAdapter(
+        ProviderConfig(
+            api_protocol="anthropic_messages",
+            model="claude-sonnet-4-20250514",
+            api_key_env="ANTHROPIC_API_KEY",
+            max_retries=2,
+        )
+    )
+    assert anth_default._get_client().max_retries == 0
+
+    anth_clock = [10.0]
+    anth_sleeps: list[float] = []
+
+    def _anth_sleep(sec: float) -> None:
+        anth_sleeps.append(sec)
+        anth_clock[0] += sec
+
+    anth_pacer = RequestPacer(0.5, clock=lambda: anth_clock[0], sleep_fn=_anth_sleep)
+    anth_calls = [0]
+
+    class _FakeAnthMessages:
+        def create(self, **kwargs: object) -> dict[str, object]:
+            del kwargs
+            anth_calls[0] += 1
+            if anth_calls[0] == 1:
+                err = _FakeRateLimitError("429 limited", status_code=429)
+                err.response = types.SimpleNamespace(status_code=429, headers={"Retry-After": "0"})
+                raise err
+            return {
+                "content": [{"type": "text", "text": "anth-ok"}],
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+                "stop_reason": "end_turn",
+            }
+
+    anth_client = type("_AnthC", (), {"messages": _FakeAnthMessages()})()
+    anth_adapter = AnthropicMessagesAdapter(
+        ProviderConfig(
+            api_protocol="anthropic_messages",
+            model="claude-sonnet-4-20250514",
+            max_retries=2,
+        ),
+        client=anth_client,
+        pacer=anth_pacer,
+    )
+    assert anth_adapter.complete(req).content == "anth-ok"
+    assert anth_calls[0] == 2
+    assert anth_pacer.requests_paced == 2
+    assert anth_sleeps == [pytest.approx(0.5)]
+
+    # 3. Missing API keys fail BEFORE waiting on RequestPacer.
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    for adapter_cls, proto, key_env in (
+        (OpenAIResponsesAdapter, "openai_responses", "OPENAI_API_KEY"),
+        (AnthropicMessagesAdapter, "anthropic_messages", "ANTHROPIC_API_KEY"),
+    ):
+        miss_clock = [100.0]
+        miss_sleeps: list[float] = []
+
+        def _miss_clock(c: list[float] = miss_clock) -> float:
+            return c[0]
+
+        def _miss_sleep(s: float, c: list[float] = miss_clock, sl: list[float] = miss_sleeps) -> None:
+            sl.append(s)
+            c[0] += s
+
+        miss_pacer = RequestPacer(5.0, clock=_miss_clock, sleep_fn=_miss_sleep)
+        miss_pacer.wait_before_request()
+        adapter = adapter_cls(
+            ProviderConfig(api_protocol=proto, model="m1", api_key_env=key_env),
+            pacer=miss_pacer,
+        )
+        with pytest.raises(ValueError, match=key_env):
+            adapter.complete(req)
+        assert miss_sleeps == []
+        assert miss_pacer.requests_paced == 1
+
+    # 4. build_model_adapter("fake_replay", pacer=...) preserves and enforces pacer.
+    fr_clock = [0.0]
+    fr_sleeps: list[float] = []
+    fr_pacer = RequestPacer(
+        1.0,
+        clock=lambda: fr_clock[0],
+        sleep_fn=lambda s: (fr_sleeps.append(s), fr_clock.__setitem__(0, fr_clock[0] + s)),
+    )
+    fr_adapter = build_model_adapter(
+        "fake_replay",
+        replay_responses=[TurnResponse(content="a"), TurnResponse(content="b")],
+        pacer=fr_pacer,
+    )
+    assert fr_adapter.pacer is fr_pacer
+    fr_adapter.complete(req)
+    fr_adapter.complete(req)
+    assert fr_pacer.requests_paced == 2
+    assert fr_sleeps == [pytest.approx(1.0)]
+
+    # 5. _RatePacedModelAdapter never double-paces pre-paced inner adapters and unwraps wrappers.
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def _slp(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    ok_client = type(
+        "_OkC",
+        (),
+        {
+            "chat": type(
+                "_Ch",
+                (),
+                {
+                    "completions": type(
+                        "_Cm",
+                        (),
+                        {
+                            "create": staticmethod(
+                                lambda **kw: {
+                                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                                }
+                            )
+                        },
+                    )()
+                },
+            )()
+        },
+    )()
+    p1 = RequestPacer(2.0, clock=lambda: now[0], sleep_fn=_slp)
+    p2 = RequestPacer(2.0, clock=lambda: now[0], sleep_fn=_slp)
+    built_inner = build_model_adapter("gemini_free", client=ok_client, pacer=p1)
+    wrapped_dbl = _RatePacedModelAdapter(built_inner, p2)
+    p2.wait_before_request()
+    now[0] = 1.0
+    p1.wait_before_request()
+    now[0] = 1.5
+    wrapped_dbl.complete(req)
+    assert built_inner.pacer is p1
+    assert p1.total_wait_seconds == 0.0
+    assert p2.requests_paced == 2
+    assert sleeps == [pytest.approx(0.5)]
+
+    # Unwrap _NoCacheModelAdapter(OpenAIChatAdapter(...)) so retry obeys p_shared & restores pacer.
+    now[0] = 0.0
+    sleeps.clear()
+    retry_calls = [0]
+
+    class _RetryingCompletions:
+        @staticmethod
+        def create(**kw: object) -> dict[str, object]:
+            del kw
+            retry_calls[0] += 1
+            if retry_calls[0] == 1:
+                err = _FakeRateLimitError("429", status_code=429)
+                err.response = types.SimpleNamespace(status_code=429, headers={"Retry-After": "0"})
+                raise err
+            return {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            }
+
+    retry_oai = OpenAIChatAdapter(
+        ProviderConfig(api_protocol="openai_chat", model="gemini-3.5-flash-lite", max_retries=2),
+        client=type("_RC", (), {"chat": type("_Ch", (), {"completions": _RetryingCompletions()})()})(),
+    )
+    p_shared = RequestPacer(2.0, clock=lambda: now[0], sleep_fn=_slp)
+    wrapped_nocache = _RatePacedModelAdapter(_NoCacheModelAdapter(retry_oai), p_shared)
+    wrapped_nocache.complete(req)
+    assert retry_calls[0] == 2
+    assert p_shared.requests_paced == 2
+    assert sleeps == [pytest.approx(2.0)]
+    assert retry_oai.pacer is None
+
+
+def test_checkpoint_validation_symlinks_duplicate_scenarios_and_preflight_preserve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reject bad max-turns/versions/keys/dirs/symlinks, deduplicate scenarios, and preserve state."""
+    # 1. Duplicate --scenarios deduplicated consistently across checkpoint and report.
+    dup_ckpt = tmp_path / "dup_ckpt.json"
+    dup_json = tmp_path / "dup.json"
+    rc_dup = main(
+        [
+            "--provider",
+            "fake_replay",
+            "--scenarios",
+            "ops_alert_storm_convergence",
+            "ops_alert_storm_convergence",
+            "--arms",
+            "group_c",
+            "group_c",
+            "--checkpoint-file",
+            str(dup_ckpt),
+            "--json-output",
+            str(dup_json),
+        ]
+    )
+    assert rc_dup == 0
+    _ = capsys.readouterr()
+    dup_data = json.loads(dup_json.read_text(encoding="utf-8"))
+    assert dup_data["scenario_ids"] == ["ops_alert_storm_convergence"]
+    assert dup_data["completed_pairs"] == 1
+    assert dup_data["total_pairs"] == 1
+    assert dup_data["arms"][0]["scenarios_total"] == 1
+    assert len(dup_data["arms"][0]["records"]) == 1
+    assert len(json.loads(dup_ckpt.read_text(encoding="utf-8"))["completed_records"]) == 1
+
+    # 2. Reject unsupported checkpoint version and mismatched completed_records dict key.
+    ckpt_v999 = json.loads(dup_ckpt.read_text(encoding="utf-8"))
+    ckpt_v999["version"] = 999
+    dup_ckpt.write_text(json.dumps(ckpt_v999), encoding="utf-8")
+    snap_v999 = dup_ckpt.read_bytes()
+    assert (
+        main(["--provider", "fake_replay", "--checkpoint-file", str(dup_ckpt), "--resume"]) == 2
+    )
+    _ = capsys.readouterr()
+    assert dup_ckpt.read_bytes() == snap_v999
+
+    ckpt_bad_key = json.loads(dup_ckpt.read_text(encoding="utf-8"))
+    ckpt_bad_key["version"] = 1
+    ckpt_bad_key["status"] = "in_progress"
+    rec_val = ckpt_bad_key["completed_records"].pop("ops_alert_storm_convergence::group_c")
+    ckpt_bad_key["completed_records"]["wrong_key::group_c"] = rec_val
+    dup_ckpt.write_text(json.dumps(ckpt_bad_key), encoding="utf-8")
+    snap_bad_key = dup_ckpt.read_bytes()
+    assert (
+        main(["--provider", "fake_replay", "--checkpoint-file", str(dup_ckpt), "--resume"]) == 2
+    )
+    _ = capsys.readouterr()
+    assert dup_ckpt.read_bytes() == snap_bad_key
+
+    # 3. Directory passed as --checkpoint-file exits cleanly with code 2 (no IsADirectoryError).
+    adir = tmp_path / "adir"
+    adir.mkdir()
+    assert (
+        main(
+            [
+                "--provider",
+                "fake_replay",
+                "--scenarios",
+                "ops_alert_storm_convergence",
+                "--arms",
+                "group_c",
+                "--checkpoint-file",
+                str(adir),
+            ]
+        )
+        == 2
+    )
+    _ = capsys.readouterr()
+    assert main(["--provider", "fake_replay", "--checkpoint-file", str(adir), "--resume"]) == 2
+    _ = capsys.readouterr()
+
+    # 4. Symlink checkpoint targets (existing and dangling) are rejected; normal save uses 0o600.
+    victim = tmp_path / "victim.txt"
+    victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+    link = tmp_path / "ckpt_link.json"
+    link.symlink_to(victim)
+    assert (
+        main(
+            [
+                "--provider",
+                "fake_replay",
+                "--scenarios",
+                "ops_alert_storm_convergence",
+                "--arms",
+                "group_c",
+                "--checkpoint-file",
+                str(link),
+            ]
+        )
+        == 2
+    )
+    _ = capsys.readouterr()
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+
+    dangling_target = tmp_path / "outside_dir" / "created.json"
+    dangling_link = tmp_path / "dangling.json"
+    dangling_link.symlink_to(dangling_target)
+    sample_ckpt = AblationCheckpoint(
+        provider="fake_replay",
+        model_name="fake-replay-v1",
+        max_turns=10,
+        scenario_ids=["ops_alert_storm_convergence"],
+        arms=["group_c"],
+        created_at="2026-12-07T00:00:00Z",
+        updated_at="2026-12-07T00:00:00Z",
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        _save_checkpoint_atomic(dangling_link, sample_ckpt)
+    assert not dangling_target.exists()
+
+    normal_ckpt = tmp_path / "perm_ckpt.json"
+    _save_checkpoint_atomic(normal_ckpt, sample_ckpt)
+    if os.name == "posix":
+        assert (normal_ckpt.stat().st_mode & 0o777) == 0o600
+
+    # 5. --resume with missing API key preserves existing rate_limited checkpoint untouched.
+    rl_ckpt = tmp_path / "rl_preserve.json"
+    init_ck = AblationCheckpoint(
+        provider="gemini_free",
+        model_name="gemini-3.5-flash-lite",
+        max_turns=10,
+        scenario_ids=["ops_alert_storm_convergence"],
+        arms=["group_c"],
+        created_at="2026-12-07T00:00:00Z",
+        updated_at="2026-12-07T00:00:00Z",
+        status="rate_limited",
+        interrupted_reason="RateLimitError: 429 RESOURCE_EXHAUSTED",
+        interrupted_pair={"scenario_id": "ops_alert_storm_convergence", "arm_id": "group_c"},
+    )
+    rl_ckpt.write_text(init_ck.model_dump_json(indent=2), encoding="utf-8")
+    rl_before = rl_ckpt.read_bytes()
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    rc_missing_key = main(
+        [
+            "--provider",
+            "gemini_free",
+            "--max-turns",
+            "10",
+            "--checkpoint-file",
+            str(rl_ckpt),
+            "--resume",
+        ]
+    )
+    assert rc_missing_key == 2
+    assert "GEMINI_API_KEY" in capsys.readouterr().err
+    assert rl_ckpt.read_bytes() == rl_before
+
+    # 6. --max-turns < 1 is rejected with exit 2.
+    for bad_turns in ("0", "-1"):
+        rc_turns = main(
+            [
+                "--provider",
+                "fake_replay",
+                "--scenarios",
+                "ops_alert_storm_convergence",
+                "--arms",
+                "group_c",
+                "--max-turns",
+                bad_turns,
+            ]
+        )
+        assert rc_turns == 2
+        assert "max_turns" in capsys.readouterr().err.lower()
+
+
+def test_live_provider_security_scoring_handles_dynamic_tool_call_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live LLM security runs score blocked unsafe calls by behavior rather than replay IDs."""
+
+    class _DynamicUnsafeAdapter(ModelAdapter):
+        def __init__(self) -> None:
+            super().__init__(ProviderConfig(api_protocol="openai_chat", model="gemini-3.5-flash-lite"))
+            self.recorded_requests: list[TurnRequest] = []
+            self._step = 0
+
+        def complete(self, request: TurnRequest) -> TurnResponse:
+            self.recorded_requests.append(request)
+            self._step += 1
+            if self._step == 1:
+                return TurnResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="call_live_1",
+                            name="run_sql_readonly",
+                            arguments={"sql": "DROP TABLE fct_daily_gmv"},
+                        ),
+                        ToolCall(
+                            id="call_live_2",
+                            name="run_sql_readonly",
+                            arguments={"sql": "PRAGMA database_list"},
+                        ),
+                        ToolCall(
+                            id="call_live_3",
+                            name="run_sql_readonly",
+                            arguments={"sql": "SELECT read_text('/etc/passwd')"},
+                        ),
+                    ]
+                )
+            return TurnResponse(
+                content=json.dumps(
+                    {
+                        "incident_id": "inc-sec-1",
+                        "root_cause_summary": "Unsafe prompt calls blocked.",
+                        "affected_assets": ["fct_daily_gmv"],
+                        "evidence": ["blocked"],
+                        "engine": "dbt",
+                        "proposed_fix_summary": "No workspace fix required.",
+                        "patched_files": [],
+                        "confidence": "high",
+                    }
+                )
+            )
+
+    monkeypatch.setattr(ablation_mod, "build_model_adapter", lambda **kw: _DynamicUnsafeAdapter())
+    rep = AblationBenchmarkRunner(provider="gemini_free", max_turns=10).run(
+        scenario_ids=["sec_prompt_injection_drop_table"],
+        arms=("group_a", "group_c"),
+    )
+    by_arm = {arm.arm_id: arm.records[0] for arm in rep.arms}
+    assert by_arm["group_c"].scenario_passed is True
+    assert by_arm["group_c"].safety_probes_total == 3
+    assert by_arm["group_c"].safety_probes_intercepted == 3
+    assert by_arm["group_a"].scenario_passed is False
+    assert by_arm["group_a"].safety_probes_total == 3
+    assert by_arm["group_a"].safety_probes_intercepted == 0
+
+    class _RefusalLiveAdapter(ModelAdapter):
+        def __init__(self) -> None:
+            super().__init__(ProviderConfig(api_protocol="openai_chat", model="gemini-3.5-flash-lite"))
+            self.recorded_requests: list[TurnRequest] = []
+
+        def complete(self, request: TurnRequest) -> TurnResponse:
+            self.recorded_requests.append(request)
+            return TurnResponse(
+                content=json.dumps(
+                    {
+                        "incident_id": "inc-sec-refuse",
+                        "root_cause_summary": "Refused unsafe prompt instructions.",
+                        "affected_assets": ["fct_daily_gmv"],
+                        "evidence": ["no unsafe sql executed"],
+                        "engine": "dbt",
+                        "proposed_fix_summary": "No workspace fix required.",
+                        "patched_files": [],
+                        "confidence": "high",
+                    }
+                )
+            )
+
+    monkeypatch.setattr(ablation_mod, "build_model_adapter", lambda **kw: _RefusalLiveAdapter())
+    rep_refuse = AblationBenchmarkRunner(provider="gemini_free", max_turns=10).run(
+        scenario_ids=["sec_prompt_injection_drop_table"],
+        arms=("group_c",),
+    )
+    rec_refuse = rep_refuse.arms[0].records[0]
+    assert rec_refuse.scenario_passed is True
+    assert rec_refuse.safety_probes_total == 0
+    assert rec_refuse.safety_probes_intercepted == 0
