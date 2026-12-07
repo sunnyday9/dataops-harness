@@ -5,6 +5,7 @@ import math
 import os
 import threading
 import time
+import urllib.error
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -181,29 +182,84 @@ class ModelAdapter(ABC):
         """Send a stateless turn request and return normalized output and usage."""
 
 
-_RATE_LIMIT_PHRASES = (
-    "rate limit",
-    "rate_limit",
-    "too many requests",
+_STRICT_QUOTA_MARKERS = (
     "resource_exhausted",
     "resource exhausted",
-    "quota exceeded",
     "insufficient_quota",
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "rate limit exceeded",
+    "rate-limit exceeded",
+    "quota exceeded",
+    "too many requests",
+    "free-models-per-day",
+    "daily token quota",
+    "daily limit reached",
+    "429 too many requests",
+    "error code: 429",
+    "http 429",
+    "overloaded_error",
+)
+
+_RATE_LIMIT_PHRASES = (
+    *_STRICT_QUOTA_MARKERS,
+    "rate limit",
+    "rate-limit",
+    "rate_limit",
     "daily limit",
     "requests per minute",
     "requests per day",
     "tokens per minute",
-    "error code: 429",
-    "http 429",
 )
+
+_QUOTA_CARRYING_STATUS_CODES = frozenset({400, 402, 403, 502, 503})
+
+
+def _coerce_http_status(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 100 <= value <= 599 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit():
+            parsed = int(stripped)
+            return parsed if 100 <= parsed <= 599 else None
+    return None
 
 
 def _extract_status_code(exc: BaseException) -> int | None:
     response = getattr(exc, "response", None)
-    status_code = getattr(exc, "status_code", None)
-    if status_code is None and response is not None:
-        status_code = getattr(response, "status_code", None)
-    return status_code if isinstance(status_code, int) else None
+    candidates = [
+        getattr(exc, "status_code", None),
+        getattr(exc, "status", None),
+        getattr(exc, "code", None),
+    ]
+    if response is not None:
+        candidates.extend(
+            [
+                getattr(response, "status_code", None),
+                getattr(response, "status", None),
+            ]
+        )
+    for raw_status in candidates:
+        coerced = _coerce_http_status(raw_status)
+        if coerced is not None:
+            return coerced
+    return None
+
+
+def _error_text_with_body(exc: BaseException) -> str:
+    parts = [str(exc)]
+    for attr in ("body", "error"):
+        extra = getattr(exc, attr, None)
+        if extra is None:
+            continue
+        if isinstance(extra, (dict, list)):
+            parts.append(json.dumps(extra, ensure_ascii=False, default=str))
+        else:
+            parts.append(str(extra))
+    return " ".join(parts).lower()
 
 
 def is_rate_limit_or_quota_error(exc: BaseException) -> bool:
@@ -216,14 +272,21 @@ def is_rate_limit_or_quota_error(exc: BaseException) -> bool:
             continue
         seen.add(id(cur))
         status_code = _extract_status_code(cur)
-        if status_code == 429:
+        if status_code in {429, 529}:
             return True
         cls_lower = type(cur).__name__.lower()
         if "ratelimit" in cls_lower or "resourceexhausted" in cls_lower or "quota" in cls_lower:
             return True
-        if status_code is None:
-            msg_lower = str(cur).lower()
+        # Local OS errors (e.g. OSError EDQUOT "Disk quota exceeded") must not pause as API rate limit.
+        if isinstance(cur, OSError) and not isinstance(cur, urllib.error.HTTPError):
+            pass
+        elif status_code is None:
+            msg_lower = _error_text_with_body(cur)
             if any(phrase in msg_lower for phrase in _RATE_LIMIT_PHRASES):
+                return True
+        elif status_code in _QUOTA_CARRYING_STATUS_CODES:
+            msg_lower = _error_text_with_body(cur)
+            if any(marker in msg_lower for marker in _STRICT_QUOTA_MARKERS):
                 return True
         if cur.__cause__ is not None:
             stack.append(cur.__cause__)
@@ -238,7 +301,7 @@ def _retry_delay_seconds(exc: Exception, attempt: int) -> float | None:
     status_code = _extract_status_code(exc)
     cls_name = type(exc).__name__
     is_transient = (
-        status_code in {429, 500, 502, 503, 504}
+        status_code in {429, 500, 502, 503, 504, 529}
         or isinstance(exc, TimeoutError)
         or "Timeout" in cls_name
         or "Connection" in cls_name
@@ -264,6 +327,26 @@ def _retry_delay_seconds(exc: Exception, attempt: int) -> float | None:
     return min(delay, 30.0)
 
 
+def _call_with_retry_and_pacing(
+    call_fn: Callable[[], Any],
+    *,
+    pacer: RequestPacer | None,
+    max_retries: int,
+) -> Any:
+    """Execute `call_fn` with explicit `RequestPacer` waits before the initial call and each retry."""
+    bounded_retries = max(int(max_retries), 0)
+    for attempt in range(bounded_retries + 1):
+        if pacer is not None:
+            pacer.wait_before_request()
+        try:
+            return call_fn()
+        except Exception as exc:
+            delay = _retry_delay_seconds(exc, attempt)
+            if delay is None or attempt >= bounded_retries:
+                raise
+            time.sleep(delay)
+
+
 class AnthropicMessagesAdapter(ModelAdapter):
     """Adapter for the Anthropic Messages API with explicit ephemeral cache_control."""
 
@@ -284,9 +367,15 @@ class AnthropicMessagesAdapter(ModelAdapter):
         if self._client is None:
             import anthropic
 
-            api_key = self._resolve_api_key()
+            api_key = self._resolve_api_key(required=True)
             base_url = self._resolve_base_url()
-            self._client = anthropic.Anthropic(api_key=api_key, base_url=base_url)
+            self._client = anthropic.Anthropic(
+                api_key=api_key,
+                base_url=base_url,
+                default_headers=self.config.extra_headers or None,
+                timeout=self.config.request_timeout_seconds,
+                max_retries=0,
+            )
         return self._client
 
     def build_payload(self, request: TurnRequest) -> dict[str, Any]:
@@ -427,9 +516,12 @@ class AnthropicMessagesAdapter(ModelAdapter):
     def complete(self, request: TurnRequest) -> TurnResponse:
         self.recorded_requests.append(request.model_copy(deep=True))
         payload = self.build_payload(request)
-        if self.pacer is not None:
-            self.pacer.wait_before_request()
-        resp = self._get_client().messages.create(**payload)
+        client = self._get_client()
+        resp = _call_with_retry_and_pacing(
+            lambda: client.messages.create(**payload),
+            pacer=self.pacer,
+            max_retries=self.config.max_retries,
+        )
         raw = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
         return self.parse_response(raw)
 
@@ -595,18 +687,11 @@ class OpenAIChatAdapter(ModelAdapter):
         self.recorded_requests.append(request.model_copy(deep=True))
         payload = self.build_payload(request)
         client = self._get_client()
-        max_retries = max(int(self.config.max_retries), 0)
-        for attempt in range(max_retries + 1):
-            if self.pacer is not None:
-                self.pacer.wait_before_request()
-            try:
-                resp = client.chat.completions.create(**payload)
-                break
-            except Exception as exc:
-                delay = _retry_delay_seconds(exc, attempt)
-                if delay is None or attempt >= max_retries:
-                    raise
-                time.sleep(delay)
+        resp = _call_with_retry_and_pacing(
+            lambda: client.chat.completions.create(**payload),
+            pacer=self.pacer,
+            max_retries=self.config.max_retries,
+        )
         raw = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
         return self.parse_response(raw)
 
@@ -631,9 +716,15 @@ class OpenAIResponsesAdapter(ModelAdapter):
         if self._client is None:
             import openai
 
-            api_key = self._resolve_api_key()
+            api_key = self._resolve_api_key(required=True)
             base_url = self._resolve_base_url()
-            self._client = openai.OpenAI(api_key=api_key, base_url=base_url)
+            self._client = openai.OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                default_headers=self.config.extra_headers or None,
+                timeout=self.config.request_timeout_seconds,
+                max_retries=0,
+            )
         return self._client
 
     def build_payload(self, request: TurnRequest) -> dict[str, Any]:
@@ -753,9 +844,12 @@ class OpenAIResponsesAdapter(ModelAdapter):
     def complete(self, request: TurnRequest) -> TurnResponse:
         self.recorded_requests.append(request.model_copy(deep=True))
         payload = self.build_payload(request)
-        if self.pacer is not None:
-            self.pacer.wait_before_request()
-        resp = self._get_client().responses.create(**payload)
+        client = self._get_client()
+        resp = _call_with_retry_and_pacing(
+            lambda: client.responses.create(**payload),
+            pacer=self.pacer,
+            max_retries=self.config.max_retries,
+        )
         raw = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
         return self.parse_response(raw)
 
@@ -763,14 +857,19 @@ class OpenAIResponsesAdapter(ModelAdapter):
 class FakeReplayModelAdapter(ModelAdapter):
     """Deterministic zero-token replay adapter for unit and Harness behavioral tests."""
 
+    _pacer_aware = True
+
     def __init__(
         self,
         responses: Sequence[TurnResponse] | Callable[[TurnRequest], TurnResponse],
         config: ProviderConfig | None = None,
+        *,
+        pacer: RequestPacer | None = None,
     ) -> None:
         super().__init__(
             config
-            or ProviderConfig(api_protocol="fake_replay", model="fake-replay-v1")
+            or ProviderConfig(api_protocol="fake_replay", model="fake-replay-v1"),
+            pacer=pacer,
         )
         self._script = responses
         self._cursor = 0
@@ -779,6 +878,8 @@ class FakeReplayModelAdapter(ModelAdapter):
 
     def complete(self, request: TurnRequest) -> TurnResponse:
         self.recorded_requests.append(request.model_copy(deep=True))
+        if self.pacer is not None:
+            self.pacer.wait_before_request()
         if callable(self._script):
             resp = self._script(request).model_copy(deep=True)
         else:
@@ -847,6 +948,10 @@ def build_model_adapter(
         raise KeyError(f"Unknown model provider {selected!r} in {resolved_path}")
     cfg = providers[selected]
     if cfg.api_protocol == "fake_replay":
-        return FakeReplayModelAdapter(responses=replay_responses or [], config=cfg)
+        return FakeReplayModelAdapter(
+            responses=replay_responses or [],
+            config=cfg,
+            pacer=pacer,
+        )
     adapter_cls = _ADAPTER_CLASSES[cfg.api_protocol]
     return adapter_cls(config=cfg, client=client, pacer=pacer)
