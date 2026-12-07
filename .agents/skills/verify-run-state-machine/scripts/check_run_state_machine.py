@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks.scenarios.base import build_unified_diff
 from src.adapters.base import LakehousePaths, SparkRunResult
+from src.adapters.github_pr import PullRequestRecord
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
 from src.adapters.spark_adapter import SparkJobRunner
@@ -538,6 +540,76 @@ def _init_mini_git_workspace(target_ws: Path) -> Path:
     return target_ws
 
 
+class _FormalPRClient:
+    """Deterministic in-memory PullRequestClient for live PR Promotion conformance."""
+
+    def __init__(self) -> None:
+        self.fail_create = False
+        self.prs: list[PullRequestRecord] = []
+
+    def find_open_pr(
+        self,
+        *,
+        repo_slug: str,
+        head_branch: str,
+        base_branch: str,
+    ) -> PullRequestRecord | None:
+        del repo_slug
+        return next(
+            (
+                pr
+                for pr in self.prs
+                if pr.head_branch == head_branch
+                and pr.base_branch == base_branch
+                and pr.state == "OPEN"
+            ),
+            None,
+        )
+
+    def create_pr(
+        self,
+        *,
+        repo_slug: str,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str,
+        draft: bool = False,
+        labels: list[str] | tuple[str, ...] = (),
+    ) -> PullRequestRecord:
+        del draft, labels
+        if self.fail_create:
+            raise RuntimeError("Simulated PR API outage during formal conformance")
+        num = len(self.prs) + 1
+        rec = PullRequestRecord(
+            number=num,
+            url=f"https://github.com/{repo_slug}/pull/{num}",
+            title=title,
+            body=body,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            state="OPEN",
+        )
+        self.prs.append(rec)
+        return rec
+
+    def update_pr(
+        self,
+        *,
+        repo_slug: str,
+        pr_number: int,
+        title: str,
+        body: str,
+    ) -> PullRequestRecord:
+        del repo_slug
+        for idx, pr in enumerate(self.prs):
+            if pr.number == pr_number:
+                updated = pr.model_copy(update={"title": title, "body": body})
+                self.prs[idx] = updated
+                return updated
+        raise RuntimeError(f"PR #{pr_number} not found")
+
+
 def _head_sha(ws: Path) -> str:
     return subprocess.run(
         ["git", "-C", str(ws), "rev-parse", "HEAD"],
@@ -753,6 +825,135 @@ def run_live_code_conformance() -> dict[str, Any]:
             )
             RunWorktreeManager.cleanup(ws_spark, wt_sp)
 
+            # Subcheck 1d: GitHub PR Promotion enforces AWAITING_APPROVAL & green shadow,
+            # preserves AWAITING_APPROVAL on PR failure, isolates prod checkout, and rejects re-approve.
+            bare_pr = tmp / "pr_bare.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_pr)], check=True, capture_output=True)
+            ws_pr = _init_mini_git_workspace(tmp / "ws_pr")
+            (ws_pr / "dataops-harness.yaml").write_text(
+                "version: 1\npromotion:\n  strategy: github_pr\n  github_repo: acme/formal-pr\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(ws_pr), "add", "dataops-harness.yaml"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(ws_pr), "commit", "-m", "add manifest"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(ws_pr), "remote", "add", "origin", str(bare_pr)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(ws_pr), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            pre_pr_sha = _head_sha(ws_pr)
+            pre_pr_status = subprocess.run(
+                ["git", "-C", str(ws_pr), "status", "--porcelain"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+
+            wt_pr, _, st_pr = _prepare_awaiting_approval_run(
+                ws_pr,
+                runs_dir,
+                "formal-pr-promo",
+                "dbt_project/models/marts/fct_daily_gmv.sql",
+                incident_id="INC-PR-FORMAL",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_pr"),
+            )
+            pr_client = _FormalPRClient()
+            svc_pr = PromotionService(
+                ws_pr,
+                runs_dir,
+                policies=policies,
+                pr_client=pr_client,  # type: ignore[arg-type]
+            )
+            store_pr = CheckpointStore(runs_dir, "formal-pr-promo")
+
+            # Cannot promote from RUNNING.
+            st_running = st_pr.model_copy(deep=True)
+            st_running.status = "RUNNING"
+            store_pr.append("sim_pr_running", st_running)
+            pr_blocked_running = False
+            try:
+                svc_pr.approve("formal-pr-promo")
+            except ValueError:
+                pr_blocked_running = True
+            finally:
+                store_pr.append("restore_pr_awaiting", st_pr)
+            assert pr_blocked_running and not pr_client.prs and _head_sha(ws_pr) == pre_pr_sha, (
+                "PR Promotion allowed approval from RUNNING status."
+            )
+
+            # Cannot promote when shadow verification is not green.
+            st_bad_shadow = st_pr.model_copy(deep=True)
+            st_bad_shadow.metadata["approval_packet"]["shadow_verification"]["passed"] = False
+            store_pr.append("tamper_pr_shadow", st_bad_shadow)
+            pr_blocked_shadow = False
+            try:
+                svc_pr.approve("formal-pr-promo")
+            except ValueError:
+                pr_blocked_shadow = True
+            finally:
+                store_pr.append("restore_pr_green", st_pr)
+            assert pr_blocked_shadow and not pr_client.prs and _head_sha(ws_pr) == pre_pr_sha, (
+                "PR Promotion allowed approval with shadow.passed=False."
+            )
+
+            # PR API failure preserves AWAITING_APPROVAL and leaves prod checkout untouched.
+            pr_client.fail_create = True
+            pr_failed = False
+            try:
+                svc_pr.approve("formal-pr-promo", cleanup_worktree=False)
+            except RuntimeError:
+                pr_failed = True
+            assert pr_failed, "Expected RuntimeError when PR creation fails."
+            assert store_pr.load_latest().status == "AWAITING_APPROVAL"
+            assert not (runs_dir / "formal-pr-promo" / ".promo_worktree").exists()
+            assert _head_sha(ws_pr) == pre_pr_sha
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(ws_pr), "status", "--porcelain"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                == pre_pr_status
+            )
+
+            # Successful PR promotion transitions to RESOLVED while leaving prod checkout untouched.
+            pr_client.fail_create = False
+            pr_res = svc_pr.approve("formal-pr-promo")
+            assert pr_res.status == "RESOLVED"
+            assert pr_res.promotion_mode == "github_pr"
+            assert pr_res.pr_action == "created"
+            assert pr_res.pr_number == 1
+            assert store_pr.load_latest().status == "RESOLVED"
+            assert _head_sha(ws_pr) == pre_pr_sha
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(ws_pr), "status", "--porcelain"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                == pre_pr_status
+            )
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(bare_pr), "rev-parse", "--verify", "refs/heads/dataops-harness/INC-PR-FORMAL"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).returncode
+                == 0
+            ), "PR Promotion did not push remote incident branch."
+
+            # Duplicate approval on RESOLVED PR run must be rejected.
+            pr_reapprove_blocked = False
+            try:
+                svc_pr.approve("formal-pr-promo")
+            except ValueError:
+                pr_reapprove_blocked = True
+            assert pr_reapprove_blocked and len(pr_client.prs) == 1, (
+                "PR Promotion allowed duplicate approval on RESOLVED run."
+            )
+            RunWorktreeManager.cleanup(ws_pr, wt_pr)
+
         _run_named_check("no_unapproved_promote_from_running", checks, _check_no_unapproved_or_partial_rollback)
 
         # Check 2: Diagnosis-only Run + DA role mode ceiling clamping cannot promote.
@@ -960,6 +1161,78 @@ def run_live_code_conformance() -> dict[str, Any]:
                     f"TerminalStatesAbsorbing violated: HarnessLoop.resume() allowed continuing "
                     f"terminal status {term_status!r}."
                 )
+
+            # Subcheck 5b: Concurrent approve() and reject() serialize atomically via run_hitl_lock.
+            ws_race = _init_mini_git_workspace(tmp / "ws_race")
+            race_pre_sha = _head_sha(ws_race)
+            wt_race, _, _ = _prepare_awaiting_approval_run(
+                ws_race,
+                runs_dir,
+                "formal-race",
+                "dbt_project/models/marts/fct_daily_gmv.sql",
+                incident_id="INC-RACE",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_race"),
+            )
+            race_svc = PromotionService(
+                ws_race,
+                runs_dir,
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_race_exec"),
+                dbt_executor=_ok_dbt,
+            )
+            barrier = threading.Barrier(2, timeout=5.0)
+            outcomes: dict[str, str] = {}
+            outcome_lock = threading.Lock()
+
+            def _run_approve() -> None:
+                barrier.wait()
+                try:
+                    race_svc.approve("formal-race")
+                    res_tag = "ok"
+                except ValueError:
+                    res_tag = "rejected"
+                with outcome_lock:
+                    outcomes["approve"] = res_tag
+
+            def _run_reject() -> None:
+                barrier.wait()
+                try:
+                    race_svc.reject("formal-race", "Concurrent formal check rejection")
+                    res_tag = "ok"
+                except ValueError:
+                    res_tag = "rejected"
+                with outcome_lock:
+                    outcomes["reject"] = res_tag
+
+            t_app = threading.Thread(target=_run_approve)
+            t_rej = threading.Thread(target=_run_reject)
+            t_app.start()
+            t_rej.start()
+            t_app.join(timeout=30.0)
+            t_rej.join(timeout=30.0)
+            assert not t_app.is_alive() and not t_rej.is_alive(), (
+                "Concurrent approve/reject threads timed out."
+            )
+            race_store = CheckpointStore(runs_dir, "formal-race")
+            final_race_state = race_store.load_latest()
+            race_events = [e.get("event_type") for e in race_store.read_events()]
+            if outcomes.get("approve") == "ok":
+                assert outcomes.get("reject") == "rejected", (
+                    f"Concurrent reject succeeded alongside approve: {outcomes}"
+                )
+                assert final_race_state.status == "RESOLVED"
+                assert _head_sha(ws_race) != race_pre_sha
+                assert "hitl_rejected" not in race_events
+            else:
+                assert outcomes == {"approve": "rejected", "reject": "ok"}, (
+                    f"Concurrent approve/reject produced invalid outcome set: {outcomes}"
+                )
+                assert final_race_state.status == "RUNNING"
+                assert final_race_state.rejection_count == 1
+                assert _head_sha(ws_race) == race_pre_sha
+                assert "run_promoted" not in race_events
+            RunWorktreeManager.cleanup(ws_race, wt_race)
 
         _run_named_check("terminal_resolved_absorbing", checks, _check_terminal_states_absorbing)
 

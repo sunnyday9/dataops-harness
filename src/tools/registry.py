@@ -4,7 +4,7 @@ import os
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import duckdb
@@ -15,7 +15,7 @@ from src.adapters.model_adapter import ToolDefinition
 from src.adapters.postgres_adapter import PostgresAdapter
 from src.adapters.spark_adapter import discover_java_home
 from src.core.context import ToolCall, ToolResult
-from src.core.worktree import extract_raw_patch_paths
+from src.core.worktree import extract_raw_patch_paths, normalize_unified_diff_headers
 
 ALLOWED_GIT_SUBCOMMANDS = frozenset({"log", "diff", "blame", "show"})
 BLOCKED_GIT_FLAGS = (
@@ -57,92 +57,9 @@ SKIP_GREP_DIRS = frozenset(
 )
 
 
-_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-
-
-def _strip_dot_slash(raw_path: str) -> str:
-    cleaned = raw_path
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned
-
-
-def _normalize_header_path(raw_path: str, prefix: str) -> str:
-    stripped = raw_path.strip()
-    if (
-        not stripped
-        or stripped in {"/dev/null", ".."}
-        or stripped.startswith(('"', "/", "a/", "b/", "../"))
-    ):
-        return stripped
-    cleaned = _strip_dot_slash(stripped)
-    return f"{prefix}{cleaned}"
-
-
 def _normalize_unified_diff_headers(patch_text: str) -> str:
     """Ensure prefix-less diff file headers carry standard a/ and b/ prefixes outside hunks."""
-    lines = patch_text.splitlines()
-    out: list[str] = []
-    old_rem = 0
-    new_rem = 0
-    idx = 0
-
-    while idx < len(lines):
-        line = lines[idx]
-        if old_rem > 0 or new_rem > 0:
-            if line.startswith("-"):
-                old_rem = max(old_rem - 1, 0)
-            elif line.startswith("+"):
-                new_rem = max(new_rem - 1, 0)
-            elif not line.startswith("\\ No newline"):
-                old_rem = max(old_rem - 1, 0)
-                new_rem = max(new_rem - 1, 0)
-            out.append(line)
-            idx += 1
-            continue
-
-        hunk_match = _HUNK_HEADER_RE.match(line)
-        if hunk_match:
-            old_rem = int(hunk_match.group(1)) if hunk_match.group(1) is not None else 1
-            new_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
-            out.append(line)
-            idx += 1
-            continue
-
-        if line.startswith("diff --git "):
-            parts = line.split()
-            if (
-                len(parts) == 4
-                and not parts[2].startswith(('"', "/", "a/", "b/", "../"))
-                and not parts[3].startswith(('"', "/", "a/", "b/", "../"))
-                and parts[2] != ".."
-                and parts[3] != ".."
-            ):
-                p1 = _strip_dot_slash(parts[2])
-                p2 = _strip_dot_slash(parts[3])
-                out.append(f"diff --git a/{p1} b/{p2}")
-                idx += 1
-                continue
-
-        if (
-            line.startswith("--- ")
-            and idx + 1 < len(lines)
-            and lines[idx + 1].startswith("+++ ")
-        ):
-            old_body, old_sep, old_tail = line[4:].partition("\t")
-            new_body, new_sep, new_tail = lines[idx + 1][4:].partition("\t")
-            norm_old = _normalize_header_path(old_body, "a/")
-            norm_new = _normalize_header_path(new_body, "b/")
-            out.append(f"--- {norm_old}{old_sep}{old_tail}")
-            out.append(f"+++ {norm_new}{new_sep}{new_tail}")
-            idx += 2
-            continue
-
-        out.append(line)
-        idx += 1
-
-    joined = "\n".join(out)
-    return joined + "\n"
+    return normalize_unified_diff_headers(patch_text)
 
 
 def extract_raw_patch_targets_safe_order(
@@ -349,7 +266,13 @@ class ToolRegistry:
 
         matches: list[str] = []
         for file_path in files:
-            if not file_path.is_file():
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            try:
+                resolved_file = file_path.resolve()
+            except OSError:
+                continue
+            if not resolved_file.is_relative_to(self.workspace_dir):
                 continue
             rel = file_path.relative_to(self.workspace_dir)
             if any(part in SKIP_GREP_DIRS for part in rel.parts):
@@ -594,6 +517,18 @@ class ToolRegistry:
         targets: list[str] = []
         for raw_target in raw_paths:
             resolved = self._resolve_jailed_path(raw_target, allow_skills=False)
+            rel_norm = raw_target.strip().replace("\\", "/")
+            while rel_norm.startswith("./"):
+                rel_norm = rel_norm[2:]
+            parts = PurePosixPath(rel_norm).parts
+            if rel_norm and not rel_norm.startswith("/") and ".." not in parts:
+                cur = self.workspace_dir
+                for part in parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        raise PermissionError(
+                            f"Symbolic link target in apply_patch is forbidden: {raw_target}"
+                        )
             rel = resolved.relative_to(self.workspace_dir).as_posix()
             if rel == ".git" or rel.startswith(".git/"):
                 raise PermissionError(f"Patching .git/ is forbidden: {raw_target}")
@@ -612,35 +547,36 @@ class ToolRegistry:
             )
         targets, normalized_patch = extract_raw_patch_targets_safe_order(self, patch_text)
 
+        patch_bytes = normalized_patch.encode("utf-8")
         check_proc = subprocess.run(
             ["git", "apply", "--check", "-"],
             cwd=str(self.workspace_dir),
-            input=normalized_patch,
-            text=True,
+            input=patch_bytes,
             capture_output=True,
             check=False,
         )
         if check_proc.returncode != 0:
+            check_err = check_proc.stderr.decode("utf-8", errors="replace").strip()
             return ToolResult(
                 tool_call_id="",
                 name="apply_patch",
-                output=f"git apply --check failed:\n{check_proc.stderr.strip()}",
+                output=f"git apply --check failed:\n{check_err}",
                 is_error=True,
             )
 
         apply_proc = subprocess.run(
             ["git", "apply", "-"],
             cwd=str(self.workspace_dir),
-            input=normalized_patch,
-            text=True,
+            input=patch_bytes,
             capture_output=True,
             check=False,
         )
         if apply_proc.returncode != 0:
+            apply_err = apply_proc.stderr.decode("utf-8", errors="replace").strip()
             return ToolResult(
                 tool_call_id="",
                 name="apply_patch",
-                output=f"git apply failed:\n{apply_proc.stderr.strip()}",
+                output=f"git apply failed:\n{apply_err}",
                 is_error=True,
             )
 

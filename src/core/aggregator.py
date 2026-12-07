@@ -38,9 +38,26 @@ def _to_utc(ts: datetime) -> datetime:
     return ts.astimezone(UTC)
 
 
-def _stable_incident_id(alert_ids: Sequence[str]) -> str:
-    """Build a deterministic short Incident identifier from correlated alert IDs."""
-    digest = hashlib.sha1("|".join(alert_ids).encode("utf-8")).hexdigest()[:10]
+def _stable_incident_id(
+    root_cause_candidates: Sequence[str] = (),
+    *,
+    affected_assets: Sequence[str] = (),
+    alert_ids: Sequence[str] = (),
+) -> str:
+    """Build a deterministic short Incident identifier anchored on root cause."""
+    norm_roots = sorted(
+        {cand.strip().lower() for cand in root_cause_candidates if cand and cand.strip()}
+    )
+    if norm_roots:
+        key_items = norm_roots
+    else:
+        norm_assets = sorted(
+            {asset.strip().lower() for asset in affected_assets if asset and asset.strip()}
+        )
+        key_items = norm_assets or sorted(
+            {aid.strip() for aid in alert_ids if aid and aid.strip()}
+        )
+    digest = hashlib.sha1("|".join(key_items).encode("utf-8")).hexdigest()[:10]
     return f"inc-{digest}"
 
 
@@ -80,7 +97,11 @@ class AggregatedIncident(BaseModel):
     @model_validator(mode="after")
     def _ensure_incident_id(self) -> AggregatedIncident:
         if not self.incident_id:
-            self.incident_id = _stable_incident_id(self.alert_ids)
+            self.incident_id = _stable_incident_id(
+                self.root_cause_candidates,
+                affected_assets=self.affected_assets,
+                alert_ids=self.alert_ids,
+            )
         return self
 
     def to_incident_input(
@@ -393,7 +414,11 @@ class AlertStormAggregator:
             root_causes, shared = self._resolve_root_causes(distinct_assets, probe)
             incidents.append(
                 AggregatedIncident(
-                    incident_id=_stable_incident_id([a.alert_id for a in comp_alerts]),
+                    incident_id=_stable_incident_id(
+                        root_causes,
+                        affected_assets=distinct_assets,
+                        alert_ids=[a.alert_id for a in comp_alerts],
+                    ),
                     alert_ids=[a.alert_id for a in comp_alerts],
                     alerts=comp_alerts,
                     affected_assets=distinct_assets,
@@ -427,13 +452,19 @@ class AlertStormAggregator:
             incidents = list(items)  # type: ignore[arg-type]
 
         ctx = user_context or UserContext()
-        dispatched_ids: set[str] = set()
+        dispatched_keys: set[tuple[str, tuple[str, ...], str, str]] = set()
         results: list[RunState] = []
 
         for incident in incidents:
-            if incident.incident_id in dispatched_ids:
+            dispatch_key = (
+                incident.incident_id,
+                tuple(sorted(incident.alert_ids)),
+                _to_utc(incident.window_start).isoformat(),
+                _to_utc(incident.window_end).isoformat(),
+            )
+            if dispatch_key in dispatched_keys:
                 continue
-            dispatched_ids.add(incident.incident_id)
+            dispatched_keys.add(dispatch_key)
             incident_input = incident.to_incident_input()
 
             run_fn = getattr(runner, "run", None)

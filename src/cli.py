@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from src.adapters.github_pr import redact_url_credentials
 from src.core.context import CheckpointStore
 from src.core.loop import HarnessLoop
 from src.core.promotion import PromotionService
@@ -243,8 +245,17 @@ def main(
                 out_payload["rca_report_path"] = str(rca_path)
             print(json.dumps(out_payload, indent=2, ensure_ascii=False))
             return 0
-    except (FileNotFoundError, ValueError, TypeError, RuntimeError, KeyError, IndexError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except (
+        FileNotFoundError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        KeyError,
+        IndexError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(f"Error: {redact_url_credentials(str(exc))}", file=sys.stderr)
         return 1
 
     return 1
