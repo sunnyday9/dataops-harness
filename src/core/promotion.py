@@ -253,16 +253,17 @@ def _run_git(
 ) -> str:
     proc = subprocess.run(
         ["git", "-C", str(cwd), *args],
-        input=input_text,
+        input=input_text.encode("utf-8") if input_text is not None else None,
         env=env,
         capture_output=True,
-        text=True,
         check=False,
     )
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        detail = stderr.strip() or stdout.strip() or f"exit code {proc.returncode}"
         raise RuntimeError(redact_url_credentials(f"{error_context}: {detail}"))
-    return proc.stdout.strip()
+    return stdout.strip()
 
 
 def _resolve_base_branch(
@@ -557,17 +558,16 @@ class PromotionService:
                 text=True,
             ).stdout.strip()
 
+            diff_bytes = normalized_diff.encode("utf-8")
             check_proc = subprocess.run(
                 ["git", "-C", str(self.prod_workspace), "apply", "--check", "-"],
-                input=normalized_diff,
-                text=True,
+                input=diff_bytes,
                 capture_output=True,
                 check=False,
             )
             if check_proc.returncode != 0:
-                raise RuntimeError(
-                    f"Production git apply --check failed: {check_proc.stderr.strip()}"
-                )
+                check_err = check_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Production git apply --check failed: {check_err}")
 
             pre_untracked = _list_untracked_files(self.prod_workspace)
             pre_dirty = _list_dirty_paths(self.prod_workspace)
@@ -582,13 +582,13 @@ class PromotionService:
             try:
                 apply_proc = subprocess.run(
                     ["git", "-C", str(self.prod_workspace), "apply", "-"],
-                    input=normalized_diff,
-                    text=True,
+                    input=diff_bytes,
                     capture_output=True,
                     check=False,
                 )
                 if apply_proc.returncode != 0:
-                    raise RuntimeError(f"Production git apply failed: {apply_proc.stderr.strip()}")
+                    apply_err = apply_proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"Production git apply failed: {apply_err}")
 
                 newly_dirty = _list_dirty_paths(self.prod_workspace) - pre_dirty
                 unexpected_dirty = sorted(newly_dirty - set(all_patch_paths))
@@ -1036,10 +1036,7 @@ class PromotionService:
             check=False,
         )
         is_base_ancestor = is_ancestor_proc.returncode == 0
-        if has_open_pr and is_base_ancestor:
-            if target_tree_sha == remote_tree_sha:
-                return remote_branch_sha
-
+        if has_open_pr:
             log_out = _run_git(
                 promo_wt,
                 "log",
@@ -1191,30 +1188,33 @@ class PromotionService:
                 )
                 return ff_sha
 
-            commit_env = os.environ.copy()
-            commit_env["GIT_AUTHOR_NAME"] = "DataOps-Harness"
-            commit_env["GIT_AUTHOR_EMAIL"] = "harness@dataops.local"
-            commit_env["GIT_COMMITTER_NAME"] = "DataOps-Harness"
-            commit_env["GIT_COMMITTER_EMAIL"] = "harness@dataops.local"
-            ff_sha = _run_git(
-                promo_wt,
-                "commit-tree",
-                target_tree_sha,
-                "-p",
-                remote_branch_sha,
-                "-m",
-                commit_msg,
-                env=commit_env,
-                error_context=f"Failed to create fast-forward commit on {branch_name!r}",
-            )
-            _run_git(
-                promo_wt,
-                "push",
-                remote,
-                f"{ff_sha}:{target_ref}",
-                error_context=f"Failed to push fast-forward update to {branch_name!r}",
-            )
-            return ff_sha
+            if is_base_ancestor:
+                if target_tree_sha == remote_tree_sha:
+                    return remote_branch_sha
+                commit_env = os.environ.copy()
+                commit_env["GIT_AUTHOR_NAME"] = "DataOps-Harness"
+                commit_env["GIT_AUTHOR_EMAIL"] = "harness@dataops.local"
+                commit_env["GIT_COMMITTER_NAME"] = "DataOps-Harness"
+                commit_env["GIT_COMMITTER_EMAIL"] = "harness@dataops.local"
+                ff_sha = _run_git(
+                    promo_wt,
+                    "commit-tree",
+                    target_tree_sha,
+                    "-p",
+                    remote_branch_sha,
+                    "-m",
+                    commit_msg,
+                    env=commit_env,
+                    error_context=f"Failed to create fast-forward commit on {branch_name!r}",
+                )
+                _run_git(
+                    promo_wt,
+                    "push",
+                    remote,
+                    f"{ff_sha}:{target_ref}",
+                    error_context=f"Failed to push fast-forward update to {branch_name!r}",
+                )
+                return ff_sha
 
         if not has_open_pr and target_tree_sha == remote_tree_sha:
             rev_list = _run_git(

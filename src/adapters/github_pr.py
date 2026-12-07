@@ -671,11 +671,26 @@ def _extract_converged_metadata(prior_body: str | None) -> tuple[list[str], list
         return [], []
     lines = prior_body.splitlines()
     bounds = _find_managed_block_bounds(lines)
-    search_text = (
-        "\n".join(lines[bounds[0] : bounds[1] + 1])
-        if bounds is not None
-        else prior_body
-    )
+    if bounds is not None:
+        search_text = "\n".join(lines[bounds[0] : bounds[1] + 1])
+    else:
+        managed_start_idx = next(
+            (
+                idx
+                for idx, ln in enumerate(lines)
+                if ln.strip() == _MANAGED_START_MARKER
+                and any(
+                    _INCIDENT_MARKER_RE.search(la)
+                    for la in lines[idx + 1 : min(len(lines), idx + 4)]
+                )
+            ),
+            None,
+        )
+        search_text = (
+            "\n".join(lines[managed_start_idx:])
+            if managed_start_idx is not None
+            else prior_body
+        )
     match = _CONVERGED_MARKER_RE.search(search_text)
     if match is None:
         return [], []
@@ -828,7 +843,9 @@ def render_promotion_pr_body(
     human_notes = _extract_human_notes(prior_body)
     notes_suffix = f"\n{human_notes}\n" if human_notes else ""
 
-    metadata_text = "\n".join(lines)
+    raw_metadata_text = _neutralize_managed_markers("\n".join(lines))
+    meta_close_fence = _open_fence_closing_suffix(raw_metadata_text)
+    metadata_text = f"{raw_metadata_text}{meta_close_fence}"
     managed_prefix = f"{top_markers}\n{metadata_text}"
     full_body = (
         f"{managed_prefix}{diff_header}{diff_content}{diff_footer}"
@@ -865,7 +882,7 @@ def render_promotion_pr_body(
 
     kept_notes = ""
     if human_notes:
-        reserved_meta = min(len(metadata_text) + len(meta_notice), total_budget // 2)
+        reserved_meta = min(len(raw_metadata_text) + len(meta_notice), total_budget // 2)
         notes_budget = max(0, total_budget - reserved_meta - 2)
         if len(human_notes) <= notes_budget:
             kept_notes = human_notes
@@ -877,13 +894,13 @@ def render_promotion_pr_body(
     notes_block = f"\n{kept_notes}\n" if kept_notes else ""
 
     meta_budget = max(0, total_budget - len(notes_block))
-    if len(metadata_text) + len(meta_notice) <= meta_budget:
-        close_fence = _open_fence_closing_suffix(metadata_text)
-        if len(metadata_text) + len(close_fence) + len(meta_notice) <= meta_budget:
-            kept_meta = f"{metadata_text}{close_fence}{meta_notice}"
+    if len(raw_metadata_text) + len(meta_notice) <= meta_budget:
+        close_fence = _open_fence_closing_suffix(raw_metadata_text)
+        if len(raw_metadata_text) + len(close_fence) + len(meta_notice) <= meta_budget:
+            kept_meta = f"{raw_metadata_text}{close_fence}{meta_notice}"
         else:
             avail_meta = max(0, meta_budget - len(meta_notice) - len(close_fence))
-            snippet = metadata_text[:avail_meta]
+            snippet = raw_metadata_text[:avail_meta]
             if "\n" in snippet:
                 snippet = snippet.rsplit("\n", 1)[0]
             close_fence = _open_fence_closing_suffix(snippet)
@@ -891,7 +908,7 @@ def render_promotion_pr_body(
     else:
         avail_meta = meta_budget - len(meta_notice)
         if avail_meta >= 0:
-            snippet = metadata_text[:avail_meta]
+            snippet = raw_metadata_text[:avail_meta]
             if "\n" in snippet:
                 snippet = snippet.rsplit("\n", 1)[0]
             for _ in range(4):
@@ -908,7 +925,7 @@ def render_promotion_pr_body(
             if len(kept_meta) > meta_budget:
                 kept_meta = kept_meta[:meta_budget]
         else:
-            kept_meta = metadata_text[:meta_budget]
+            kept_meta = raw_metadata_text[:meta_budget]
 
     return f"{header_prefix}{kept_meta}{end_block}{notes_block}"
 

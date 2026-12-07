@@ -266,7 +266,13 @@ class ToolRegistry:
 
         matches: list[str] = []
         for file_path in files:
-            if not file_path.is_file():
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            try:
+                resolved_file = file_path.resolve()
+            except OSError:
+                continue
+            if not resolved_file.is_relative_to(self.workspace_dir):
                 continue
             rel = file_path.relative_to(self.workspace_dir)
             if any(part in SKIP_GREP_DIRS for part in rel.parts):
@@ -541,35 +547,36 @@ class ToolRegistry:
             )
         targets, normalized_patch = extract_raw_patch_targets_safe_order(self, patch_text)
 
+        patch_bytes = normalized_patch.encode("utf-8")
         check_proc = subprocess.run(
             ["git", "apply", "--check", "-"],
             cwd=str(self.workspace_dir),
-            input=normalized_patch,
-            text=True,
+            input=patch_bytes,
             capture_output=True,
             check=False,
         )
         if check_proc.returncode != 0:
+            check_err = check_proc.stderr.decode("utf-8", errors="replace").strip()
             return ToolResult(
                 tool_call_id="",
                 name="apply_patch",
-                output=f"git apply --check failed:\n{check_proc.stderr.strip()}",
+                output=f"git apply --check failed:\n{check_err}",
                 is_error=True,
             )
 
         apply_proc = subprocess.run(
             ["git", "apply", "-"],
             cwd=str(self.workspace_dir),
-            input=normalized_patch,
-            text=True,
+            input=patch_bytes,
             capture_output=True,
             check=False,
         )
         if apply_proc.returncode != 0:
+            apply_err = apply_proc.stderr.decode("utf-8", errors="replace").strip()
             return ToolResult(
                 tool_call_id="",
                 name="apply_patch",
-                output=f"git apply failed:\n{apply_proc.stderr.strip()}",
+                output=f"git apply failed:\n{apply_err}",
                 is_error=True,
             )
 

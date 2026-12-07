@@ -7,18 +7,12 @@ import subprocess
 from pathlib import Path
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-_FORBIDDEN_MODE_PREFIXES = (
-    "new file mode 120",
-    "new mode 120",
-    "old mode 120",
-    "deleted file mode 120",
-    "new file mode 160",
-    "new mode 160",
-    "old mode 160",
-    "deleted file mode 160",
+_FORBIDDEN_MODE_LINE_RE = re.compile(
+    r"^(?:new file |deleted file |old file |old |new )?mode 0*(?:120|160)\d*\b",
+    re.IGNORECASE,
 )
 _FORBIDDEN_INDEX_MODE_RE = re.compile(
-    r"^index [0-9a-f]+\.\.[0-9a-f]+ (?:120|160)\d*\b",
+    r"^index [0-9a-f]+\.\.[0-9a-f]+ 0*(?:120|160)\d*\b",
     re.IGNORECASE,
 )
 _GIT_C_ESCAPE_MAP = {
@@ -105,11 +99,11 @@ def _split_c_quoted_tokens(rest: str) -> list[str] | None:
 
 
 def _split_diff_lines(patch_text: str) -> list[str]:
-    """Split unified diff text strictly on `\\n` to match git hunk line counting."""
+    """Split unified diff text strictly on `\\n` without stripping `\\r` from hunk bodies."""
     lines = patch_text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
-    return [line.removesuffix("\r") for line in lines]
+    return lines
 
 
 def _needs_git_c_quoting(path: str) -> bool:
@@ -223,20 +217,21 @@ def extract_raw_patch_paths(patch_text: str) -> list[str]:
                 new_rem = max(new_rem - 1, 0)
             continue
 
-        hunk_match = _HUNK_HEADER_RE.match(line)
+        hdr = line.removesuffix("\r")
+        hunk_match = _HUNK_HEADER_RE.match(hdr)
         if hunk_match:
             old_rem = int(hunk_match.group(1)) if hunk_match.group(1) is not None else 1
             new_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
             continue
 
-        if line.startswith(_FORBIDDEN_MODE_PREFIXES) or _FORBIDDEN_INDEX_MODE_RE.match(line):
+        if _FORBIDDEN_MODE_LINE_RE.match(hdr) or _FORBIDDEN_INDEX_MODE_RE.match(hdr):
             raise PermissionError(
                 "Symbolic link or submodule modifications in apply_patch are forbidden."
             )
 
-        if line.startswith("diff --git "):
+        if hdr.startswith("diff --git "):
             _flush_pending_diff()
-            rest = line[len("diff --git ") :]
+            rest = hdr[len("diff --git ") :]
             resolved_line = False
             if '"' in rest:
                 quoted_tokens = _split_c_quoted_tokens(rest)
@@ -246,7 +241,7 @@ def extract_raw_patch_paths(patch_text: str) -> list[str]:
                     resolved_line = True
                 else:
                     try:
-                        shlex_tokens = shlex.split(line)
+                        shlex_tokens = shlex.split(hdr)
                     except ValueError:
                         shlex_tokens = []
                     if len(shlex_tokens) == 4:
@@ -266,19 +261,19 @@ def extract_raw_patch_paths(patch_text: str) -> list[str]:
                     _add(candidate, strip_ab_prefix=True)
                     resolved_line = True
             if not resolved_line:
-                pending_diff_line = line
+                pending_diff_line = hdr
                 block_has_explicit_headers = False
             continue
 
-        if line.startswith(("--- ", "+++ ")):
-            _add(line[4:].split("\t", 1)[0], strip_ab_prefix=True)
+        if hdr.startswith(("--- ", "+++ ")):
+            _add(hdr[4:].split("\t", 1)[0], strip_ab_prefix=True)
             if pending_diff_line is not None:
                 block_has_explicit_headers = True
             continue
 
         for prefix in ("rename from ", "rename to ", "copy from ", "copy to "):
-            if line.startswith(prefix):
-                _add(line[len(prefix) :], strip_ab_prefix=False)
+            if hdr.startswith(prefix):
+                _add(hdr[len(prefix) :], strip_ab_prefix=False)
                 if pending_diff_line is not None:
                     block_has_explicit_headers = True
                 break
@@ -312,21 +307,22 @@ def normalize_unified_diff_headers(patch_text: str) -> str:
             idx += 1
             continue
 
-        hunk_match = _HUNK_HEADER_RE.match(line)
+        hdr = line.removesuffix("\r")
+        hunk_match = _HUNK_HEADER_RE.match(hdr)
         if hunk_match:
             old_rem = int(hunk_match.group(1)) if hunk_match.group(1) is not None else 1
             new_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
-            out.append(line)
+            out.append(hdr)
             idx += 1
             continue
 
-        if line.startswith("diff --git "):
-            rest = line[len("diff --git ") :]
+        if hdr.startswith("diff --git "):
+            rest = hdr[len("diff --git ") :]
             if '"' in rest:
                 tokens = _split_c_quoted_tokens(rest)
                 if tokens is None or len(tokens) != 2:
                     try:
-                        shlex_tokens = shlex.split(line)
+                        shlex_tokens = shlex.split(hdr)
                     except ValueError:
                         shlex_tokens = []
                     tokens = shlex_tokens[2:] if len(shlex_tokens) == 4 else None
@@ -340,7 +336,7 @@ def normalize_unified_diff_headers(patch_text: str) -> str:
                 half = (len(rest) - 5) // 2
                 cand = rest[2 : 2 + half]
                 if cand and rest == f"a/{cand} b/{cand}":
-                    out.append(line)
+                    out.append(hdr)
                     idx += 1
                     continue
             elif len(rest) >= 3 and (len(rest) - 1) % 2 == 0:
@@ -361,12 +357,13 @@ def normalize_unified_diff_headers(patch_text: str) -> str:
                 continue
 
         if (
-            line.startswith("--- ")
+            hdr.startswith("--- ")
             and idx + 1 < len(lines)
-            and lines[idx + 1].startswith("+++ ")
+            and lines[idx + 1].removesuffix("\r").startswith("+++ ")
         ):
-            old_body, old_sep, old_tail = line[4:].partition("\t")
-            new_body, new_sep, new_tail = lines[idx + 1][4:].partition("\t")
+            next_hdr = lines[idx + 1].removesuffix("\r")
+            old_body, old_sep, old_tail = hdr[4:].partition("\t")
+            new_body, new_sep, new_tail = next_hdr[4:].partition("\t")
             norm_old = _normalize_header_token(old_body, "a/")
             norm_new = _normalize_header_token(new_body, "b/")
             out.append(f"--- {norm_old}{old_sep}{old_tail}")
@@ -374,7 +371,7 @@ def normalize_unified_diff_headers(patch_text: str) -> str:
             idx += 2
             continue
 
-        out.append(line)
+        out.append(hdr)
         idx += 1
 
     return ("\n".join(out) + "\n") if out else ""
@@ -487,10 +484,10 @@ class RunWorktreeManager:
                 ],
                 check=True,
                 capture_output=True,
-                text=True,
             )
-            if diff_proc.stdout.strip():
-                chunks.append(diff_proc.stdout.rstrip("\n"))
+            diff_stdout = diff_proc.stdout.decode("utf-8", errors="replace")
+            if diff_stdout.strip():
+                chunks.append(diff_stdout.rstrip("\n"))
 
         for rel in sorted(dict.fromkeys(untracked_paths)):
             untracked_proc = subprocess.run(
@@ -512,14 +509,13 @@ class RunWorktreeManager:
                 ],
                 check=False,
                 capture_output=True,
-                text=True,
             )
             if untracked_proc.returncode not in (0, 1):
-                raise RuntimeError(
-                    f"git diff --no-index failed for {rel}: {untracked_proc.stderr.strip()}"
-                )
-            if untracked_proc.stdout.strip():
-                chunks.append(untracked_proc.stdout.rstrip("\n"))
+                err_txt = untracked_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"git diff --no-index failed for {rel}: {err_txt}")
+            untracked_stdout = untracked_proc.stdout.decode("utf-8", errors="replace")
+            if untracked_stdout.strip():
+                chunks.append(untracked_stdout.rstrip("\n"))
 
         return "\n".join(chunks) + ("\n" if chunks else "")
 

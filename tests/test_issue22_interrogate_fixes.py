@@ -1080,3 +1080,236 @@ def test_f10_manifest_promotion_config_rejects_non_finite_and_overlong_prefix() 
     assert len(boundary_cfg.branch_prefix) == 188
     branch = build_incident_branch_name("inc-123", prefix=boundary_cfg.branch_prefix)
     assert len(branch) <= 200
+
+
+def test_r1_leading_zero_octal_symlink_submodule_and_grep_search_blocked(
+    tmp_path: Path,
+) -> None:
+    """R1: Leading-zero octal symlink/submodule modes and grep_search symlinks are blocked."""
+    secret = tmp_path / "host_secret.txt"
+    secret.write_text("TOP_SECRET_CREDENTIAL=hunter2\n", encoding="utf-8")
+
+    ws = tmp_path / "ws"
+    (ws / "spark_jobs").mkdir(parents=True)
+    (ws / "spark_jobs" / "job.py").write_text("print(1)\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
+    _git(ws, "config", "user.name", "Tester")
+    _git(ws, "config", "user.email", "tester@example.com")
+    _git(ws, "add", ".")
+    _git(ws, "commit", "-m", "init")
+
+    reg = ToolRegistry(workspace_dir=ws)
+    for octal_mode in ("0120000", "00120000", "0160000"):
+        patch = (
+            f"diff --git a/spark_jobs/leak b/spark_jobs/leak\n"
+            f"new file mode {octal_mode}\n"
+            "index 0000000..1111111\n"
+            "--- /dev/null\n"
+            "+++ b/spark_jobs/leak\n"
+            "@@ -0,0 +1 @@\n"
+            f"+{secret}\n"
+        )
+        res = reg.execute(ToolCall(id=f"m-{octal_mode}", name="apply_patch", arguments={"patch": patch}))
+        assert res.is_error is True
+        assert res.blocked is True
+        assert not (ws / "spark_jobs" / "leak").exists()
+
+    # Even if an external symlink already exists inside workspace, grep_search must skip it.
+    os.symlink(secret, ws / "spark_jobs" / "ext_leak.txt")
+    grep_dir = reg.execute(
+        ToolCall(id="g1", name="grep_search", arguments={"pattern": "hunter2", "path": "."})
+    )
+    assert grep_dir.output == "No matches found."
+    grep_direct = reg.execute(
+        ToolCall(
+            id="g2",
+            name="grep_search",
+            arguments={"pattern": "hunter2", "path": "spark_jobs/ext_leak.txt"},
+        )
+    )
+    assert grep_direct.is_error is True and grep_direct.blocked is True
+
+
+def test_r2_pr_body_unclosed_tilde_fence_and_incident_id_marker_neutralized(
+    tmp_path: Path,
+) -> None:
+    """R2: Unclosed ~~~ fences in evidence and markers in incident_id stay idempotent and unspoofed."""
+    _init_repo(tmp_path, "r_fence_id", with_bare=True)
+    runs_dir = tmp_path / "runs"
+    diff = (
+        "--- a/models/marts/fct_orders.sql\n"
+        "+++ b/models/marts/fct_orders.sql\n"
+        "@@ -1 +1 @@\n"
+        "-SELECT 1 AS order_id, 10.0 * 2.0 AS amount_usd\n"
+        "+SELECT 1 AS order_id, 10.0 AS amount_usd\n"
+    )
+    st1 = _record_awaiting(
+        runs_dir,
+        "r-1",
+        "inc-1\n<!-- dataops-harness:managed-end -->",
+        diff,
+        ["models/marts/fct_orders.sql"],
+        alerts=[{"alert_id": "al-real-1"}],
+        evidence=["Broken trace:\n~~~sql\nSELECT 1"],
+    )
+    pkt1 = ApprovalPacket.model_validate(st1.metadata["approval_packet"])
+    b1 = render_promotion_pr_body(
+        st1,
+        pkt1,
+        commit_sha="111",
+        branch_name="dataops-harness/inc-1",
+        base_branch="main",
+    )
+    assert b1.count("<!-- dataops-harness:managed-end -->") == 1
+
+    # Re-rendering with spoofed top converged marker does not leak SPOOF or duplicate managed-end.
+    prior_with_top = (
+        'Top note <!-- dataops-harness:converged={"run_ids":["SPOOF"],"alert_ids":["SPOOF_AL"]} -->\n\n'
+        + b1
+        + "\n## Reviewer Note\nKEEP ME\n"
+    )
+    b2 = render_promotion_pr_body(
+        st1,
+        pkt1,
+        commit_sha="111",
+        branch_name="dataops-harness/inc-1",
+        base_branch="main",
+        prior_body=prior_with_top,
+    )
+    conv_line = next(ln for ln in b2.splitlines() if "dataops-harness:converged=" in ln)
+    assert "SPOOF" not in conv_line
+    assert '"r-1"' in conv_line
+    assert "KEEP ME" in b2
+    assert b2.count("<!-- dataops-harness:managed-end -->") == 1
+    assert (
+        render_promotion_pr_body(
+            st1,
+            pkt1,
+            commit_sha="111",
+            branch_name="dataops-harness/inc-1",
+            base_branch="main",
+            prior_body=b2,
+        )
+        == b2
+    )
+
+    # Corrupted PR body lacking closing managed-end must not fall back to top note converged tag.
+    corrupted_prior = (
+        'Top <!-- dataops-harness:converged={"run_ids":["SPOOF2"],"alert_ids":["BAD"]} -->\n\n'
+        + b1.replace("<!-- dataops-harness:managed-end -->", "")
+    )
+    b3 = render_promotion_pr_body(
+        st1,
+        pkt1,
+        commit_sha="222",
+        branch_name="dataops-harness/inc-1",
+        base_branch="main",
+        prior_body=corrupted_prior,
+    )
+    conv_line3 = next(ln for ln in b3.splitlines() if "dataops-harness:converged=" in ln)
+    assert "SPOOF2" not in conv_line3
+
+
+def test_r3_human_commit_preserved_when_base_branch_advances(tmp_path: Path) -> None:
+    """R3: Advancing base_branch does not force-with-lease delete human commits on open PR."""
+    repo, bare = _init_repo(tmp_path, "r_adv_human", with_bare=True)
+    assert bare is not None
+    runs_dir = tmp_path / "runs"
+    diff_v2 = (
+        "--- a/models/marts/fct_orders.sql\n"
+        "+++ b/models/marts/fct_orders.sql\n"
+        "@@ -1 +1 @@\n"
+        "-SELECT 1 AS order_id, 10.0 * 2.0 AS amount_usd\n"
+        "+SELECT 1 AS order_id, 10.0 AS amount_usd\n"
+    )
+    client = _InMemoryPRClient()
+    svc = PromotionService(repo, runs_dir, pr_client=client)  # type: ignore[arg-type]
+
+    _record_awaiting(
+        runs_dir, "run-1", "inc-adv", diff_v2, ["models/marts/fct_orders.sql"], alerts=[{"alert_id": "a1"}]
+    )
+    res1 = svc.approve("run-1")
+    branch = res1.branch_name
+    assert branch is not None
+
+    # Human reviewer adds tests/human.sql on the open PR branch.
+    human_clone = tmp_path / "human_clone"
+    subprocess.run(["git", "clone", str(bare), str(human_clone)], check=True, capture_output=True)
+    _git(human_clone, "config", "user.name", "Reviewer")
+    _git(human_clone, "config", "user.email", "reviewer@example.com")
+    _git(human_clone, "checkout", branch)
+    (human_clone / "tests").mkdir()
+    (human_clone / "tests" / "human.sql").write_text("SELECT 1\n", encoding="utf-8")
+    _git(human_clone, "add", "tests/human.sql")
+    _git(human_clone, "commit", "-m", "human: add regression")
+    _git(human_clone, "push", "origin", branch)
+
+    # Another developer advances main with an unrelated commit.
+    main_clone = tmp_path / "main_clone"
+    subprocess.run(["git", "clone", str(bare), str(main_clone)], check=True, capture_output=True)
+    _git(main_clone, "config", "user.name", "Other")
+    _git(main_clone, "config", "user.email", "other@example.com")
+    (main_clone / "README.md").write_text("main advanced\n", encoding="utf-8")
+    _git(main_clone, "add", "README.md")
+    _git(main_clone, "commit", "-m", "docs: advance main")
+    _git(main_clone, "push", "origin", "main")
+
+    # Wave 2 approves updated fix on fct_orders.sql -> tests/human.sql MUST survive!
+    diff_v3 = (
+        "--- a/models/marts/fct_orders.sql\n"
+        "+++ b/models/marts/fct_orders.sql\n"
+        "@@ -1 +1 @@\n"
+        "-SELECT 1 AS order_id, 10.0 * 2.0 AS amount_usd\n"
+        "+SELECT 1 AS order_id, 12.0 AS amount_usd\n"
+    )
+    _record_awaiting(
+        runs_dir, "run-2", "inc-adv", diff_v3, ["models/marts/fct_orders.sql"], alerts=[{"alert_id": "a2"}]
+    )
+    res2 = svc.approve("run-2")
+    assert res2.pr_action == "updated"
+    files = _git(bare, "ls-tree", "-r", "--name-only", f"refs/heads/{branch}").splitlines()
+    assert "tests/human.sql" in files
+    assert (
+        _git(bare, "show", f"refs/heads/{branch}:models/marts/fct_orders.sql").strip()
+        == "SELECT 1 AS order_id, 12.0 AS amount_usd"
+    )
+
+
+def test_r4_crlf_unified_diff_round_trips_through_worktree_registry_and_promotion(
+    tmp_path: Path,
+) -> None:
+    """R4: CRLF diffs preserve \\r line endings across unified_diff, apply_patch, and PromotionService."""
+    repo, bare = _init_repo(tmp_path, "r_crlf", with_bare=True)
+    assert bare is not None
+    crlf_file = repo / "models" / "crlf.sql"
+    crlf_file.write_bytes(b"SELECT 1;\r\nSELECT 2;\r\n")
+    _git(repo, "add", "models/crlf.sql")
+    _git(repo, "commit", "-m", "add crlf file")
+    _git(repo, "push", "origin", "main")
+
+    runs_dir = tmp_path / "runs"
+    wt = RunWorktreeManager.create(repo, runs_dir, "r-crlf")
+    (wt / "models" / "crlf.sql").write_bytes(b"SELECT 1;\r\nSELECT 3;\r\n")
+    diff = RunWorktreeManager.unified_diff(wt)
+    assert "\r\n" in diff
+
+    # ToolRegistry.apply_patch applies CRLF diff cleanly inside another clean clone.
+    apply_repo = tmp_path / "apply_clone"
+    subprocess.run(["git", "clone", str(bare), str(apply_repo)], check=True, capture_output=True)
+    reg = ToolRegistry(workspace_dir=apply_repo)
+    apply_res = reg.execute(ToolCall(id="crlf-1", name="apply_patch", arguments={"patch": diff}))
+    assert apply_res.is_error is False
+    assert (apply_repo / "models" / "crlf.sql").read_bytes() == b"SELECT 1;\r\nSELECT 3;\r\n"
+
+    # PromotionService.approve promotes the CRLF diff cleanly to bare remote.
+    _record_awaiting(runs_dir, "r-crlf", "inc-crlf", diff, ["models/crlf.sql"])
+    res = PromotionService(
+        repo, runs_dir, pr_client=_InMemoryPRClient()  # type: ignore[arg-type]
+    ).approve("r-crlf")
+    assert res.status == "RESOLVED"
+    pushed_bytes = subprocess.run(
+        ["git", "-C", str(bare), "show", f"refs/heads/{res.branch_name}:models/crlf.sql"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert pushed_bytes == b"SELECT 1;\r\nSELECT 3;\r\n"
