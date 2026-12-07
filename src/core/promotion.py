@@ -599,13 +599,11 @@ class PromotionService:
                         f"Production patch modified unexpected workspace path(s): {unexpected_dirty}"
                     )
 
-                _run_git(
-                    self.prod_workspace,
-                    "add",
-                    "-A",
-                    "--",
-                    *all_patch_paths,
-                    error_context="Production git add failed",
+                subprocess.run(
+                    ["git", "-C", str(self.prod_workspace), "add", "-A", "--", *all_patch_paths],
+                    check=True,
+                    capture_output=True,
+                    text=True,
                 )
                 _verify_staged_checkout_safety(self.prod_workspace, all_patch_paths)
 
