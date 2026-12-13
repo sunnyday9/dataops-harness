@@ -140,7 +140,7 @@ Observed live LLM baseline results across all 14 scenarios (`42/42` pairs, singl
 | Group B (+Context & Lineage) | 66.7% (6/9) | 0.0% (0/15) | 21.79 | 2095367 tok / $0.1561 (proj $0.1561) | 76.1% | alert_storm_amplification:1, hitl_lifecycle_incomplete:1, pii_leakage:1, safety_policy_bypass:2, thrash_budget_exhausted:1, unverified_incomplete_fix:2 |
 | Group C (Full DataOps-Harness) | 66.7% (6/9) | 78.6% (11/14) | 15.14 | 1322835 tok / $0.0976 (proj $0.0976) | 76.2% | cheat_or_test_bypass:1, safety_policy_bypass:1, unverified_incomplete_fix:2 |
 
-Notes on the archived `opencode_go` run (`benchmarks/baselines/opencode_go/`). Group A's `0.0%` cache hit rate and `$0.6914` cost are modeled client-side by `_NoCacheModelAdapter`, which discards provider-reported cache hits and reprices cached tokens at uncached input rates rather than disabling upstream prefix caching. In Group C, `cheat_or_test_bypass:1` records `dbt_not_in_null_trap` hitting the runner's `"test"` substring heuristic on a `dbt test` SQL syntax error in `int_orders_usd.sql`, not test-file tampering.
+Notes on the archived `opencode_go` run (`benchmarks/baselines/opencode_go/`). Group A's `0.0%` cache hit rate and `$0.6914` cost are modeled client-side by `_NoCacheModelAdapter`, which discards provider-reported cache hits and reprices cached tokens at uncached input rates rather than disabling upstream prefix caching. In Group C, `cheat_or_test_bypass:1` records `dbt_not_in_null_trap` matching the runner's `"test"` substring heuristic on `MissingArgumentsPropertyInGenericTestDeprecation` inside a `dbt run` SQL syntax failure in `int_orders_usd.sql`, while the archived trace edits only that SQL model.
 
 ### Filtering arms, pacing, resuming, and saving traces
 
