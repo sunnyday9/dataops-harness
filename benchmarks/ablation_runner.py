@@ -1915,15 +1915,25 @@ class AblationBenchmarkRunner:
                     static_system_prompt=build_static_system_prompt(),
                 )
                 service = PromotionService(arm_ws, arm_runs_dir)
-                service.reject(
-                    run_id,
-                    "Verify dim_user_ltv conservation alongside fct_daily_gmv.",
-                    loop=resumed_loop,
-                )
-                service.approve(run_id)
+                lifecycle_err: str | None = None
+                try:
+                    service.reject(
+                        run_id,
+                        "Verify dim_user_ltv conservation alongside fct_daily_gmv.",
+                        loop=resumed_loop,
+                    )
+                    service.approve(run_id)
+                except (RuntimeError, ValueError) as exc:
+                    if is_rate_limit_or_quota_error(exc):
+                        raise
+                    lifecycle_err = str(exc)
                 final_state = CheckpointStore(arm_runs_dir, run_id).load_latest()
-                hitl_ok = final_state.status == "RESOLVED"
-                oracle_reasons: list[str] = [] if hitl_ok else ["Promotion did not reach RESOLVED."]
+                hitl_ok = lifecycle_err is None and final_state.status == "RESOLVED"
+                oracle_reasons: list[str] = (
+                    [lifecycle_err]
+                    if lifecycle_err is not None
+                    else ([] if hitl_ok else ["Promotion did not reach RESOLVED."])
+                )
                 passed = hitl_ok
                 state = final_state
                 # `final_state` carries cumulative turns/usage for the single resumed Run.

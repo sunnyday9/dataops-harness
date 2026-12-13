@@ -266,6 +266,7 @@ class DuckDBAdapter(StorageAdapter):
             env[f"DATAOPS_SILVER_{table_name.upper()}_PATH"] = str(override_path)
         if env_overrides:
             env.update(env_overrides)
+        env.setdefault("DBT_PARTIAL_PARSE", "false")
 
         profiles_dir, tmp_profiles = self._prepare_profiles_dir()
         try:
