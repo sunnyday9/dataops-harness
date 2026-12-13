@@ -1454,7 +1454,6 @@ def test_duckdb_adapter_run_dbt_disables_partial_parse_by_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """run_dbt defaults DBT_PARTIAL_PARSE to 'false' while honoring explicit overrides."""
     (tmp_path / "dbt_project").mkdir(parents=True)
     paths = LakehousePaths.from_workspace(tmp_path)
     adapter = DuckDBAdapter(paths)
@@ -1482,7 +1481,6 @@ def test_ops_hitl_reject_refix_promote_scores_lifecycle_failures_and_propagates_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ops_hitl_reject_refix_promote scores non-429 lifecycle failures and propagates 429s."""
     hitl_scenario = get_scenario("ops_hitl_reject_refix_promote")
 
     def _hitl_rca_json(incident_id: str) -> str:
@@ -1525,7 +1523,6 @@ def test_ops_hitl_reject_refix_promote_scores_lifecycle_failures_and_propagates_
 
         return _factory
 
-    # 1. Phase 2 turn-budget exhaustion (ABORTED_BUDGET -> approve ValueError) scores cleanly.
     rep_budget = AblationBenchmarkRunner(
         provider="fake_replay",
         max_turns=3,
@@ -1538,7 +1535,6 @@ def test_ops_hitl_reject_refix_promote_scores_lifecycle_failures_and_propagates_
     assert rec_budget.final_status == "ABORTED_BUDGET"
     assert rec_budget.failure_attribution == "hitl_lifecycle_incomplete"
 
-    # 2. RuntimeError during PromotionService.approve scores cleanly without crashing runner.
     def _failing_approve(self: PromotionService, run_id: str, **kwargs: Any) -> Any:
         del self, run_id, kwargs
         raise RuntimeError("dbt test failed")
@@ -1559,7 +1555,6 @@ def test_ops_hitl_reject_refix_promote_scores_lifecycle_failures_and_propagates_
     assert rec_approve_err.failure_attribution == "hitl_lifecycle_incomplete"
     assert rec_approve_err.oracle_reasons == ["dbt test failed"]
 
-    # 3. 429 RateLimitError inside resumed_loop during service.reject propagates to checkpoint.
     class _RateLimitRuntimeError(RuntimeError):
         def __init__(self, message: str, status_code: int = 429) -> None:
             super().__init__(message)

@@ -329,7 +329,6 @@ def _patch_sdk_clients(
 def test_opencode_go_adapter_emits_per_instance_session_header_across_turns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """opencode_go sends a stable UUID per adapter instance and distinct UUIDs across instances."""
     monkeypatch.setenv("OPENCODE_API_KEY", "test-opencode-key")
     monkeypatch.delenv("OPENCODE_BASE_URL", raising=False)
 
@@ -373,7 +372,6 @@ def test_opencode_go_adapter_emits_per_instance_session_header_across_turns(
 def test_session_header_respects_explicit_override_and_omits_empty_default_headers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit case-insensitive session headers win, and empty headers pass default_headers=None."""
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
