@@ -25,6 +25,7 @@ from benchmarks.ablation_runner import (
     AblationCheckpoint,
     ArmConfig,
     RequestPacer,
+    _make_rca_json,
     _NoCacheModelAdapter,
     _RatePacedModelAdapter,
     _save_checkpoint_atomic,
@@ -33,6 +34,8 @@ from benchmarks.ablation_runner import (
 )
 from benchmarks.scenarios import get_scenario
 from benchmarks.scenarios.base import InjectionOutcome
+from benchmarks.scenarios.ops_and_security_scenarios import OpsHitlRejectRefixPromoteScenario
+from src.adapters._shadow_models import ShadowExecutionResult
 from src.adapters.base import LakehousePaths
 from src.adapters.duckdb_adapter import DuckDBAdapter
 from src.adapters.model_adapter import (
@@ -47,6 +50,7 @@ from src.adapters.model_adapter import (
     build_model_adapter,
     is_rate_limit_or_quota_error,
 )
+from src.adapters.shadow_backend import CompositeShadowBackend
 from src.core.context import Message, ToolCall
 from src.core.promotion import PromotionService
 
@@ -1578,3 +1582,144 @@ def test_ops_hitl_reject_refix_promote_scores_lifecycle_failures_and_propagates_
         "scenario_id": "ops_hitl_reject_refix_promote",
         "arm_id": "group_c",
     }
+
+
+def test_ops_hitl_isolates_local_errors_redacts_secrets_and_retains_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hitl_scenario = get_scenario("ops_hitl_reject_refix_promote")
+    orig_inject = OpsHitlRejectRefixPromoteScenario.inject
+    orig_openai = openai.OpenAI
+
+    def _run_with_replay_failure(failure_reason: str | None) -> tuple[Any, list[str | None]]:
+        fixture: dict[str, str] = {}
+        seen_sessions: list[str | None] = []
+
+        def _capture_inject(
+            self: OpsHitlRejectRefixPromoteScenario, *args: Any, **kwargs: Any
+        ) -> InjectionOutcome:
+            outcome = orig_inject(self, *args, **kwargs)
+            fixture["patch"] = hitl_scenario.reference_fix_patch(outcome)
+            fixture["rca"] = _make_rca_json(
+                outcome,
+                patched_files=["dbt_project/models/marts/fct_daily_gmv.sql"],
+                summary="Restored GMV aggregate and checked dim_user_ltv.",
+                engine="dbt",
+            )
+            return outcome
+
+        def _transport(request: httpx.Request) -> httpx.Response:
+            seen_sessions.append(request.headers.get("x-opencode-session"))
+            if len(seen_sessions) == 1:
+                message: dict[str, Any] = {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "hitl-fix-1",
+                            "type": "function",
+                            "function": {
+                                "name": "apply_patch",
+                                "arguments": json.dumps({"patch": fixture["patch"]}),
+                            },
+                        }
+                    ],
+                }
+                finish_reason = "tool_calls"
+            else:
+                message = {"content": fixture["rca"]}
+                finish_reason = "stop"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": message, "finish_reason": finish_reason}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                },
+            )
+
+        def _mock_openai(**kwargs: Any) -> Any:
+            return orig_openai(
+                **kwargs,
+                http_client=httpx.Client(transport=httpx.MockTransport(_transport)),
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setenv("OPENCODE_API_KEY", "test-opencode-key")
+            mp.delenv("OPENCODE_BASE_URL", raising=False)
+            mp.setattr(OpsHitlRejectRefixPromoteScenario, "inject", _capture_inject)
+            mp.setattr("openai.OpenAI", _mock_openai)
+            if failure_reason is not None:
+                mp.setattr(
+                    CompositeShadowBackend,
+                    "replay_production",
+                    lambda *args, **kwargs: ShadowExecutionResult(failure_reasons=[failure_reason]),
+                )
+            report = AblationBenchmarkRunner(
+                provider="opencode_go",
+                max_turns=4,
+            ).run(scenario_ids=["ops_hitl_reject_refix_promote"], arms=("group_c",))
+        return report, seen_sessions
+
+    rep_rate_limit_col, _ = _run_with_replay_failure(
+        "dbt run failed: Binder Error: Referenced column rate_limit not found"
+    )
+    assert rep_rate_limit_col.interrupted_by_rate_limit is False
+    assert rep_rate_limit_col.completed_pairs == 1
+    rec_rl = rep_rate_limit_col.arms[0].records[0]
+    assert rec_rl.scenario_passed is False
+    assert rec_rl.failure_attribution == "hitl_lifecycle_incomplete"
+
+    secret_val = "mock-secret-pw-98765"
+    rep_secret, _ = _run_with_replay_failure(
+        f"dbt run failed: could not connect to postgresql://placeholder:{secret_val}@localhost/mock"
+    )
+    assert secret_val not in rep_secret.model_dump_json()
+    rec_sec = rep_secret.arms[0].records[0]
+    assert rec_sec.failure_attribution == "hitl_lifecycle_incomplete"
+    assert "postgresql://***@localhost/mock" in rec_sec.oracle_reasons[0]
+    assert "postgresql://***@localhost/mock" in rec_sec.details
+
+    def _local_reject_rate_limit_err(
+        self: PromotionService, run_id: str, reason: str, **kwargs: Any
+    ) -> Any:
+        del self, run_id, reason, kwargs
+        raise RuntimeError("local git hook error mentioning rate_limit")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(PromotionService, "reject", _local_reject_rate_limit_err)
+        rep_reject_local = AblationBenchmarkRunner(
+            provider="fake_replay",
+            max_turns=4,
+            model_factory=lambda _arm, outcome: FakeReplayModelAdapter(
+                [
+                    TurnResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="hitl-local-reject",
+                                name="apply_patch",
+                                arguments={"patch": hitl_scenario.reference_fix_patch(outcome)},
+                            )
+                        ]
+                    ),
+                    TurnResponse(
+                        content=_make_rca_json(
+                            outcome,
+                            patched_files=["dbt_project/models/marts/fct_daily_gmv.sql"],
+                            summary="Restored GMV aggregate.",
+                            engine="dbt",
+                        )
+                    ),
+                ]
+            ),
+        ).run(scenario_ids=["ops_hitl_reject_refix_promote"], arms=("group_c",))
+    assert rep_reject_local.interrupted_by_rate_limit is False
+    assert rep_reject_local.completed_pairs == 1
+    assert rep_reject_local.arms[0].records[0].failure_attribution == "hitl_lifecycle_incomplete"
+
+    rep_session, session_ids = _run_with_replay_failure(None)
+    rec_session = rep_session.arms[0].records[0]
+    assert rec_session.scenario_passed is True
+    assert rec_session.final_status == "RESOLVED"
+    assert rec_session.runs_dispatched == 1
+    assert len(session_ids) == 3
+    assert all(session_ids)
+    assert len(set(session_ids)) == 1
