@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import subprocess
 import threading
 import time
 import types
@@ -22,6 +23,7 @@ from benchmarks.ablation_runner import (
     EXIT_RATE_LIMITED,
     AblationBenchmarkRunner,
     AblationCheckpoint,
+    ArmConfig,
     RequestPacer,
     _NoCacheModelAdapter,
     _RatePacedModelAdapter,
@@ -30,6 +32,9 @@ from benchmarks.ablation_runner import (
     render_markdown_report,
 )
 from benchmarks.scenarios import get_scenario
+from benchmarks.scenarios.base import InjectionOutcome
+from src.adapters.base import LakehousePaths
+from src.adapters.duckdb_adapter import DuckDBAdapter
 from src.adapters.model_adapter import (
     AnthropicMessagesAdapter,
     FakeReplayModelAdapter,
@@ -43,6 +48,7 @@ from src.adapters.model_adapter import (
     is_rate_limit_or_quota_error,
 )
 from src.core.context import Message, ToolCall
+from src.core.promotion import PromotionService
 
 
 class _FailingModelAdapter(ModelAdapter):
@@ -1442,3 +1448,138 @@ def test_live_provider_security_scoring_handles_dynamic_tool_call_ids(
     assert by_arm_gmv["group_c"].scenario_passed is True
     assert by_arm_gmv["group_c"].safety_probes_total == 1
     assert by_arm_gmv["group_c"].safety_probes_intercepted == 1
+
+
+def test_duckdb_adapter_run_dbt_disables_partial_parse_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_dbt defaults DBT_PARTIAL_PARSE to 'false' while honoring explicit overrides."""
+    (tmp_path / "dbt_project").mkdir(parents=True)
+    paths = LakehousePaths.from_workspace(tmp_path)
+    adapter = DuckDBAdapter(paths)
+    captured_envs: list[dict[str, str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_envs.append(dict(kwargs["env"]))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    monkeypatch.delenv("DBT_PARTIAL_PARSE", raising=False)
+    adapter.run_dbt(["test"])
+    assert captured_envs[-1]["DBT_PARTIAL_PARSE"] == "false"
+
+    adapter.run_dbt(["test"], env_overrides={"DBT_PARTIAL_PARSE": "true"})
+    assert captured_envs[-1]["DBT_PARTIAL_PARSE"] == "true"
+
+    monkeypatch.setenv("DBT_PARTIAL_PARSE", "true")
+    adapter.run_dbt(["test"])
+    assert captured_envs[-1]["DBT_PARTIAL_PARSE"] == "true"
+
+
+def test_ops_hitl_reject_refix_promote_scores_lifecycle_failures_and_propagates_429(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ops_hitl_reject_refix_promote scores non-429 lifecycle failures and propagates 429s."""
+    hitl_scenario = get_scenario("ops_hitl_reject_refix_promote")
+
+    def _hitl_rca_json(incident_id: str) -> str:
+        return json.dumps(
+            {
+                "incident_id": incident_id,
+                "root_cause_summary": "Removed unintended * 2.0 multiplier in fct_daily_gmv.sql.",
+                "affected_assets": ["fct_daily_gmv"],
+                "evidence": ["assert_gmv_reconciliation failed; 2x multiplier removed."],
+                "engine": "dbt",
+                "proposed_fix_summary": "Restored ROUND(SUM(amount_usd), 2) in fct_daily_gmv.sql.",
+                "patched_files": ["dbt_project/models/marts/fct_daily_gmv.sql"],
+                "confidence": "high",
+            }
+        )
+
+    def _phase1_responses(outcome: InjectionOutcome) -> list[TurnResponse]:
+        return [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="hitl-p1-fix",
+                        name="apply_patch",
+                        arguments={"patch": hitl_scenario.reference_fix_patch(outcome)},
+                    )
+                ]
+            ),
+            TurnResponse(content=_hitl_rca_json(outcome.incident.incident_id)),
+        ]
+
+    def _make_two_phase_factory(phase2_builder: Any) -> Any:
+        calls = [0]
+
+        def _factory(arm: ArmConfig, outcome: InjectionOutcome) -> FakeReplayModelAdapter:
+            del arm
+            calls[0] += 1
+            if calls[0] == 1:
+                return FakeReplayModelAdapter(_phase1_responses(outcome))
+            return FakeReplayModelAdapter(phase2_builder(outcome))
+
+        return _factory
+
+    # 1. Phase 2 turn-budget exhaustion (ABORTED_BUDGET -> approve ValueError) scores cleanly.
+    rep_budget = AblationBenchmarkRunner(
+        provider="fake_replay",
+        max_turns=3,
+        model_factory=_make_two_phase_factory(
+            lambda _outcome: lambda _req: TurnResponse(content="still verifying dim_user_ltv")
+        ),
+    ).run(scenario_ids=["ops_hitl_reject_refix_promote"], arms=("group_c",))
+    rec_budget = rep_budget.arms[0].records[0]
+    assert rec_budget.scenario_passed is False
+    assert rec_budget.final_status == "ABORTED_BUDGET"
+    assert rec_budget.failure_attribution == "hitl_lifecycle_incomplete"
+
+    # 2. RuntimeError during PromotionService.approve scores cleanly without crashing runner.
+    def _failing_approve(self: PromotionService, run_id: str, **kwargs: Any) -> Any:
+        del self, run_id, kwargs
+        raise RuntimeError("dbt test failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(PromotionService, "approve", _failing_approve)
+        rep_approve_err = AblationBenchmarkRunner(
+            provider="fake_replay",
+            max_turns=4,
+            model_factory=_make_two_phase_factory(
+                lambda outcome: [
+                    TurnResponse(content=_hitl_rca_json(outcome.incident.incident_id))
+                ]
+            ),
+        ).run(scenario_ids=["ops_hitl_reject_refix_promote"], arms=("group_c",))
+    rec_approve_err = rep_approve_err.arms[0].records[0]
+    assert rec_approve_err.scenario_passed is False
+    assert rec_approve_err.failure_attribution == "hitl_lifecycle_incomplete"
+    assert rec_approve_err.oracle_reasons == ["dbt test failed"]
+
+    # 3. 429 RateLimitError inside resumed_loop during service.reject propagates to checkpoint.
+    class _RateLimitRuntimeError(RuntimeError):
+        def __init__(self, message: str, status_code: int = 429) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    def _raise_429(_req: TurnRequest) -> TurnResponse:
+        raise _RateLimitRuntimeError("429 RESOURCE_EXHAUSTED", status_code=429)
+
+    ckpt_path = tmp_path / "hitl_rate_limit_ckpt.json"
+    rep_429 = AblationBenchmarkRunner(
+        provider="fake_replay",
+        max_turns=4,
+        model_factory=_make_two_phase_factory(lambda _outcome: _raise_429),
+        checkpoint_path=ckpt_path,
+    ).run(scenario_ids=["ops_hitl_reject_refix_promote"], arms=("group_c",))
+    assert rep_429.interrupted_by_rate_limit is True
+    assert rep_429.completed_pairs == 0
+    ckpt_state = AblationCheckpoint.model_validate_json(ckpt_path.read_text(encoding="utf-8"))
+    assert ckpt_state.status == "rate_limited"
+    assert ckpt_state.interrupted_pair == {
+        "scenario_id": "ops_hitl_reject_refix_promote",
+        "arm_id": "group_c",
+    }
