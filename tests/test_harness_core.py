@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -220,6 +221,7 @@ def test_model_config_loads_all_four_providers() -> None:
         "openrouter_free",
         "openrouter_free_router",
         "opencode_free",
+        "opencode_go",
         "gemini_free",
     }
     expected_urls = {
@@ -234,10 +236,197 @@ def test_model_config_loads_all_four_providers() -> None:
         assert cfg.pricing_per_1m_tokens.input == 0.0
         assert cfg.pricing_per_1m_tokens.cached_input == 0.0
         assert cfg.pricing_per_1m_tokens.output == 0.0
+
+    go_cfg = providers["opencode_go"]
+    assert go_cfg.api_protocol == "openai_chat"
+    assert go_cfg.model == "deepseek-v4.1-flash"
+    assert go_cfg.base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert go_cfg.session_header == "x-opencode-session"
+    assert go_cfg.extra_headers == {"User-Agent": "dataops-harness/0.1.0"}
+    assert go_cfg.pricing_per_1m_tokens.input == pytest.approx(0.15)
+    assert go_cfg.pricing_per_1m_tokens.cached_input == pytest.approx(0.003)
+    assert go_cfg.pricing_per_1m_tokens.output == pytest.approx(0.60)
+
     adapter = build_model_adapter(
         replay_responses=[TurnResponse(content="ok", tool_calls=[])]
     )
     assert isinstance(adapter, FakeReplayModelAdapter)
+
+
+def _patch_sdk_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+    openai_clients: list[dict[str, object]] = []
+    openai_calls: list[dict[str, object]] = []
+    anthropic_clients: list[dict[str, object]] = []
+
+    class _Completions:
+        def __init__(self, headers: dict[str, str] | None) -> None:
+            self._headers = headers
+
+        def create(self, **kwargs: object) -> dict[str, object]:
+            openai_calls.append({"default_headers": self._headers, "payload": kwargs})
+            return {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            }
+
+    class _Chat:
+        def __init__(self, headers: dict[str, str] | None) -> None:
+            self.completions = _Completions(headers)
+
+    class _Responses:
+        def __init__(self, headers: dict[str, str] | None) -> None:
+            self._headers = headers
+
+        def create(self, **kwargs: object) -> dict[str, object]:
+            openai_calls.append({"default_headers": self._headers, "payload": kwargs})
+            return {
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    }
+                ],
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            }
+
+    class _StubOpenAI:
+        def __init__(self, **kwargs: object) -> None:
+            raw_headers = kwargs.get("default_headers")
+            copied = dict(raw_headers) if isinstance(raw_headers, dict) else None
+            openai_clients.append(
+                {"base_url": kwargs.get("base_url"), "default_headers": copied}
+            )
+            self.chat = _Chat(copied)
+            self.responses = _Responses(copied)
+
+    class _Messages:
+        @staticmethod
+        def create(**kwargs: object) -> dict[str, object]:
+            del kwargs
+            return {
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+                "stop_reason": "end_turn",
+            }
+
+    class _StubAnthropic:
+        def __init__(self, **kwargs: object) -> None:
+            raw_headers = kwargs.get("default_headers")
+            copied = dict(raw_headers) if isinstance(raw_headers, dict) else None
+            anthropic_clients.append(
+                {"base_url": kwargs.get("base_url"), "default_headers": copied}
+            )
+            self.messages = _Messages()
+
+    monkeypatch.setattr("openai.OpenAI", _StubOpenAI)
+    monkeypatch.setattr("anthropic.Anthropic", _StubAnthropic)
+    return openai_clients, openai_calls, anthropic_clients
+
+
+def test_opencode_go_adapter_emits_per_instance_session_header_across_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """opencode_go sends a stable UUID per adapter instance and distinct UUIDs across instances."""
+    monkeypatch.setenv("OPENCODE_API_KEY", "test-opencode-key")
+    monkeypatch.delenv("OPENCODE_BASE_URL", raising=False)
+
+    openai_clients, openai_calls, _ = _patch_sdk_clients(monkeypatch)
+    cfg_path = REPO_ROOT / "configs" / "models.yaml"
+    adapter_a = build_model_adapter("opencode_go", config_path=cfg_path)
+    adapter_b = build_model_adapter("opencode_go", config_path=cfg_path)
+    req = TurnRequest(
+        static_system_prompt="SYS",
+        messages=[Message(role="user", content="hello")],
+    )
+
+    adapter_a.complete(req)
+    adapter_a.complete(req)
+    adapter_b.complete(req)
+
+    assert len(openai_clients) == 2
+    assert len(openai_calls) == 3
+    assert openai_clients[0]["base_url"] == "https://opencode.ai/inference/go/openai/v1"
+    assert openai_clients[1]["base_url"] == "https://opencode.ai/inference/go/openai/v1"
+
+    headers_a1 = openai_calls[0]["default_headers"]
+    headers_a2 = openai_calls[1]["default_headers"]
+    headers_b = openai_calls[2]["default_headers"]
+    assert isinstance(headers_a1, dict)
+    assert isinstance(headers_a2, dict)
+    assert isinstance(headers_b, dict)
+    assert headers_a1 == headers_a2
+    assert headers_a1["User-Agent"] == "dataops-harness/0.1.0"
+    assert headers_b["User-Agent"] == "dataops-harness/0.1.0"
+
+    session_a = headers_a1["x-opencode-session"]
+    session_b = headers_b["x-opencode-session"]
+    assert session_a and session_b
+    assert str(uuid.UUID(session_a)) == session_a
+    assert str(uuid.UUID(session_b)) == session_b
+    assert session_a != session_b
+    assert adapter_a.config.extra_headers == {"User-Agent": "dataops-harness/0.1.0"}
+
+
+def test_session_header_respects_explicit_override_and_omits_empty_default_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit case-insensitive session headers win, and empty headers pass default_headers=None."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+
+    openai_clients, _, anthropic_clients = _patch_sdk_clients(monkeypatch)
+    req = TurnRequest(
+        static_system_prompt="SYS",
+        messages=[Message(role="user", content="check")],
+    )
+
+    explicit_cfg = ProviderConfig(
+        api_protocol="openai_responses",
+        model="gpt-4.1",
+        api_key_env="OPENAI_API_KEY",
+        extra_headers={"X-OpenCode-Session": "explicit-session-42", "X-Custom": "yes"},
+        session_header="x-opencode-session",
+    )
+    OpenAIResponsesAdapter(explicit_cfg).complete(req)
+    assert openai_clients[-1]["default_headers"] == {
+        "X-OpenCode-Session": "explicit-session-42",
+        "X-Custom": "yes",
+    }
+
+    anth_session_cfg = ProviderConfig(
+        api_protocol="anthropic_messages",
+        model="claude-sonnet-4-20250514",
+        api_key_env="ANTHROPIC_API_KEY",
+        session_header="  x-anthropic-session  ",
+    )
+    AnthropicMessagesAdapter(anth_session_cfg).complete(req)
+    anth_headers = anthropic_clients[-1]["default_headers"]
+    assert isinstance(anth_headers, dict)
+    assert list(anth_headers.keys()) == ["x-anthropic-session"]
+    assert str(uuid.UUID(anth_headers["x-anthropic-session"])) == (
+        anth_headers["x-anthropic-session"]
+    )
+
+    cfg_path = REPO_ROOT / "configs" / "models.yaml"
+    build_model_adapter("openai_chat", config_path=cfg_path).complete(req)
+    build_model_adapter("openai_responses", config_path=cfg_path).complete(req)
+    OpenAIChatAdapter(
+        ProviderConfig(
+            api_protocol="openai_chat",
+            model="gpt-4o",
+            api_key_env="OPENAI_API_KEY",
+            session_header="   ",
+        )
+    ).complete(req)
+    build_model_adapter("anthropic_messages", config_path=cfg_path).complete(req)
+
+    assert [c["default_headers"] for c in openai_clients[-3:]] == [None, None, None]
+    assert anthropic_clients[-1]["default_headers"] is None
 
 
 def test_openai_chat_adapter_records_requests_handles_bad_args_and_retries_429(
