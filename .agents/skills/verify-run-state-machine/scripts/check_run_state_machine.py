@@ -49,6 +49,7 @@ from src.core.runner import (
 )
 from src.core.shadow_verifier import DefaultIntegrityOracle, ShadowOverlayVerifier
 from src.core.worktree import RunWorktreeManager
+from src.hooks.anti_thrash import ANTI_THRASH_METADATA_KEY, AntiThrashHook
 from src.hooks.base import HookPipeline
 from src.hooks.compactor import ContextCompactorHook
 from src.hooks.stop_gate import StopGateHook
@@ -180,7 +181,6 @@ def next_states(
                     "ToolStepClean",
                     _copy(
                         turn=state.turn + 1,
-                        thrash_strikes=0,
                         shadow_green=False,
                         approval_packet_ready=False,
                     ),
@@ -646,8 +646,16 @@ def _run_named_check(
 ) -> None:
     try:
         fn()
-    except (AssertionError, ValueError, RuntimeError, IndexError) as exc:
-        checks.append({"name": name, "passed": False, "error": str(exc)})
+    except (
+        AssertionError,
+        AttributeError,
+        IndexError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        checks.append({"name": name, "passed": False, "error": f"{type(exc).__name__}: {exc}"})
     else:
         checks.append({"name": name, "passed": True})
 
@@ -1631,7 +1639,7 @@ def run_live_code_conformance() -> dict[str, Any]:
                 "GitHub PR Promotion mutated the local production checkout."
             )
 
-            branch = f"dataops-harness/{resolved_state.incident_id}"
+            branch = f"dataops-harness/{resolved_state.incident.incident_id}"
             branch_show = subprocess.run(
                 ["git", "-C", str(bare), "show", f"refs/heads/{branch}:{rel_file}"],
                 check=False,
@@ -1662,6 +1670,74 @@ def run_live_code_conformance() -> dict[str, Any]:
 
         _run_named_check(
             "closed_loop_reject_to_pr_promote", checks, _check_closed_loop_reject_to_pr_promote
+        )
+
+        # Check 8: AntiThrashHook strikes persist across clean steps (never reset) until
+        # strikes_before_abort triggers ABORTED_THRASH, matching ToolStepClean.
+        def _check_anti_thrash_cumulative_strikes() -> None:
+            thrash_ws = _init_mini_git_workspace(tmp / "ws_thrash")
+            thrash_runs = tmp / "runs_thrash"
+            repeat_n = policies.anti_thrash.repeat_call_threshold
+            thrash_turns = [
+                *[
+                    TurnResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id=f"thr-s1-{idx}",
+                                name="grep_search",
+                                arguments={"pattern": "amount_usd"},
+                            )
+                        ]
+                    )
+                    for idx in range(repeat_n)
+                ],
+                TurnResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="thr-clean",
+                            name="grep_search",
+                            arguments={"pattern": "sale_date"},
+                        )
+                    ]
+                ),
+                TurnResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="thr-s2",
+                            name="grep_search",
+                            arguments={"pattern": "amount_usd"},
+                        )
+                    ]
+                ),
+            ]
+            thrash_loop = HarnessLoop(
+                model_adapter=FakeReplayModelAdapter(thrash_turns),
+                tool_registry=ToolRegistry(
+                    thrash_ws, lineage_adapter=LineageAdapter.from_workspace(thrash_ws)
+                ),
+                hooks=HookPipeline(post_tool_hooks=[AntiThrashHook(policies=policies)]),
+                runs_dir=thrash_runs,
+            )
+            st_thrash = thrash_loop.run(
+                IncidentInput(
+                    incident_id="INC-THRASH-CUMULATIVE",
+                    title="Cumulative strike check",
+                    summary="Verify clean step preserves strikes",
+                ),
+                UserContext(role="de", resolution_mode="diagnosis_only"),
+                run_id="formal-thrash-cumulative",
+                max_turns=policies.limits.max_turns,
+            )
+            assert st_thrash.status == "ABORTED_THRASH", (
+                f"Expected ABORTED_THRASH across strike -> clean -> strike, got {st_thrash.status}"
+            )
+            assert (
+                st_thrash.metadata[ANTI_THRASH_METADATA_KEY]["strikes"]
+                == policies.anti_thrash.strikes_before_abort
+            )
+
+        _run_named_check(
+            "anti_thrash_cumulative_strikes", checks, _check_anti_thrash_cumulative_strikes
         )
 
     return {"passed": all(c["passed"] for c in checks), "checks": checks}

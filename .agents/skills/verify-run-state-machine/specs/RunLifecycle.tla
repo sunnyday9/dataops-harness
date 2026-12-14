@@ -14,7 +14,7 @@ VARIABLES
     turn,                   \* Current turn counter
     max_turns,              \* Effective turn budget ceiling
     rejection_count,        \* HiTL rejection counter (0..MaxRejections)
-    thrash_strikes,         \* Anti-thrash consecutive strike counter
+    thrash_strikes,         \* Anti-thrash cumulative strike counter (persists across clean steps)
     shadow_green,           \* TRUE iff latest ShadowOverlay verification passed
     approval_packet_ready,  \* TRUE iff ApprovalPacket is recorded in AWAITING_APPROVAL
     prod_mutated,           \* TRUE iff PromotionService mutated production workspace/storage
@@ -74,11 +74,10 @@ ToolStepClean ==
     /\ status = "RUNNING"
     /\ turn < max_turns
     /\ turn' = turn + 1
-    /\ thrash_strikes' = 0
     /\ shadow_green' = FALSE
     /\ approval_packet_ready' = FALSE
     /\ UNCHANGED <<status, resolution_mode, promotion_strategy, max_turns,
-                   rejection_count, prod_mutated, pr_promoted>>
+                   rejection_count, thrash_strikes, prod_mutated, pr_promoted>>
 
 ToolStepThrashStrike ==
     /\ status = "RUNNING"

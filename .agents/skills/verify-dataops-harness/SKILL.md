@@ -25,7 +25,7 @@ See [feature-map.md](feature-map.md) for user-POV commands, assertions, and dura
   ```bash
   export PATH="$HOME/.local/bin:$HOME/.local/opt/jdk-17/bin:$PATH"
   ```
-- When launching WSL verification from a Windows checkout or Windows git worktree, create a clean Linux ext4 clone inside `/tmp` (`git clone` from the repo, rather than `tar`-copying an NTFS checkout with CRLF files or running WSL `git` against a Windows `.git` worktree file). For uncommitted local edits, export a UTF-8 patch via `git diff --output=<patch>` (never PowerShell `>` redirection) and apply it inside the WSL clone with `git apply`, then seed `workspace/` if absent (`uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000`).
+- When launching WSL verification from a Windows checkout or Windows git worktree, create a clean Linux ext4 clone inside `/tmp` rather than `tar`-copying NTFS CRLF files or running WSL `git` directly on a Windows worktree (linked Windows worktrees have a `.git` file pointing to an `F:/...` path that WSL rejects with exit `128`). Either clone the primary Windows checkout directly or export a bundle (`git -C <checkout-or-worktree> bundle create <space-free-bundle> HEAD <branch>`) and run `git clone <bundle> /tmp/<clone>`. For uncommitted local edits, export a UTF-8 patch via `git diff --output=<patch>` (never PowerShell `>` redirection), apply it inside `/tmp/<clone>` with `git apply`, and seed `workspace/` if absent (`uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000`).
 - Execute PySpark and dbt test suites or ablation runs **sequentially** (never launch overlapping heavy JVM processes in parallel).
 - Use `grep` rather than `rg` when searching repository files in this shell environment.
 

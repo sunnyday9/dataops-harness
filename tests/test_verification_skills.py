@@ -51,9 +51,12 @@ def test_project_skills_frontmatter_zero_placeholders_and_runtime_playbooks_inta
         "src/core/loop.py",
         "src/hooks/stop_gate.py",
         "src/hooks/compactor.py",
+        "src/hooks/anti_thrash.py",
         "src/core/promotion.py",
         "src/core/runner.py",
         "src/core/shadow_verifier.py",
+        "src/adapters/github_pr.py",
+        "src/adapters/shadow_backend.py",
         "configs/policies.yaml",
     ):
         assert expected_path in formal_md
@@ -94,6 +97,9 @@ def test_formal_verification_sync_commit_not_stale() -> None:
             "src/core/shadow_verifier.py",
             "src/hooks/stop_gate.py",
             "src/hooks/compactor.py",
+            "src/hooks/anti_thrash.py",
+            "src/adapters/github_pr.py",
+            "src/adapters/shadow_backend.py",
             "configs/policies.yaml",
         ],
         capture_output=True,
@@ -111,7 +117,7 @@ def test_formal_verification_sync_commit_not_stale() -> None:
 def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
     tmp_path: Path,
 ) -> None:
-    """Run verify-run-state-machine checker and verify BFS, negative controls, and 7 live checks."""
+    """Run verify-run-state-machine checker and verify BFS, negative controls, and 8 live checks."""
     formal_out = tmp_path / "formal_check.json"
     script = SKILLS_ROOT / "verify-run-state-machine" / "scripts" / "check_run_state_machine.py"
     proc = subprocess.run(
@@ -156,9 +162,12 @@ def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
     }
     live = data["live_code_conformance"]
     assert live["passed"] is True
-    assert len(live["checks"]) == 7
+    assert len(live["checks"]) == 8
     assert all(c["passed"] for c in live["checks"])
-    assert [c["name"] for c in live["checks"]][-1] == "closed_loop_reject_to_pr_promote"
+    assert [c["name"] for c in live["checks"]][-2:] == [
+        "closed_loop_reject_to_pr_promote",
+        "anti_thrash_cumulative_strikes",
+    ]
 
 
 def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) -> None:

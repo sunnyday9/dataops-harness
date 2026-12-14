@@ -119,7 +119,7 @@ The `dataops-harness` console script and `python -m src.cli` expose the same sub
 	- `--workspace` sets the repository root and defaults to `.`.
 	- `--runs-dir` sets the checkpoint root and defaults to `runs`.
 	- `--role` accepts `de`, `da`, or `sre`.
-	- `--mode` accepts `fix` or `diagnosis_only` and overrides the manifest default.
+	- `--mode` accepts `fix` or `diagnosis_only` and can lower a fix-capable role or manifest ceiling (e.g., `--mode diagnosis_only`); a manifest or role that declares `diagnosis_only` remains a hard ceiling unless `governance.role_overrides.<role>.resolution_mode: fix` lifts it.
 	- `--alert` accepts failure text or a path to an OpenLineage or dbt JSON file, and repeats.
 	- `--openlineage`, `--dbt-run-results`, and `--dbt-manifest` add artifact paths.
 	- `--provider` selects an entry from [models configuration](configs/models.yaml).
@@ -174,7 +174,7 @@ Running this command exits with code `0` and verifies these guarantees:
 
 - **Exhaustive BFS exploration.** Explores 220 reachable states and 318 transitions up to depth 9 with zero violations across the `TypeOK`, `NoUnapprovedProdMutation`, `GitHubPRNeverMutatesLocalProd`, `PromotionRequiresGreenShadow`, `AwaitingApprovalRequiresGreenShadow`, `RejectionRequiresReverification`, `DiagnosisOnlyNeverPromotes`, `BoundedRejections`, and `TurnBudgetBounded` invariants.
 - **Mutation negative controls.** Confirms five injected faults (`BuggyDirectPromote`, `BuggyApproveRollbackLeak`, `BuggyGitHubPRMutatesProd`, `BuggyRejectKeepsStaleGreenShadow`, and `BuggyUnboundedReject`) fail immediately with counterexample traces.
-- **Live Python conformance.** Exercises real [CheckpointStore](src/core/context.py), [HarnessLoop](src/core/loop.py), [ContextCompactorHook](src/hooks/compactor.py), [StopGateHook](src/hooks/stop_gate.py), and [PromotionService](src/core/promotion.py) implementations across all 7 conformance checks, including `closed_loop_reject_to_pr_promote`, Spark and dbt failed-promotion rollback, and `FAILED_ERROR` resume blocking.
+- **Live Python conformance.** Exercises real [CheckpointStore](src/core/context.py), [HarnessLoop](src/core/loop.py), [ContextCompactorHook](src/hooks/compactor.py), [AntiThrashHook](src/hooks/anti_thrash.py), [StopGateHook](src/hooks/stop_gate.py), and [PromotionService](src/core/promotion.py) implementations across all 8 conformance checks, including `closed_loop_reject_to_pr_promote`, `anti_thrash_cumulative_strikes`, Spark and dbt failed-promotion rollback, and `FAILED_ERROR` resume blocking.
 
 See [formal verification skill guide](.agents/skills/verify-run-state-machine/SKILL.md) whenever modifying Run lifecycle code.
 
