@@ -250,7 +250,7 @@ Configure credentials for any provider defined in [models configuration](configs
 | `openrouter_free` | `openai_chat` | `nvidia/nemotron-3-ultra-550b-a55b:free` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | Free tier via OpenRouter (`X-Title: DataOps-Harness`), subject to daily free request limits |
 | `openrouter_free_router` | `openai_chat` | `openrouter/free` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | OpenRouter automatic free-model router, subject to daily free request limits |
 | `opencode_free` | `openai_chat` | `deepseek-v4.1-flash-free` | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` | Free tier via OpenCode Zen, subject to free usage quota limits |
-| `opencode_go` | `openai_chat` | `deepseek-v4.1-flash` | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` | OpenCode Go subscription endpoint (`User-Agent` and per-adapter-instance `x-opencode-session` headers, retained across HiTL rejection in ablation runs) |
+| `opencode_go` | `openai_chat` | `deepseek-v4.1-flash` | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` | OpenCode Go subscription endpoint (version-neutral `User-Agent` and per-adapter-instance `x-opencode-session` headers, retained across HiTL rejection in ablation runs) |
 
 Run a live free-tier evaluation with `gemini_free` after exporting `GEMINI_API_KEY`:
 
