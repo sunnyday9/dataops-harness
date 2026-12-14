@@ -38,9 +38,13 @@ Execute after editing state transitions, stop gates, promotion logic, runner res
 
 ```bash
 uv run ruff check src benchmarks tests .agents/skills
+# workspace/ is gitignored; seed it once on a fresh clone before the checker runs.
+uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000
 uv run python .agents/skills/verify-run-state-machine/scripts/check_run_state_machine.py
 uv run pytest tests/test_verification_skills.py -k "not verify_dataops_harness"
 ```
+
+The checker builds its temporary mini repository from `workspace/`. Seed it as above on a fresh clone, matching CI and the README quickstart.
 
 Pass `--json-output <path>` on `check_run_state_machine.py` to save the structured model-check and conformance proof artifact. Exit code `0` means:
 1. All 220 reachable states satisfy all 9 safety invariants (covering `RUNNING`, `AWAITING_APPROVAL`, `RESOLVED`, `DIAGNOSED`, `ABORTED_THRASH`, `ABORTED_BUDGET`, `FAILED_ERROR`, `CostOrWallClockBudgetAbort`, `HiTLApproveLocalRollback`, `HiTLApprovePRFailure`, and `HiTLReject`).
