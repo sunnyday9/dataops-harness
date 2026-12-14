@@ -12,7 +12,7 @@ import tempfile
 import threading
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,11 +22,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.scenarios.base import build_unified_diff
+from src.adapters import shadow_backend as shadow_backend_module
 from src.adapters.base import LakehousePaths, SparkRunResult
 from src.adapters.github_pr import PullRequestRecord
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
 from src.adapters.spark_adapter import SparkJobRunner
+from src.core import shadow_verifier as shadow_verifier_module
 from src.core.context import (
     CheckpointStore,
     IncidentInput,
@@ -39,6 +41,12 @@ from src.core.loop import HarnessLoop
 from src.core.policy import PoliciesConfig, load_policies
 from src.core.promotion import PromotionService
 from src.core.rca import RcaReport
+from src.core.runner import (
+    RunRuntimeConfig,
+    assemble_run_runtime,
+    reconstruct_loop_for_resume,
+    runtime_file_path,
+)
 from src.core.shadow_verifier import DefaultIntegrityOracle, ShadowOverlayVerifier
 from src.core.worktree import RunWorktreeManager
 from src.hooks.base import HookPipeline
@@ -63,6 +71,7 @@ class ModelState:
 
     status: str
     resolution_mode: str
+    promotion_strategy: str
     turn: int
     max_turns: int
     rejection_count: int
@@ -70,6 +79,7 @@ class ModelState:
     shadow_green: bool
     approval_packet_ready: bool
     prod_mutated: bool
+    pr_promoted: bool
 
 
 @dataclass(frozen=True)
@@ -85,18 +95,26 @@ class ModelBounds:
 def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
     """Evaluate all safety invariants declared in RunLifecycle.tla."""
     violations: list[str] = []
-    if state.prod_mutated and state.status != "RESOLVED":
+    if state.prod_mutated and not (
+        state.status == "RESOLVED" and state.promotion_strategy == "local_replay"
+    ):
         violations.append(
-            f"NoUnapprovedProdMutation violated: prod_mutated=True while status={state.status}"
+            "NoUnapprovedProdMutation violated: prod_mutated=True while "
+            f"status={state.status}, promotion_strategy={state.promotion_strategy}"
         )
-    if state.status == "RESOLVED" and (
+    if state.promotion_strategy == "github_pr" and state.prod_mutated:
+        violations.append(
+            "GitHubPRNeverMutatesLocalProd violated: github_pr promotion mutated the "
+            "local production checkout."
+        )
+    if (state.status == "RESOLVED" or state.pr_promoted) and (
         not state.shadow_green
         or not state.approval_packet_ready
         or state.resolution_mode != "fix"
     ):
         violations.append(
-            "PromotionRequiresGreenShadow violated: RESOLVED reached without "
-            "green shadow verification and ApprovalPacket in fix mode."
+            "PromotionRequiresGreenShadow violated: RESOLVED or pr_promoted reached "
+            "without green shadow verification and ApprovalPacket in fix mode."
         )
     if state.status == "AWAITING_APPROVAL" and (
         not state.shadow_green
@@ -107,8 +125,20 @@ def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
             "AwaitingApprovalRequiresGreenShadow violated: entered AWAITING_APPROVAL "
             "without green shadow verification and ApprovalPacket."
         )
+    if (
+        state.status == "RUNNING"
+        and state.rejection_count > 0
+        and state.shadow_green
+        and state.approval_packet_ready
+    ):
+        violations.append(
+            "RejectionRequiresReverification violated: rejected Run resumed RUNNING with a "
+            "stale green shadow verification and ApprovalPacket."
+        )
     if state.resolution_mode == "diagnosis_only" and (
-        state.prod_mutated or state.status in ("AWAITING_APPROVAL", "RESOLVED")
+        state.prod_mutated
+        or state.pr_promoted
+        or state.status in ("AWAITING_APPROVAL", "RESOLVED")
     ):
         violations.append(
             f"DiagnosisOnlyNeverPromotes violated: mode=diagnosis_only reached {state.status}"
@@ -131,10 +161,16 @@ def next_states(
     *,
     inject_unapproved_promote_bug: bool = False,
     inject_rollback_leak_bug: bool = False,
+    inject_github_pr_prod_mutation_bug: bool = False,
+    inject_reject_skips_reverify_bug: bool = False,
+    inject_unbounded_reject_bug: bool = False,
 ) -> list[tuple[str, ModelState]]:
     """Enumerate all enabled actions from `state` matching RunLifecycle.tla Next."""
     if state.status in TERMINAL_STATUSES:
         return []
+
+    def _copy(**overrides: Any) -> ModelState:
+        return replace(state, **overrides)
 
     out: list[tuple[str, ModelState]] = []
     if state.status == "RUNNING":
@@ -142,16 +178,11 @@ def next_states(
             out.append(
                 (
                     "ToolStepClean",
-                    ModelState(
-                        status="RUNNING",
-                        resolution_mode=state.resolution_mode,
+                    _copy(
                         turn=state.turn + 1,
-                        max_turns=state.max_turns,
-                        rejection_count=state.rejection_count,
                         thrash_strikes=0,
                         shadow_green=False,
                         approval_packet_ready=False,
-                        prod_mutated=state.prod_mutated,
                     ),
                 )
             )
@@ -159,16 +190,11 @@ def next_states(
                 out.append(
                     (
                         "ToolStepThrashStrike",
-                        ModelState(
-                            status="RUNNING",
-                            resolution_mode=state.resolution_mode,
+                        _copy(
                             turn=state.turn + 1,
-                            max_turns=state.max_turns,
-                            rejection_count=state.rejection_count,
                             thrash_strikes=state.thrash_strikes + 1,
                             shadow_green=False,
                             approval_packet_ready=False,
-                            prod_mutated=state.prod_mutated,
                         ),
                     )
                 )
@@ -176,46 +202,26 @@ def next_states(
                 out.append(
                     (
                         "AntiThrashAbort",
-                        ModelState(
+                        _copy(
                             status="ABORTED_THRASH",
-                            resolution_mode=state.resolution_mode,
                             turn=state.turn + 1,
-                            max_turns=state.max_turns,
-                            rejection_count=state.rejection_count,
                             thrash_strikes=state.thrash_strikes + 1,
-                            shadow_green=state.shadow_green,
-                            approval_packet_ready=state.approval_packet_ready,
-                            prod_mutated=state.prod_mutated,
                         ),
                     )
                 )
             out.append(
                 (
                     "CostOrWallClockBudgetAbort",
-                    ModelState(
-                        status="ABORTED_BUDGET",
-                        resolution_mode=state.resolution_mode,
-                        turn=state.turn + 1,
-                        max_turns=state.max_turns,
-                        rejection_count=state.rejection_count,
-                        thrash_strikes=state.thrash_strikes,
-                        shadow_green=state.shadow_green,
-                        approval_packet_ready=state.approval_packet_ready,
-                        prod_mutated=state.prod_mutated,
-                    ),
+                    _copy(status="ABORTED_BUDGET", turn=state.turn + 1),
                 )
             )
             if state.resolution_mode == "diagnosis_only":
                 out.append(
                     (
                         "StopDiagnosisOnly",
-                        ModelState(
+                        _copy(
                             status="DIAGNOSED",
-                            resolution_mode=state.resolution_mode,
                             turn=state.turn + 1,
-                            max_turns=state.max_turns,
-                            rejection_count=state.rejection_count,
-                            thrash_strikes=state.thrash_strikes,
                             shadow_green=False,
                             approval_packet_ready=False,
                             prod_mutated=False,
@@ -226,80 +232,34 @@ def next_states(
                 out.append(
                     (
                         "StopFixShadowFail",
-                        ModelState(
-                            status="RUNNING",
-                            resolution_mode="fix",
+                        _copy(
                             turn=state.turn + 1,
-                            max_turns=state.max_turns,
-                            rejection_count=state.rejection_count,
-                            thrash_strikes=state.thrash_strikes,
                             shadow_green=False,
                             approval_packet_ready=False,
-                            prod_mutated=state.prod_mutated,
                         ),
                     )
                 )
                 out.append(
                     (
                         "StopFixShadowPass",
-                        ModelState(
+                        _copy(
                             status="AWAITING_APPROVAL",
-                            resolution_mode="fix",
                             turn=state.turn + 1,
-                            max_turns=state.max_turns,
-                            rejection_count=state.rejection_count,
-                            thrash_strikes=state.thrash_strikes,
                             shadow_green=True,
                             approval_packet_ready=True,
-                            prod_mutated=state.prod_mutated,
                         ),
                     )
                 )
         else:
-            out.append(
-                (
-                    "BudgetAbort",
-                    ModelState(
-                        status="ABORTED_BUDGET",
-                        resolution_mode=state.resolution_mode,
-                        turn=state.turn,
-                        max_turns=state.max_turns,
-                        rejection_count=state.rejection_count,
-                        thrash_strikes=state.thrash_strikes,
-                        shadow_green=state.shadow_green,
-                        approval_packet_ready=state.approval_packet_ready,
-                        prod_mutated=state.prod_mutated,
-                    ),
-                )
-            )
+            out.append(("BudgetAbort", _copy(status="ABORTED_BUDGET")))
 
-        out.append(
-            (
-                "UnexpectedErrorAbort",
-                ModelState(
-                    status="FAILED_ERROR",
-                    resolution_mode=state.resolution_mode,
-                    turn=state.turn,
-                    max_turns=state.max_turns,
-                    rejection_count=state.rejection_count,
-                    thrash_strikes=state.thrash_strikes,
-                    shadow_green=state.shadow_green,
-                    approval_packet_ready=state.approval_packet_ready,
-                    prod_mutated=state.prod_mutated,
-                ),
-            )
-        )
+        out.append(("UnexpectedErrorAbort", _copy(status="FAILED_ERROR")))
         if inject_unapproved_promote_bug:
             out.append(
                 (
                     "BuggyDirectPromote",
-                    ModelState(
+                    _copy(
                         status="RESOLVED",
-                        resolution_mode=state.resolution_mode,
-                        turn=state.turn,
-                        max_turns=state.max_turns,
-                        rejection_count=state.rejection_count,
-                        thrash_strikes=state.thrash_strikes,
                         shadow_green=False,
                         approval_packet_ready=False,
                         prod_mutated=True,
@@ -312,69 +272,120 @@ def next_states(
             out.append(
                 (
                     "HiTLReject",
-                    ModelState(
+                    _copy(
                         status="RUNNING",
-                        resolution_mode=state.resolution_mode,
-                        turn=state.turn,
                         max_turns=state.max_turns + bounds.ext_turns,
                         rejection_count=state.rejection_count + 1,
-                        thrash_strikes=state.thrash_strikes,
                         shadow_green=False,
                         approval_packet_ready=False,
-                        prod_mutated=state.prod_mutated,
                     ),
                 )
             )
+        elif inject_unbounded_reject_bug:
+            out.append(
+                (
+                    "BuggyUnboundedReject",
+                    _copy(
+                        status="RUNNING",
+                        max_turns=state.max_turns + bounds.ext_turns,
+                        rejection_count=state.rejection_count + 1,
+                        shadow_green=False,
+                        approval_packet_ready=False,
+                    ),
+                )
+            )
+
+        if inject_reject_skips_reverify_bug and state.rejection_count < bounds.max_rejections:
+            out.append(
+                (
+                    "BuggyRejectKeepsStaleGreenShadow",
+                    _copy(
+                        status="RUNNING",
+                        max_turns=state.max_turns + bounds.ext_turns,
+                        rejection_count=state.rejection_count + 1,
+                        shadow_green=True,
+                        approval_packet_ready=True,
+                    ),
+                )
+            )
+
         if state.shadow_green and state.approval_packet_ready and state.resolution_mode == "fix":
-            out.append(
-                (
-                    "HiTLApprovePromote",
-                    ModelState(
-                        status="RESOLVED",
-                        resolution_mode=state.resolution_mode,
-                        turn=state.turn,
-                        max_turns=state.max_turns,
-                        rejection_count=state.rejection_count,
-                        thrash_strikes=state.thrash_strikes,
-                        shadow_green=True,
-                        approval_packet_ready=True,
-                        prod_mutated=True,
-                    ),
-                )
-            )
-            out.append(
-                (
-                    "HiTLApproveRollback",
-                    ModelState(
-                        status="AWAITING_APPROVAL",
-                        resolution_mode=state.resolution_mode,
-                        turn=state.turn,
-                        max_turns=state.max_turns,
-                        rejection_count=state.rejection_count,
-                        thrash_strikes=state.thrash_strikes,
-                        shadow_green=True,
-                        approval_packet_ready=True,
-                        prod_mutated=False,
-                    ),
-                )
-            )
-            if inject_rollback_leak_bug:
+            if state.promotion_strategy == "local_replay":
                 out.append(
                     (
-                        "BuggyApproveRollbackLeak",
-                        ModelState(
-                            status="AWAITING_APPROVAL",
-                            resolution_mode=state.resolution_mode,
-                            turn=state.turn,
-                            max_turns=state.max_turns,
-                            rejection_count=state.rejection_count,
-                            thrash_strikes=state.thrash_strikes,
+                        "HiTLApproveLocalPromote",
+                        _copy(
+                            status="RESOLVED",
                             shadow_green=True,
                             approval_packet_ready=True,
                             prod_mutated=True,
+                            pr_promoted=False,
                         ),
                     )
                 )
+                out.append(
+                    (
+                        "HiTLApproveLocalRollback",
+                        _copy(
+                            status="AWAITING_APPROVAL",
+                            shadow_green=True,
+                            approval_packet_ready=True,
+                            prod_mutated=False,
+                            pr_promoted=False,
+                        ),
+                    )
+                )
+                if inject_rollback_leak_bug:
+                    out.append(
+                        (
+                            "BuggyApproveRollbackLeak",
+                            _copy(
+                                status="AWAITING_APPROVAL",
+                                shadow_green=True,
+                                approval_packet_ready=True,
+                                prod_mutated=True,
+                                pr_promoted=False,
+                            ),
+                        )
+                    )
+            else:
+                out.append(
+                    (
+                        "HiTLApprovePRPromote",
+                        _copy(
+                            status="RESOLVED",
+                            shadow_green=True,
+                            approval_packet_ready=True,
+                            prod_mutated=False,
+                            pr_promoted=True,
+                        ),
+                    )
+                )
+                out.append(
+                    (
+                        "HiTLApprovePRFailure",
+                        _copy(
+                            status="AWAITING_APPROVAL",
+                            shadow_green=True,
+                            approval_packet_ready=True,
+                            prod_mutated=False,
+                            pr_promoted=False,
+                        ),
+                    )
+                )
+                if inject_github_pr_prod_mutation_bug:
+                    out.append(
+                        (
+                            "BuggyGitHubPRMutatesProd",
+                            _copy(
+                                status="RESOLVED",
+                                shadow_green=True,
+                                approval_packet_ready=True,
+                                prod_mutated=True,
+                                pr_promoted=True,
+                            ),
+                        )
+                    )
 
     return out
 
@@ -384,12 +395,16 @@ def run_bfs_model_check(
     *,
     inject_unapproved_promote_bug: bool = False,
     inject_rollback_leak_bug: bool = False,
+    inject_github_pr_prod_mutation_bug: bool = False,
+    inject_reject_skips_reverify_bug: bool = False,
+    inject_unbounded_reject_bug: bool = False,
 ) -> dict[str, Any]:
     """Run exhaustive BFS over all reachable states and report statistics or counterexample."""
     roots = [
         ModelState(
             status="RUNNING",
             resolution_mode=mode,
+            promotion_strategy=strategy,
             turn=0,
             max_turns=bounds.init_max_turns,
             rejection_count=0,
@@ -397,8 +412,10 @@ def run_bfs_model_check(
             shadow_green=False,
             approval_packet_ready=False,
             prod_mutated=False,
+            pr_promoted=False,
         )
         for mode in ("fix", "diagnosis_only")
+        for strategy in ("local_replay", "github_pr")
     ]
     visited: set[ModelState] = set(roots)
     parent: dict[ModelState, tuple[ModelState | None, str]] = {r: (None, "Init") for r in roots}
@@ -420,8 +437,10 @@ def run_bfs_model_check(
                 prev, act = parent[cursor]
                 trace.append(
                     f"{act} -> status={cursor.status}, mode={cursor.resolution_mode}, "
-                    f"turn={cursor.turn}/{cursor.max_turns}, rejections={cursor.rejection_count}, "
-                    f"shadow_green={cursor.shadow_green}, prod_mutated={cursor.prod_mutated}"
+                    f"strategy={cursor.promotion_strategy}, turn={cursor.turn}/{cursor.max_turns}, "
+                    f"rejections={cursor.rejection_count}, shadow_green={cursor.shadow_green}, "
+                    f"packet_ready={cursor.approval_packet_ready}, prod_mutated={cursor.prod_mutated}, "
+                    f"pr_promoted={cursor.pr_promoted}"
                 )
                 cursor = prev
             trace.reverse()
@@ -439,6 +458,9 @@ def run_bfs_model_check(
             bounds,
             inject_unapproved_promote_bug=inject_unapproved_promote_bug,
             inject_rollback_leak_bug=inject_rollback_leak_bug,
+            inject_github_pr_prod_mutation_bug=inject_github_pr_prod_mutation_bug,
+            inject_reject_skips_reverify_bug=inject_reject_skips_reverify_bug,
+            inject_unbounded_reject_bug=inject_unbounded_reject_bug,
         ):
             transitions_explored += 1
             if nxt not in visited:
@@ -1390,6 +1412,257 @@ def run_live_code_conformance() -> dict[str, Any]:
 
         _run_named_check("crash_resume_preserves_invariants", checks, _check_crash_resume_invariants)
 
+        # Check 7: Closed-loop reject -> resume -> GitHub PR Promotion in an isolated external
+        # repository: one trace, refreshed approval packet, bounded +8 turns, prod checkout intact.
+        def _check_closed_loop_reject_to_pr_promote() -> None:
+            run_id = "formal-closed-loop"
+            ext_ws = _init_mini_git_workspace(tmp / "ws_closed_loop")
+            (ext_ws / "dataops-harness.yaml").write_text(
+                "version: 1\n"
+                "shadow:\n"
+                "  backend: duckdb\n"
+                "promotion:\n"
+                "  strategy: github_pr\n"
+                "  github_repo: acme/formal-closed-loop\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["git", "-C", str(ext_ws), "add", "dataops-harness.yaml"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(ext_ws), "commit", "-m", "add external manifest"],
+                check=True,
+                capture_output=True,
+            )
+            bare = tmp / "closed_loop_bare.git"
+            subprocess.run(
+                ["git", "init", "--bare", "-b", "main", str(bare)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(ext_ws), "remote", "add", "origin", str(bare)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(ext_ws), "push", "-u", "origin", "main"],
+                check=True,
+                capture_output=True,
+            )
+
+            rel_file = "dbt_project/models/marts/fct_daily_gmv.sql"
+            orig_src = (ext_ws / rel_file).read_text(encoding="utf-8")
+            first_src = orig_src + "\n-- closed-loop pass one\n"
+            second_src = first_src + "-- closed-loop pass two\n"
+            rca = RcaReport(
+                incident_id="INC-CLOSED-LOOP",
+                root_cause_summary="GMV model needs a documented revision",
+                affected_assets=["fct_daily_gmv"],
+                evidence=["closed-loop review"],
+                engine="dbt",
+                proposed_fix_summary="Apply reviewer-requested revision",
+                patched_files=[rel_file],
+                confidence="high",
+            ).model_dump_json()
+            replay_path = tmp / "closed_loop_replay.json"
+            replay_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "tool_calls": [
+                                {
+                                    "id": "cl-p1",
+                                    "name": "apply_patch",
+                                    "arguments": {
+                                        "patch": build_unified_diff(rel_file, orig_src, first_src)
+                                    },
+                                }
+                            ]
+                        },
+                        {"content": rca},
+                        {
+                            "tool_calls": [
+                                {
+                                    "id": "cl-p2",
+                                    "name": "apply_patch",
+                                    "arguments": {
+                                        "patch": build_unified_diff(rel_file, first_src, second_src)
+                                    },
+                                }
+                            ]
+                        },
+                        {"content": rca},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            pre_head = _head_sha(ext_ws)
+            pre_status = subprocess.run(
+                ["git", "-C", str(ext_ws), "status", "--porcelain"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            pre_sql = (ext_ws / rel_file).read_bytes()
+            cfg = RunRuntimeConfig(
+                workspace=ext_ws,
+                runs_dir=runs_dir,
+                provider="fake_replay",
+                role="de",
+                resolution_mode="fix",
+                replay_script_path=replay_path,
+                max_turns=policies.limits.max_turns,
+            )
+            rt_path = runtime_file_path(runs_dir, run_id)
+            rt_path.parent.mkdir(parents=True, exist_ok=True)
+            rt_path.write_text(cfg.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+            # Deterministic dbt execution keeps the live transition path real while the
+            # shadow backend's dbt subprocess is stubbed, matching the other checks.
+            original_shadow_backend_executor = shadow_backend_module._default_dbt_executor
+            original_shadow_verifier_executor = shadow_verifier_module._default_dbt_executor
+            shadow_backend_module._default_dbt_executor = _ok_dbt
+            shadow_verifier_module._default_dbt_executor = _ok_dbt
+            try:
+                runtime = assemble_run_runtime(cfg, run_id=run_id)
+                assert runtime.effective_mode == "fix"
+                assert runtime.worktree_dir is not None
+                st_run = runtime.loop.run(
+                    IncidentInput(
+                        incident_id="INC-CLOSED-LOOP",
+                        title="Closed-loop review",
+                        summary="Exercise reject then PR promotion",
+                    ),
+                    UserContext(role="de", resolution_mode="fix"),
+                    run_id=run_id,
+                    max_turns=policies.limits.max_turns,
+                    initial_metadata={
+                        "runtime": cfg.model_dump(mode="json"),
+                        "worktree_path": str(runtime.worktree_dir),
+                    },
+                )
+                assert st_run.status == "AWAITING_APPROVAL", (
+                    f"Expected AWAITING_APPROVAL before HiTL reject, got {st_run.status}"
+                )
+                trace_id = str(st_run.metadata.get("trace_id") or "")
+                assert trace_id, "Run did not record a trace_id."
+                packet_before = st_run.metadata["approval_packet"]
+                assert "-- closed-loop pass one" in packet_before["unified_diff"]
+                assert "-- closed-loop pass two" not in packet_before["unified_diff"]
+
+                pr_client = _FormalPRClient()
+                svc_closed_loop = PromotionService(
+                    ext_ws,
+                    runs_dir,
+                    policies=policies,
+                    pr_client=pr_client,  # type: ignore[arg-type]
+                )
+                resume_loop = reconstruct_loop_for_resume(
+                    run_id, workspace=ext_ws, runs_dir=runs_dir
+                )
+                assert resume_loop is not None, "reconstruct_loop_for_resume returned None."
+
+                st_reject = svc_closed_loop.reject(
+                    run_id,
+                    "Revise the fix before promotion",
+                    loop=resume_loop,
+                )
+                assert st_reject.status == "AWAITING_APPROVAL", (
+                    f"Resumed Run did not return to AWAITING_APPROVAL: {st_reject.status}"
+                )
+                assert st_reject.rejection_count == 1
+                assert st_reject.max_turns == (
+                    policies.limits.max_turns + policies.limits.rejection_turn_extension
+                ), f"Rejection did not grant +8 turns: max_turns={st_reject.max_turns}"
+                assert int(st_reject.metadata.get("extra_turns", 0)) == 0, (
+                    "Rejection extension leaked into extra_turns."
+                )
+                assert str(st_reject.metadata.get("trace_id") or "") == trace_id, (
+                    "trace_id changed across HiTL reject resume."
+                )
+                packet_after = st_reject.metadata["approval_packet"]
+                assert "-- closed-loop pass two" in packet_after["unified_diff"], (
+                    "ApprovalPacket was not refreshed after the rejection resume."
+                )
+                assert packet_after["unified_diff"] != packet_before["unified_diff"]
+                assert _head_sha(ext_ws) == pre_head
+                assert (
+                    subprocess.run(
+                        ["git", "-C", str(ext_ws), "status", "--porcelain"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout
+                    == pre_status
+                )
+                assert (ext_ws / rel_file).read_bytes() == pre_sql, (
+                    "Rejection/resume mutated the production checkout."
+                )
+            finally:
+                shadow_backend_module._default_dbt_executor = original_shadow_backend_executor
+                shadow_verifier_module._default_dbt_executor = original_shadow_verifier_executor
+
+            pr_res = svc_closed_loop.approve(run_id)
+            assert pr_res.status == "RESOLVED"
+            assert pr_res.promotion_mode == "github_pr"
+            assert pr_res.pr_action == "created"
+            assert pr_res.pr_number == 1
+            resolved_state = CheckpointStore(runs_dir, run_id).load_latest()
+            assert resolved_state.status == "RESOLVED"
+            assert str(resolved_state.metadata.get("trace_id") or "") == trace_id, (
+                "trace_id changed across GitHub PR Promotion."
+            )
+            assert _head_sha(ext_ws) == pre_head
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(ext_ws), "status", "--porcelain"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                == pre_status
+            )
+            assert (ext_ws / rel_file).read_bytes() == pre_sql, (
+                "GitHub PR Promotion mutated the local production checkout."
+            )
+
+            branch = "dataops-harness/INC-CLOSED-LOOP"
+            branch_show = subprocess.run(
+                ["git", "-C", str(bare), "show", f"refs/heads/{branch}:{rel_file}"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert branch_show.returncode == 0, (
+                f"PR Promotion did not push {branch} to the bare remote: {branch_show.stderr}"
+            )
+            assert branch_show.stdout == second_src, (
+                "Pushed incident branch does not match the post-reject worktree patch."
+            )
+
+            post_resolved_approve_blocked = False
+            try:
+                svc_closed_loop.approve(run_id)
+            except ValueError:
+                post_resolved_approve_blocked = True
+            post_resolved_reject_blocked = False
+            try:
+                svc_closed_loop.reject(run_id, "Too late to reject")
+            except ValueError:
+                post_resolved_reject_blocked = True
+            assert post_resolved_approve_blocked and post_resolved_reject_blocked, (
+                "Terminal RESOLVED Run accepted a post-promotion approve() or reject()."
+            )
+            assert len(pr_client.prs) == 1
+
+        _run_named_check(
+            "closed_loop_reject_to_pr_promote", checks, _check_closed_loop_reject_to_pr_promote
+        )
+
     return {"passed": all(c["passed"] for c in checks), "checks": checks}
 
 
@@ -1406,15 +1679,44 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     bounds = ModelBounds()
-    bfs_clean = run_bfs_model_check(bounds, inject_unapproved_promote_bug=False)
+    bfs_clean = run_bfs_model_check(bounds)
     bfs_buggy = run_bfs_model_check(bounds, inject_unapproved_promote_bug=True)
     bfs_rollback_bug = run_bfs_model_check(bounds, inject_rollback_leak_bug=True)
+    bfs_github_pr_bug = run_bfs_model_check(bounds, inject_github_pr_prod_mutation_bug=True)
+    bfs_reject_stale_bug = run_bfs_model_check(bounds, inject_reject_skips_reverify_bug=True)
+    bfs_unbounded_reject_bug = run_bfs_model_check(bounds, inject_unbounded_reject_bug=True)
     live = {"passed": True, "checks": []} if args.skip_live else run_live_code_conformance()
 
+    negative_controls = {
+        "direct_promote": {
+            "caught": not bfs_buggy["passed"],
+            "violations": bfs_buggy["violations"],
+            "counterexample": bfs_buggy["counterexample"],
+        },
+        "rollback_leak": {
+            "caught": not bfs_rollback_bug["passed"],
+            "violations": bfs_rollback_bug["violations"],
+            "counterexample": bfs_rollback_bug["counterexample"],
+        },
+        "github_pr_prod_mutation": {
+            "caught": not bfs_github_pr_bug["passed"],
+            "violations": bfs_github_pr_bug["violations"],
+            "counterexample": bfs_github_pr_bug["counterexample"],
+        },
+        "reject_skips_reverify": {
+            "caught": not bfs_reject_stale_bug["passed"],
+            "violations": bfs_reject_stale_bug["violations"],
+            "counterexample": bfs_reject_stale_bug["counterexample"],
+        },
+        "unbounded_reject": {
+            "caught": not bfs_unbounded_reject_bug["passed"],
+            "violations": bfs_unbounded_reject_bug["violations"],
+            "counterexample": bfs_unbounded_reject_bug["counterexample"],
+        },
+    }
     overall_passed = bool(
         bfs_clean["passed"]
-        and (not bfs_buggy["passed"])
-        and (not bfs_rollback_bug["passed"])
+        and all(control["caught"] for control in negative_controls.values())
         and live["passed"]
     )
     report = {
@@ -1427,12 +1729,25 @@ def main(argv: list[str] | None = None) -> int:
         },
         "bfs_model_check": bfs_clean,
         "mutation_negative_control": {
-            "bug_caught": not bfs_buggy["passed"],
-            "violations": bfs_buggy["violations"],
-            "counterexample": bfs_buggy["counterexample"],
-            "rollback_leak_caught": not bfs_rollback_bug["passed"],
-            "rollback_leak_violations": bfs_rollback_bug["violations"],
-            "rollback_leak_counterexample": bfs_rollback_bug["counterexample"],
+            "bug_caught": negative_controls["direct_promote"]["caught"],
+            "violations": negative_controls["direct_promote"]["violations"],
+            "counterexample": negative_controls["direct_promote"]["counterexample"],
+            "rollback_leak_caught": negative_controls["rollback_leak"]["caught"],
+            "rollback_leak_violations": negative_controls["rollback_leak"]["violations"],
+            "rollback_leak_counterexample": negative_controls["rollback_leak"]["counterexample"],
+            "github_pr_prod_mutation_caught": negative_controls["github_pr_prod_mutation"][
+                "caught"
+            ],
+            "github_pr_prod_mutation_violations": negative_controls["github_pr_prod_mutation"][
+                "violations"
+            ],
+            "reject_skips_reverify_caught": negative_controls["reject_skips_reverify"]["caught"],
+            "reject_skips_reverify_violations": negative_controls["reject_skips_reverify"][
+                "violations"
+            ],
+            "unbounded_reject_caught": negative_controls["unbounded_reject"]["caught"],
+            "unbounded_reject_violations": negative_controls["unbounded_reject"]["violations"],
+            "negative_controls": negative_controls,
         },
         "live_code_conformance": live,
     }

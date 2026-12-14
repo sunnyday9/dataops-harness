@@ -52,6 +52,8 @@ def test_project_skills_frontmatter_zero_placeholders_and_runtime_playbooks_inta
         "src/hooks/stop_gate.py",
         "src/hooks/compactor.py",
         "src/core/promotion.py",
+        "src/core/runner.py",
+        "src/core/shadow_verifier.py",
         "configs/policies.yaml",
     ):
         assert expected_path in formal_md
@@ -88,6 +90,8 @@ def test_formal_verification_sync_commit_not_stale() -> None:
             "src/core/context.py",
             "src/core/loop.py",
             "src/core/promotion.py",
+            "src/core/runner.py",
+            "src/core/shadow_verifier.py",
             "src/hooks/stop_gate.py",
             "src/hooks/compactor.py",
             "configs/policies.yaml",
@@ -107,7 +111,7 @@ def test_formal_verification_sync_commit_not_stale() -> None:
 def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
     tmp_path: Path,
 ) -> None:
-    """Run verify-run-state-machine checker and verify BFS, negative control, and 6 live checks."""
+    """Run verify-run-state-machine checker and verify BFS, negative controls, and 7 live checks."""
     formal_out = tmp_path / "formal_check.json"
     script = SKILLS_ROOT / "verify-run-state-machine" / "scripts" / "check_run_state_machine.py"
     proc = subprocess.run(
@@ -122,11 +126,39 @@ def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
     assert data["passed"] is True
     assert data["bfs_model_check"]["passed"] is True
     assert data["bfs_model_check"]["states_explored"] > 20
-    assert data["mutation_negative_control"]["bug_caught"] is True
+    assert data["bfs_model_check"]["reachable_statuses"] == [
+        "ABORTED_BUDGET",
+        "ABORTED_THRASH",
+        "AWAITING_APPROVAL",
+        "DIAGNOSED",
+        "FAILED_ERROR",
+        "RESOLVED",
+        "RUNNING",
+    ]
+    controls = data["mutation_negative_control"]
+    for key in (
+        "bug_caught",
+        "rollback_leak_caught",
+        "github_pr_prod_mutation_caught",
+        "reject_skips_reverify_caught",
+        "unbounded_reject_caught",
+    ):
+        assert controls[key] is True, f"Negative control {key} was not caught."
+    assert controls["github_pr_prod_mutation_violations"]
+    assert controls["reject_skips_reverify_violations"]
+    assert controls["unbounded_reject_violations"]
+    assert set(controls["negative_controls"]) == {
+        "direct_promote",
+        "rollback_leak",
+        "github_pr_prod_mutation",
+        "reject_skips_reverify",
+        "unbounded_reject",
+    }
     live = data["live_code_conformance"]
     assert live["passed"] is True
-    assert len(live["checks"]) == 6
+    assert len(live["checks"]) == 7
     assert all(c["passed"] for c in live["checks"])
+    assert [c["name"] for c in live["checks"]][-1] == "closed_loop_reject_to_pr_promote"
 
 
 def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) -> None:
