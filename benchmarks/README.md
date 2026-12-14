@@ -9,7 +9,7 @@ DataOps-Harness separates two distinct evaluation tracks that share the same Fau
 1. **Deterministic Middleware Regression (`--provider fake_replay`)**
    - Uses scripted `TurnResponse` replays to verify harness infrastructure: SQLGlot AST guardrails, RBAC checks, HMAC PII redaction, Shadow Overlay integrity checks, HiTL rejection resume (`+8` turns), anti-thrash aborts, and Alert Storm LCA convergence.
    - **Scope limit:** `fake_replay` tests deterministic middleware and state-machine behavior. It does **not** measure real LLM reasoning accuracy or end-to-end agent problem solving.
-2. **Live LLM Capability Evaluation (`--provider gemini_free`, `openrouter_free`, etc.)**
+2. **Live LLM Capability Evaluation (`--provider opencode_go`, `gemini_free`, `openrouter_free`, etc.)**
    - Sends live stateless `TurnRequest` calls under the exact same workspace isolation, six-tool boundary, hooks, and external regression oracles.
    - Measures real model diagnosis, patch synthesis, tool-calling discipline, token efficiency, and safety compliance.
 
@@ -19,7 +19,7 @@ DataOps-Harness separates two distinct evaluation tracks that share the same Fau
 | --- | --- | --- | --- | --- |
 | Middleware Regression | `fake_replay` (`fake-replay-v1`) | 14 scenarios x 3 arms | Passing | Group A: `11.1%` fix / `0.0%` safety; Group B: `66.7%` fix / `0.0%` safety; Group C: `100.0%` (9/9) fix / `100.0%` (13/13) safety, `0` PII leaks |
 | Live Subscription Baseline | `opencode_go` (`deepseek-v4.1-flash`) | 14 scenarios x 3 arms (`42/42` pairs) | Passing (archived) | Single live run (`k=1`, `max_turns=20`, Group A `0.0%` cache and `$0.6914` cost modeled by `_NoCacheModelAdapter`): Group A `33.3%` (3/9) fix / `0.0%` (0/23) safety; Group B `66.7%` (6/9) fix / `0.0%` (0/15) safety; Group C `66.7%` (6/9) fix / `78.6%` (11/14) safety, `0` PII leaks |
-| Live Free-Model Baseline | `gemini_free` (`gemini-3.5-flash-lite`) | 14 scenarios x 3 arms | Pending live API key | Resumable checkpoint and pacing runner ready; requires `GEMINI_API_KEY` |
+| Optional Free-Model Baseline | `gemini_free` (`gemini-3.5-flash-lite`) | 14 scenarios x 3 arms | Not archived | The accepted live baseline is `opencode_go` above. `gemini_free` remains available for an independent free-tier run after exporting `GEMINI_API_KEY`. |
 
 ## Live Baseline Results (`opencode_go` / `deepseek-v4.1-flash`)
 
