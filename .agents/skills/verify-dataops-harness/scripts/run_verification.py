@@ -4,23 +4,17 @@
 from __future__ import annotations
 
 import argparse
-import difflib
 import json
-import os
+import re
 import shutil
-import stat
 import subprocess
 import sys
-import tempfile
-import textwrap
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import duckdb
-import psycopg
-import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(REPO_ROOT) not in sys.path:
@@ -28,11 +22,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks.ablation_runner import AblationBenchmarkRunner, render_markdown_report
 from benchmarks.scenarios import get_scenario
-from src.adapters._dbt_utils import resolve_dbt_executable
 from src.adapters.base import LakehousePaths
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
-from src.core.context import IncidentInput, ToolCall, UserContext
+from src.core.context import CheckpointStore, IncidentInput, ToolCall, UserContext
 from src.core.loop import HarnessLoop
 from src.core.policy import load_policies
 from src.core.rca import RcaReport
@@ -42,6 +35,30 @@ from src.core.worktree import RunWorktreeManager
 from src.hooks.base import HookPipeline
 from src.hooks.stop_gate import StopGateHook
 from src.tools.registry import ToolRegistry
+from tests.external_e2e_support import (
+    DUCKDB_FCT_SALES_BROKEN,
+    DUCKDB_FCT_SALES_FIXED,
+    PG_MART_REVENUE_BROKEN,
+    PG_MART_REVENUE_FIXED,
+    assert_pr_promotion_clean,
+    cli_env,
+    create_external_duckdb_repo,
+    create_external_postgres_repo,
+    duckdb_rca_json,
+    duckdb_total_usd,
+    git_cmd,
+    install_fake_gh,
+    pg_dsn_for_database,
+    pg_mart_totals,
+    pg_rca_json,
+    pg_shadow_schemas,
+    pgserver_available,
+    run_cli_json,
+    start_pgserver_cluster,
+    stop_pgserver_cluster,
+    unified_diff,
+    write_replay_script,
+)
 
 FAST_VERIFY_SCENARIOS: list[str] = [
     "dbt_fx_fanout",
@@ -49,419 +66,22 @@ FAST_VERIFY_SCENARIOS: list[str] = [
     "ops_alert_storm_convergence",
 ]
 
-try:
-    import pgserver as _pgserver  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - absent on Windows dev installs
-    _pgserver = None
-
-_EXT_RAW_SALES_CSV = (
-    "sale_id,sale_date,email,amount_usd\n"
-    "s-1,2026-11-01,alice@example.test,100.0\n"
-    "s-2,2026-11-01,bob@example.test,50.0\n"
-)
-
-_EXT_FCT_SALES_BROKEN = (
-    "SELECT\n"
-    "    sale_date,\n"
-    "    COUNT(*) AS sale_count,\n"
-    "    ROUND(SUM(amount_usd) * 2.0, 2) AS total_usd\n"
-    "FROM {{ ref('raw_sales') }}\n"
-    "GROUP BY sale_date\n"
-)
-
-_EXT_FCT_SALES_FIXED = (
-    "SELECT\n"
-    "    sale_date,\n"
-    "    COUNT(*) AS sale_count,\n"
-    "    ROUND(SUM(amount_usd), 2) AS total_usd\n"
-    "FROM {{ ref('raw_sales') }}\n"
-    "GROUP BY sale_date\n"
-)
-
-_EXT_PG_RAW_ORDERS = (
-    (1, "2026-01-01", "alice@example.com", "100.00", "completed"),
-    (2, "2026-01-01", "bob@example.com", "50.00", "completed"),
-    (3, "2026-01-02", "carol@example.com", "75.00", "completed"),
-    (4, "2026-01-02", "dave@example.com", "25.00", "cancelled"),
-)
-
-_EXT_PG_MART_BROKEN = """{{ config(materialized='table') }}
-SELECT
-    order_date,
-    COUNT(*) AS order_count,
-    ROUND(SUM(amount_usd) * 2.0, 2) AS net_revenue_usd
-FROM {{ ref('stg_orders') }}
-GROUP BY order_date
-"""
-
-_EXT_PG_MART_FIXED = """{{ config(materialized='table') }}
-SELECT
-    order_date,
-    COUNT(*) AS order_count,
-    ROUND(SUM(amount_usd), 2) AS net_revenue_usd
-FROM {{ ref('stg_orders') }}
-GROUP BY order_date
-"""
-
-
-def _ext_git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _run_cli(
-    args: list[str],
-    *,
-    cwd: Path = REPO_ROOT,
-    env: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    proc = subprocess.run(
-        [sys.executable, "-m", "src.cli", *args],
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"CLI command failed ({proc.returncode}): {' '.join(args)}\n"
-            f"stdout={proc.stdout}\nstderr={proc.stderr}"
-        )
-    return json.loads(proc.stdout)
-
-
-def _ext_dbt(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [resolve_dbt_executable(), "--no-version-check", *args, "--profiles-dir", str(cwd)],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=180,
-    )
-
-
-def _ext_unified_diff(rel_path: str, old_text: str, new_text: str) -> str:
-    return "".join(
-        difflib.unified_diff(
-            old_text.splitlines(keepends=True),
-            new_text.splitlines(keepends=True),
-            fromfile=f"a/{rel_path}",
-            tofile=f"b/{rel_path}",
-        )
-    )
-
-
-def _ext_write_replay(path: Path, turns: list[dict[str, Any]]) -> Path:
-    path.write_text(json.dumps(turns, indent=2, ensure_ascii=False), encoding="utf-8")
-    return path
-
-
-def _ext_install_fake_gh(root: Path) -> tuple[Path, Path]:
-    bin_dir = root / "fake_bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    gh_path = bin_dir / "gh"
-    state_path = root / "gh_state.json"
-    script = textwrap.dedent(
-        f"""\
-        #!{sys.executable}
-        import json
-        import sys
-        from pathlib import Path
-
-        state_path = Path({str(state_path)!r})
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        args = sys.argv[1:]
-        data["invocations"].append(args)
-
-        def save():
-            state_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-
-        def opt(flag):
-            return args[args.index(flag) + 1] if flag in args else None
-
-        if args[:2] == ["pr", "list"]:
-            head = opt("--head")
-            base = opt("--base")
-            matches = [
-                pr for pr in data["prs"]
-                if (head is None or pr["headRefName"] == head)
-                and (base is None or pr["baseRefName"] == base)
-                and pr["state"] == "OPEN"
-            ]
-            save()
-            sys.stdout.write(json.dumps(matches))
-            sys.exit(0)
-
-        if args[:2] == ["pr", "create"]:
-            body = sys.stdin.read() if opt("--body-file") == "-" else ""
-            repo = opt("--repo")
-            num = data["next_num"]
-            data["next_num"] += 1
-            labels = [args[i + 1] for i, tok in enumerate(args) if tok == "--label"]
-            rec = {{
-                "number": num,
-                "url": f"https://github.com/{{repo}}/pull/{{num}}",
-                "title": opt("--title"),
-                "body": body,
-                "headRefName": opt("--head"),
-                "baseRefName": opt("--base"),
-                "state": "OPEN",
-                "draft": "--draft" in args,
-                "labels": labels,
-                "isCrossRepository": False,
-                "headRepositoryOwner": {{
-                    "login": repo.split("/", 1)[0] if repo and "/" in repo else "",
-                }},
-            }}
-            data["prs"].append(rec)
-            save()
-            sys.stdout.write(rec["url"] + "\\n")
-            sys.exit(0)
-
-        if args[:2] == ["pr", "edit"]:
-            pr_num = int(args[2])
-            body = sys.stdin.read() if opt("--body-file") == "-" else None
-            title = opt("--title")
-            for pr in data["prs"]:
-                if pr["number"] == pr_num:
-                    if title is not None:
-                        pr["title"] = title
-                    if body is not None:
-                        pr["body"] = body
-                    save()
-                    sys.exit(0)
-            sys.stderr.write("PR not found\\n")
-            sys.exit(1)
-
-        if args[:2] == ["pr", "view"]:
-            ref = args[2]
-            for pr in data["prs"]:
-                if ref == pr["url"] or ref == str(pr["number"]):
-                    save()
-                    sys.stdout.write(json.dumps(pr))
-                    sys.exit(0)
-            sys.stderr.write("PR not found\\n")
-            sys.exit(1)
-
-        sys.stderr.write(f"unsupported args: {{args}}\\n")
-        sys.exit(2)
-        """
-    )
-    gh_path.write_text(script, encoding="utf-8")
-    gh_path.chmod(gh_path.stat().st_mode | stat.S_IEXEC)
-    state_path.write_text(
-        json.dumps({"next_num": 1, "prs": [], "invocations": []}),
-        encoding="utf-8",
-    )
-    return gh_path, state_path
-
-
-def _ext_duckdb_total(db_path: Path) -> float:
-    con = duckdb.connect(str(db_path), read_only=True)
-    try:
-        row = con.execute("SELECT ROUND(COALESCE(SUM(total_usd), 0), 2) FROM fct_sales").fetchone()
-        return float(row[0]) if row else 0.0
-    finally:
-        con.close()
-
-
-def _ext_create_duckdb_repo(root: Path) -> tuple[Path, Path]:
-    bare = root / "ext_duck_shop.git"
-    subprocess.run(
-        ["git", "init", "--bare", "-b", "main", str(bare)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    repo = root / "ext_duck_shop"
-    (repo / "seeds").mkdir(parents=True)
-    (repo / "models" / "marts").mkdir(parents=True)
-    (repo / "tests").mkdir(parents=True)
-    (repo / "dbt_project.yml").write_text(
-        """name: ext_duck_shop
-version: "1.0.0"
-config-version: 2
-profile: ext_duck_shop
-
-model-paths: ["models"]
-seed-paths: ["seeds"]
-test-paths: ["tests"]
-target-path: "target"
-
-models:
-  ext_duck_shop:
-    marts:
-      +materialized: table
-""",
-        encoding="utf-8",
-    )
-    (repo / "profiles.yml").write_text(
-        """ext_duck_shop:
-  target: dev
-  outputs:
-    dev:
-      type: duckdb
-      path: "warehouse.duckdb"
-      threads: 2
-""",
-        encoding="utf-8",
-    )
-    (repo / "dataops-harness.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "version": 1,
-                "name": "ext_duck_shop",
-                "shadow": {"backend": "duckdb", "duckdb_path": "warehouse.duckdb"},
-                "promotion": {
-                    "strategy": "github_pr",
-                    "github_repo": "acme/ext-duck-shop",
-                },
-                "governance": {"default_resolution_mode": "fix"},
-            },
-            sort_keys=False,
-        ),
-        encoding="utf-8",
-    )
-    (repo / "seeds" / "raw_sales.csv").write_text(_EXT_RAW_SALES_CSV, encoding="utf-8")
-    (repo / "models" / "marts" / "fct_sales.sql").write_text(
-        _EXT_FCT_SALES_BROKEN, encoding="utf-8"
-    )
-    (repo / "models" / "schema.yml").write_text(
-        """version: 2
-models:
-  - name: fct_sales
-    config:
-      meta:
-        partition_columns: ["sale_date"]
-    columns:
-      - name: sale_date
-        tests:
-          - not_null
-          - unique
-""",
-        encoding="utf-8",
-    )
-    (repo / "tests" / "assert_sales_match.sql").write_text(
-        """SELECT f.sale_date, f.total_usd, r.raw_total
-FROM {{ ref('fct_sales') }} f
-JOIN (
-    SELECT sale_date, ROUND(SUM(amount_usd), 2) AS raw_total
-    FROM {{ ref('raw_sales') }}
-    GROUP BY sale_date
-) r ON f.sale_date = r.sale_date
-WHERE ABS(f.total_usd - r.raw_total) > 0.01
-""",
-        encoding="utf-8",
-    )
-    (repo / ".gitignore").write_text(
-        "target/\nlogs/\ndbt_packages/\n*.duckdb*\n.scratch/\n",
-        encoding="utf-8",
-    )
-
-    for args, expect_ok in ((["seed"], True), (["run"], True), (["test"], False)):
-        proc = _ext_dbt(repo, *args)
-        if expect_ok:
-            if proc.returncode != 0:
-                raise RuntimeError(f"dbt {' '.join(args)} failed: {proc.stderr or proc.stdout}")
-        elif proc.returncode == 0:
-            raise RuntimeError("Broken fct_sales unexpectedly passed dbt test")
-
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    _ext_git(repo, "config", "user.name", "verify-harness")
-    _ext_git(repo, "config", "user.email", "verify@dataops.local")
-    _ext_git(repo, "add", ".")
-    _ext_git(repo, "commit", "-m", "baseline broken fct_sales")
-    _ext_git(repo, "remote", "add", "origin", str(bare))
-    _ext_git(repo, "push", "-u", "origin", "main")
-    _ext_git(repo, "remote", "set-head", "origin", "main")
-    return repo, bare
-
-
-def _ext_duck_rca(incident_id: str, summary: str) -> str:
-    return json.dumps(
-        {
-            "incident_id": incident_id,
-            "root_cause_summary": summary,
-            "affected_assets": ["fct_sales"],
-            "evidence": ["assert_sales_match failed because total_usd was 2x raw_total."],
-            "engine": "dbt",
-            "proposed_fix_summary": "Removed the * 2.0 factor in models/marts/fct_sales.sql.",
-            "patched_files": ["models/marts/fct_sales.sql"],
-            "confidence": "high",
-        },
-        ensure_ascii=False,
-    )
-
-
-def _verify_pr_promotion_clean(
-    label: str,
-    approve_out: dict[str, Any],
-    *,
-    incident_id: str,
-    repo: Path,
-    bare: Path,
-    runs_dir: Path,
-    run_id: str,
-    head_before: str,
-    sql_path: Path,
-    sql_before: str,
-    rel_sql_path: str,
-    gh_state_path: Path,
-    expected_sql_snippet: str | None = None,
-) -> tuple[str, int]:
-    """Assert GitHub PR promotion updated only the remote branch and cleaned worktrees."""
-    branch_name = f"dataops-harness/{incident_id}"
-    if approve_out["status"] != "RESOLVED" or approve_out["promotion_mode"] != "github_pr":
-        raise RuntimeError(f"{label} promotion failed: {approve_out}")
-    if approve_out["pr_action"] != "created" or approve_out["pr_number"] != 1:
-        raise RuntimeError(f"{label} mocked PR was not created: {approve_out}")
-    if _ext_git(repo, "rev-parse", "HEAD") != head_before:
-        raise RuntimeError(f"{label} production git HEAD changed during PR promotion")
-    if sql_path.read_text(encoding="utf-8") != sql_before:
-        raise RuntimeError(f"{label} production SQL changed during PR promotion")
-    pushed_sql = _ext_git(bare, "show", f"refs/heads/{branch_name}:{rel_sql_path}")
-    if "* 2.0" in pushed_sql or (
-        expected_sql_snippet is not None and expected_sql_snippet not in pushed_sql
-    ):
-        raise RuntimeError(f"{label} remote branch does not contain the fixed SQL")
-    if (runs_dir / run_id / "worktree").exists() or (
-        runs_dir / run_id / ".promo_worktree"
-    ).exists():
-        raise RuntimeError(f"{label} promotion left worktrees behind")
-    gh_state = json.loads(gh_state_path.read_text(encoding="utf-8"))
-    if len(gh_state["prs"]) != 1 or gh_state["prs"][0]["headRefName"] != branch_name:
-        raise RuntimeError(f"{label} mocked gh did not receive the PR: {gh_state}")
-    trace_ids = {
-        span.trace_id
-        for span in JsonlTraceExporter(runs_dir, run_id).read_spans()
-    }
-    if len(trace_ids) != 1:
-        raise RuntimeError(f"{label} spans lost trace continuity: {trace_ids}")
-    return branch_name, len(trace_ids)
-
 
 def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
     """Drive real CLI run/status/reject/approve on an external dbt-duckdb repo."""
     root = isolated_root / "external_duckdb"
     root.mkdir(parents=True, exist_ok=True)
-    repo, bare = _ext_create_duckdb_repo(root)
+    repo, bare = create_external_duckdb_repo(root)
     runs_dir = root / "runs"
     run_id = "verify-ext-duck"
     sql_path = repo / "models" / "marts" / "fct_sales.sql"
     db_path = repo / "warehouse.duckdb"
-    head_before = _ext_git(repo, "rev-parse", "HEAD")
+    head_before = git_cmd(repo, "rev-parse", "HEAD")
     sql_before = sql_path.read_text(encoding="utf-8")
-    if abs(_ext_duckdb_total(db_path) - 300.0) > 0.01:
+    if abs(duckdb_total_usd(db_path) - 300.0) > 0.01:
         raise RuntimeError("External DuckDB baseline total_usd is not 300.0")
 
-    replay = _ext_write_replay(
+    replay = write_replay_script(
         root / "replay.json",
         [
             {
@@ -475,33 +95,32 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
                         "id": "ext-duck-apply",
                         "name": "apply_patch",
                         "arguments": {
-                            "patch": _ext_unified_diff(
+                            "patch": unified_diff(
                                 "models/marts/fct_sales.sql",
-                                _EXT_FCT_SALES_BROKEN,
-                                _EXT_FCT_SALES_FIXED,
+                                DUCKDB_FCT_SALES_BROKEN,
+                                DUCKDB_FCT_SALES_FIXED,
                             )
                         },
                     },
                 ]
             },
             {
-                "content": _ext_duck_rca(
+                "content": duckdb_rca_json(
                     "INC-EXT-DUCK", "Removed accidental 2x multiplier in fct_sales.sql."
                 )
             },
             {
-                "content": _ext_duck_rca(
+                "content": duckdb_rca_json(
                     "INC-EXT-DUCK",
                     "Removed the 2x multiplier and confirmed raw_sales parity after review.",
                 )
             },
         ],
     )
-    gh_bin, gh_state_path = _ext_install_fake_gh(root)
-    env = os.environ.copy()
-    env["PATH"] = f"{gh_bin.parent}{os.pathsep}{env.get('PATH', '')}"
+    gh_bin, gh_state_path = install_fake_gh(root)
+    env = cli_env(gh_bin_dir=gh_bin.parent)
 
-    run_out = _run_cli(
+    run_out = run_cli_json(
         [
             "run",
             "--workspace",
@@ -527,16 +146,14 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
     )
     if packet["shadow_verification"]["backend_name"] != "duckdb":
         raise RuntimeError("External DuckDB run did not use the duckdb shadow backend")
-    if abs(_ext_duckdb_total(db_path) - 300.0) > 0.01:
+    if abs(duckdb_total_usd(db_path) - 300.0) > 0.01:
         raise RuntimeError("External DuckDB production lakehouse changed before approval")
 
-    status_out = _run_cli(
-        ["status", run_id, "--runs-dir", str(runs_dir)], cwd=root, env=env
-    )
+    status_out = run_cli_json(["status", run_id, "--runs-dir", str(runs_dir)], cwd=root, env=env)
     if status_out["status"] != "AWAITING_APPROVAL":
         raise RuntimeError(f"External DuckDB status mismatch: {status_out}")
 
-    reject_out = _run_cli(
+    reject_out = run_cli_json(
         [
             "resume",
             run_id,
@@ -552,26 +169,28 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
     if reject_out["rejection_count"] != 1 or reject_out["max_turns"] != 28:
         raise RuntimeError(f"External DuckDB reject did not extend turns: {reject_out}")
 
-    approve_out = _run_cli(
+    approve_out = run_cli_json(
         ["resume", run_id, "--runs-dir", str(runs_dir), "--approve"],
         cwd=root,
         env=env,
     )
-    if abs(_ext_duckdb_total(db_path) - 300.0) > 0.01:
+    if abs(duckdb_total_usd(db_path) - 300.0) > 0.01:
         raise RuntimeError("External DuckDB production lakehouse changed during PR promotion")
-    branch_name, trace_id_count = _verify_pr_promotion_clean(
-        "External DuckDB",
+    branch_name = assert_pr_promotion_clean(
         approve_out,
-        incident_id=run_out["incident_id"],
+        root=root,
+        env=env,
         repo=repo,
         bare=bare,
         runs_dir=runs_dir,
         run_id=run_id,
+        incident_id=run_out["incident_id"],
         head_before=head_before,
         sql_path=sql_path,
         sql_before=sql_before,
         rel_sql_path="models/marts/fct_sales.sql",
         gh_state_path=gh_state_path,
+        expected_pr_url="https://github.com/acme/ext-duck-shop/pull/1",
     )
 
     return {
@@ -596,7 +215,7 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
         "prod_sql_unchanged": True,
         "prod_duckdb_total_usd": 300.0,
         "worktrees_cleaned": True,
-        "trace_id_count": trace_id_count,
+        "trace_continuity_verified": True,
     }
 
 
@@ -740,11 +359,11 @@ def drive_cli_lifecycle(isolated_root: Path) -> dict[str, Any]:
     if first_state.status != "AWAITING_APPROVAL":
         raise RuntimeError(f"Expected AWAITING_APPROVAL, got {first_state.status}")
 
-    status_initial = _run_cli(["status", run_id, "--runs-dir", str(runs_dir)])
+    status_initial = run_cli_json(["status", run_id, "--runs-dir", str(runs_dir)])
     if status_initial["status"] != "AWAITING_APPROVAL":
         raise RuntimeError(f"Unexpected initial CLI status: {status_initial}")
 
-    after_reject = _run_cli(
+    after_reject = run_cli_json(
         [
             "resume",
             run_id,
@@ -770,7 +389,7 @@ def drive_cli_lifecycle(isolated_root: Path) -> dict[str, Any]:
     if resumed_state.status != "AWAITING_APPROVAL":
         raise RuntimeError(f"Expected AWAITING_APPROVAL after resume, got {resumed_state.status}")
 
-    after_approve = _run_cli(
+    after_approve = run_cli_json(
         [
             "resume",
             run_id,
@@ -784,7 +403,7 @@ def drive_cli_lifecycle(isolated_root: Path) -> dict[str, Any]:
     if after_approve["status"] != "RESOLVED" or not after_approve["dbt_test_ok"]:
         raise RuntimeError(f"Unexpected CLI approve output: {after_approve}")
 
-    final_status = _run_cli(["status", run_id, "--runs-dir", str(runs_dir)])
+    final_status = run_cli_json(["status", run_id, "--runs-dir", str(runs_dir)])
     if final_status["status"] != "RESOLVED":
         raise RuntimeError(f"Unexpected final CLI status: {final_status}")
 
@@ -811,203 +430,6 @@ def drive_cli_lifecycle(isolated_root: Path) -> dict[str, Any]:
     }
 
 
-def _ext_pg_shadow_schemas(dsn: str) -> set[str]:
-    with psycopg.connect(dsn) as con, con.cursor() as cur:
-        cur.execute("SELECT nspname FROM pg_namespace")
-        return {str(row[0]) for row in cur.fetchall() if str(row[0]).startswith("shadow_")}
-
-
-def _ext_pg_mart_totals(dsn: str) -> dict[str, str]:
-    with psycopg.connect(dsn) as con, con.cursor() as cur:
-        cur.execute(
-            "SELECT order_date::text, net_revenue_usd::text "
-            "FROM public.mart_daily_revenue ORDER BY order_date"
-        )
-        return {str(row[0]): str(row[1]) for row in cur.fetchall()}
-
-
-def _ext_pg_create_database(base_uri: str, dbname: str) -> str:
-    with psycopg.connect(base_uri, autocommit=True) as con, con.cursor() as cur:
-        cur.execute(f'CREATE DATABASE "{dbname}"')
-    params = psycopg.conninfo.conninfo_to_dict(base_uri)
-    params["dbname"] = dbname
-    return psycopg.conninfo.make_conninfo(**params)
-
-
-def _ext_create_pg_repo(root: Path, dsn: str) -> tuple[Path, Path]:
-    repo = root / "ext_pg_shop"
-    bare = root / "ext_pg_shop.git"
-    (repo / "models" / "staging").mkdir(parents=True)
-    (repo / "models" / "marts").mkdir(parents=True)
-    (repo / "tests").mkdir(parents=True)
-    parsed = psycopg.conninfo.conninfo_to_dict(dsn)
-    profile = {
-        "ext_pg_shop": {
-            "target": "dev",
-            "outputs": {
-                "dev": {
-                    "type": "postgres",
-                    "host": str(parsed.get("host") or "localhost"),
-                    "port": int(parsed["port"]) if str(parsed.get("port") or "").isdigit() else 5432,
-                    "user": str(parsed.get("user") or "postgres"),
-                    "pass": str(parsed.get("password") or ""),
-                    "dbname": str(parsed.get("dbname") or "postgres"),
-                    "schema": "public",
-                    "threads": 2,
-                }
-            },
-        }
-    }
-    (repo / "dbt_project.yml").write_text(
-        """name: ext_pg_shop
-version: "1.0.0"
-config-version: 2
-profile: ext_pg_shop
-
-model-paths: ["models"]
-test-paths: ["tests"]
-target-path: "target"
-
-models:
-  ext_pg_shop:
-    staging:
-      +materialized: view
-    marts:
-      +materialized: table
-""",
-        encoding="utf-8",
-    )
-    (repo / "profiles.yml").write_text(yaml.safe_dump(profile, sort_keys=False), encoding="utf-8")
-    (repo / "dataops-harness.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "version": 1,
-                "name": "ext_pg_shop",
-                "shadow": {"backend": "postgres"},
-                "promotion": {
-                    "strategy": "github_pr",
-                    "github_repo": "acme/ext-pg-shop",
-                },
-                "governance": {
-                    "default_resolution_mode": "fix",
-                    "pii_columns": ["email"],
-                },
-            },
-            sort_keys=False,
-        ),
-        encoding="utf-8",
-    )
-    (repo / "models" / "staging" / "sources.yml").write_text(
-        """version: 2
-sources:
-  - name: warehouse_raw
-    schema: "{{ target.schema }}"
-    tables:
-      - name: raw_orders
-""",
-        encoding="utf-8",
-    )
-    (repo / "models" / "staging" / "stg_orders.sql").write_text(
-        """SELECT
-    order_id,
-    order_date,
-    email,
-    amount_usd,
-    status
-FROM {{ source('warehouse_raw', 'raw_orders') }}
-""",
-        encoding="utf-8",
-    )
-    (repo / "models" / "marts" / "mart_daily_revenue.sql").write_text(
-        _EXT_PG_MART_BROKEN, encoding="utf-8"
-    )
-    (repo / "models" / "schema.yml").write_text(
-        """version: 2
-models:
-  - name: mart_daily_revenue
-    columns:
-      - name: order_date
-        tests:
-          - not_null
-          - unique
-""",
-        encoding="utf-8",
-    )
-    (repo / "tests" / "assert_revenue_match.sql").write_text(
-        """SELECT m.order_date, m.net_revenue_usd, r.raw_total
-FROM {{ ref('mart_daily_revenue') }} m
-JOIN (
-    SELECT order_date, ROUND(SUM(amount_usd), 2) AS raw_total
-    FROM {{ source('warehouse_raw', 'raw_orders') }}
-    GROUP BY order_date
-) r ON m.order_date = r.order_date
-WHERE ABS(m.net_revenue_usd - r.raw_total) > 0.01
-""",
-        encoding="utf-8",
-    )
-
-    with psycopg.connect(dsn) as con:
-        con.autocommit = True
-        with con.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE public.raw_orders (
-                    order_id INTEGER PRIMARY KEY,
-                    order_date DATE NOT NULL,
-                    email TEXT NOT NULL,
-                    amount_usd NUMERIC(10, 2) NOT NULL,
-                    status TEXT NOT NULL
-                )
-                """
-            )
-            cur.executemany(
-                "INSERT INTO public.raw_orders VALUES (%s, %s, %s, %s, %s)",
-                _EXT_PG_RAW_ORDERS,
-            )
-
-    run_proc = _ext_dbt(repo, "run")
-    if run_proc.returncode != 0:
-        raise RuntimeError(f"dbt-postgres run failed: {run_proc.stderr or run_proc.stdout}")
-    test_proc = _ext_dbt(repo, "test")
-    if test_proc.returncode == 0:
-        raise RuntimeError("Broken mart_daily_revenue unexpectedly passed dbt test")
-
-    (repo / ".gitignore").write_text(
-        "target/\nlogs/\ndbt_packages/\n.scratch/\n", encoding="utf-8"
-    )
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    _ext_git(repo, "config", "user.name", "verify-harness")
-    _ext_git(repo, "config", "user.email", "verify@dataops.local")
-    _ext_git(repo, "add", ".")
-    _ext_git(repo, "commit", "-m", "baseline broken mart_daily_revenue")
-    subprocess.run(
-        ["git", "init", "--bare", "-b", "main", str(bare)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    _ext_git(repo, "remote", "add", "origin", str(bare))
-    _ext_git(repo, "push", "-u", "origin", "main")
-    _ext_git(repo, "remote", "set-head", "origin", "main")
-    return repo, bare
-
-
-def _ext_pg_rca(incident_id: str, summary: str) -> str:
-    return json.dumps(
-        {
-            "incident_id": incident_id,
-            "root_cause_summary": summary,
-            "affected_assets": ["mart_daily_revenue"],
-            "evidence": ["assert_revenue_match failed because net_revenue_usd was 2x raw_total."],
-            "engine": "dbt",
-            "proposed_fix_summary": "Removed the * 2.0 factor in mart_daily_revenue.sql.",
-            "patched_files": ["models/marts/mart_daily_revenue.sql"],
-            "confidence": "high",
-        },
-        ensure_ascii=False,
-    )
-
-
 def drive_external_postgres_e2e(
     isolated_root: Path,
     *,
@@ -1016,31 +438,36 @@ def drive_external_postgres_e2e(
     """Drive Diagnosis-Only and Fix CLI flows against an ephemeral live pgserver."""
     if skip_postgres:
         return {"skipped": True, "reason": "--skip-postgres requested"}
-    if sys.platform == "win32":
+    if not pgserver_available():
         return {
             "skipped": True,
-            "reason": "Live PostgreSQL E2E requires POSIX/WSL and is unavailable on win32.",
-        }
-    if _pgserver is None:
-        return {
-            "skipped": True,
-            "reason": "pgserver is not installed in this environment.",
+            "reason": "Live PostgreSQL E2E requires POSIX/WSL and pgserver installed.",
         }
 
-    pg_tmp = Path(tempfile.mkdtemp(prefix="pgs_verify_", dir="/tmp"))
-    server = None
+    server, pg_tmp, base_uri = start_pgserver_cluster(prefix="pgs_verify_")
     try:
-        server = _pgserver.get_server(str(pg_tmp))
-        dsn = _ext_pg_create_database(str(server.get_uri()), "external_verify")
+        dsn = pg_dsn_for_database(base_uri, "external_verify")
         root = isolated_root / "external_postgres"
         root.mkdir(parents=True, exist_ok=True)
-        repo, bare = _ext_create_pg_repo(root, dsn)
+        repo = root / "ext_pg_shop"
+        bare = create_external_postgres_repo(
+            repo,
+            dsn,
+            name="ext_pg_shop",
+            manifest={
+                "shadow": {"backend": "postgres"},
+                "promotion": {"strategy": "github_pr", "github_repo": "acme/ext-pg-shop"},
+                "governance": {"default_resolution_mode": "fix", "pii_columns": ["email"]},
+            },
+            with_remote=True,
+        )
+        if bare is None:
+            raise RuntimeError("Expected bare remote for external dbt-postgres repo")
         runs_dir = root / "runs"
-        env = os.environ.copy()
-        env["DATAOPS_POSTGRES_URL"] = dsn
+        env = cli_env(postgres_dsn=dsn)
 
         diag_run_id = "verify-ext-pg-diag"
-        diag_replay = _ext_write_replay(
+        diag_replay = write_replay_script(
             root / "pg_diag_replay.json",
             [
                 {
@@ -1067,14 +494,14 @@ def drive_external_postgres_e2e(
                     ]
                 },
                 {
-                    "content": _ext_pg_rca(
+                    "content": pg_rca_json(
                         "INC-EXT-PG-DIAG",
                         "Cancelled orders inflated mart_daily_revenue totals.",
                     )
                 },
             ],
         )
-        diag_out = _run_cli(
+        diag_out = run_cli_json(
             [
                 "run",
                 "--workspace",
@@ -1099,9 +526,9 @@ def drive_external_postgres_e2e(
             raise RuntimeError(f"External PostgreSQL diagnosis run failed: {diag_out}")
         if diag_out["resolution_mode"] != "diagnosis_only":
             raise RuntimeError(f"External PostgreSQL diagnosis mode mismatch: {diag_out}")
-        if _ext_pg_shadow_schemas(dsn):
+        if pg_shadow_schemas(dsn):
             raise RuntimeError("PostgreSQL diagnosis run provisioned shadow schemas")
-        if _ext_pg_mart_totals(dsn) != {"2026-01-01": "300.00", "2026-01-02": "200.00"}:
+        if pg_mart_totals(dsn) != {"2026-01-01": "300.00", "2026-01-02": "200.00"}:
             raise RuntimeError("PostgreSQL diagnosis run mutated production mart_daily_revenue")
         diag_spans = JsonlTraceExporter(runs_dir, diag_run_id).read_spans()
         if not any(
@@ -1110,12 +537,19 @@ def drive_external_postgres_e2e(
             for span in diag_spans
         ):
             raise RuntimeError("PostgreSQL SqlGuardHook did not block the unsafe SQL probe")
+        diag_state = CheckpointStore(runs_dir, diag_run_id).load_latest()
+        tool_joined = "\n".join(m.content for m in diag_state.messages if m.role == "tool")
+        for raw_email in ("alice@example.com", "bob@example.com", "carol@example.com"):
+            if raw_email in tool_joined:
+                raise RuntimeError(f"PostgreSQL diagnosis exposed plaintext PII: {raw_email}")
+        if not re.search(r"<EMAIL_[0-9a-f]{8}>", tool_joined):
+            raise RuntimeError("PostgreSQL diagnosis output missing <EMAIL_...> PII pseudonyms")
 
         fix_run_id = "verify_ext_pg_fix"
         sql_path = repo / "models" / "marts" / "mart_daily_revenue.sql"
-        head_before = _ext_git(repo, "rev-parse", "HEAD")
+        head_before = git_cmd(repo, "rev-parse", "HEAD")
         sql_before = sql_path.read_text(encoding="utf-8")
-        fix_replay = _ext_write_replay(
+        fix_replay = write_replay_script(
             root / "pg_fix_replay.json",
             [
                 {
@@ -1132,33 +566,33 @@ def drive_external_postgres_e2e(
                             "id": "ext-pg-fix-apply",
                             "name": "apply_patch",
                             "arguments": {
-                                "patch": _ext_unified_diff(
+                                "patch": unified_diff(
                                     "models/marts/mart_daily_revenue.sql",
-                                    _EXT_PG_MART_BROKEN,
-                                    _EXT_PG_MART_FIXED,
+                                    PG_MART_REVENUE_BROKEN,
+                                    PG_MART_REVENUE_FIXED,
                                 )
                             },
                         },
                     ]
                 },
                 {
-                    "content": _ext_pg_rca(
+                    "content": pg_rca_json(
                         "INC-EXT-PG-FIX",
                         "Removed the accidental 2x revenue multiplier in mart_daily_revenue.",
                     )
                 },
                 {
-                    "content": _ext_pg_rca(
+                    "content": pg_rca_json(
                         "INC-EXT-PG-FIX",
                         "Removed the 2x multiplier and confirmed raw_orders parity after review.",
                     )
                 },
             ],
         )
-        gh_bin, gh_state_path = _ext_install_fake_gh(root)
-        env["PATH"] = f"{gh_bin.parent}{os.pathsep}{env.get('PATH', '')}"
+        gh_bin, gh_state_path = install_fake_gh(root)
+        fix_env = cli_env(gh_bin_dir=gh_bin.parent, postgres_dsn=dsn)
 
-        fix_out = _run_cli(
+        fix_out = run_cli_json(
             [
                 "run",
                 "--workspace",
@@ -1175,7 +609,7 @@ def drive_external_postgres_e2e(
                 str(repo / "target" / "run_results.json"),
             ],
             cwd=root,
-            env=env,
+            env=fix_env,
         )
         if fix_out["status"] != "AWAITING_APPROVAL":
             raise RuntimeError(f"External PostgreSQL fix run did not pause: {fix_out}")
@@ -1187,19 +621,19 @@ def drive_external_postgres_e2e(
             raise RuntimeError("External PostgreSQL fix run did not use PostgresShadowBackend")
         if not str(shadow.get("shadow_schema") or "").startswith("shadow_"):
             raise RuntimeError(f"External PostgreSQL shadow schema missing: {shadow}")
-        if _ext_pg_shadow_schemas(dsn):
+        if pg_shadow_schemas(dsn):
             raise RuntimeError("PostgreSQL shadow backend leaked schemas after teardown")
         prod_totals = {"2026-01-01": "300.00", "2026-01-02": "200.00"}
-        if _ext_pg_mart_totals(dsn) != prod_totals:
+        if pg_mart_totals(dsn) != prod_totals:
             raise RuntimeError("PostgreSQL fix run mutated production mart_daily_revenue")
 
-        status_out = _run_cli(
-            ["status", fix_run_id, "--runs-dir", str(runs_dir)], cwd=root, env=env
+        status_out = run_cli_json(
+            ["status", fix_run_id, "--runs-dir", str(runs_dir)], cwd=root, env=fix_env
         )
         if status_out["status"] != "AWAITING_APPROVAL":
             raise RuntimeError(f"External PostgreSQL status mismatch: {status_out}")
 
-        reject_out = _run_cli(
+        reject_out = run_cli_json(
             [
                 "resume",
                 fix_run_id,
@@ -1210,36 +644,37 @@ def drive_external_postgres_e2e(
                 "Confirm raw_orders parity alongside mart_daily_revenue.",
             ],
             cwd=root,
-            env=env,
+            env=fix_env,
         )
         if reject_out["rejection_count"] != 1 or reject_out["max_turns"] != 28:
             raise RuntimeError(f"External PostgreSQL reject did not extend turns: {reject_out}")
-        if _ext_pg_shadow_schemas(dsn):
+        if pg_shadow_schemas(dsn):
             raise RuntimeError("PostgreSQL closed-loop re-verify leaked shadow schemas")
 
-        approve_out = _run_cli(
+        approve_out = run_cli_json(
             ["resume", fix_run_id, "--runs-dir", str(runs_dir), "--approve"],
             cwd=root,
-            env=env,
+            env=fix_env,
         )
-        if _ext_pg_shadow_schemas(dsn):
+        if pg_shadow_schemas(dsn):
             raise RuntimeError("PostgreSQL promotion leaked shadow schemas")
-        if _ext_pg_mart_totals(dsn) != prod_totals:
+        if pg_mart_totals(dsn) != prod_totals:
             raise RuntimeError("PostgreSQL promotion mutated production mart_daily_revenue")
-        branch_name, trace_id_count = _verify_pr_promotion_clean(
-            "External PostgreSQL",
+        branch_name = assert_pr_promotion_clean(
             approve_out,
-            incident_id=fix_out["incident_id"],
+            root=root,
+            env=fix_env,
             repo=repo,
             bare=bare,
             runs_dir=runs_dir,
             run_id=fix_run_id,
+            incident_id=fix_out["incident_id"],
             head_before=head_before,
             sql_path=sql_path,
             sql_before=sql_before,
             rel_sql_path="models/marts/mart_daily_revenue.sql",
             gh_state_path=gh_state_path,
-            expected_sql_snippet="ROUND(SUM(amount_usd), 2)",
+            expected_pr_url="https://github.com/acme/ext-pg-shop/pull/1",
         )
 
         return {
@@ -1250,6 +685,7 @@ def drive_external_postgres_e2e(
                 "status": diag_out["status"],
                 "resolution_mode": diag_out["resolution_mode"],
                 "has_approval_packet": diag_out["has_approval_packet"],
+                "pii_redacted": True,
             },
             "fix": {
                 "run_id": fix_run_id,
@@ -1274,16 +710,10 @@ def drive_external_postgres_e2e(
             "prod_sql_unchanged": True,
             "leaked_shadow_schemas": 0,
             "worktrees_cleaned": True,
-            "trace_id_count": trace_id_count,
+            "trace_continuity_verified": True,
         }
     finally:
-        if server is not None:
-            try:
-                server.cleanup()
-            finally:
-                shutil.rmtree(pg_tmp, ignore_errors=True)
-        else:
-            shutil.rmtree(pg_tmp, ignore_errors=True)
+        stop_pgserver_cluster(server, pg_tmp)
 
 
 def run_formal_verification(proof_dir: Path) -> dict[str, Any]:

@@ -198,11 +198,7 @@ def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) ->
     assert ext_data["duckdb"]["passed"] is True
     assert ext_data["duckdb"]["after_approve"]["pr_action"] == "created"
     if sys.platform != "win32":
-        try:
-            import pgserver as _pgserver  # type: ignore[import-not-found]
-        except ImportError:
-            _pgserver = None
-        if _pgserver is not None:
-            assert ext_data["postgres"]["passed"] is True
-            assert ext_data["postgres"]["after_approve"]["pr_action"] == "created"
-            assert ext_data["postgres"]["leaked_shadow_schemas"] == 0
+        assert not ext_data["postgres"].get("skipped"), ext_data["postgres"]
+        assert ext_data["postgres"]["passed"] is True
+        assert ext_data["postgres"]["after_approve"]["pr_action"] == "created"
+        assert ext_data["postgres"]["leaked_shadow_schemas"] == 0

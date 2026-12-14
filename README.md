@@ -1,6 +1,6 @@
 # DataOps-Harness
 
-DataOps-Harness executes an autonomous troubleshooting loop against external repositories that run PySpark, Delta Lake, `dbt-duckdb`, and `dbt-postgres` pipelines. It enforces SQL safety, role permissions, PII redaction, context compaction, and anti-thrash circuit breaking, then isolates candidate patches in a pluggable `ShadowBackend` and delivers them through human-approved `Promotion` as a GitHub pull request.
+DataOps-Harness executes an autonomous troubleshooting loop against external repositories that run PySpark, Delta Lake, `dbt-duckdb`, and `dbt-postgres` pipelines. It enforces SQL safety, role permissions, PII redaction, context compaction, and anti-thrash circuit breaking, then isolates candidate patches in a pluggable `ShadowBackend` and delivers verified patches through human-approved `Promotion` (local replay or GitHub pull request).
 
 ## Architecture
 
@@ -273,4 +273,4 @@ uv run python -m benchmarks.ablation_runner \
 - [`skills/`](skills/) holds read-only operational playbooks ([global playbook](skills/GLOBAL_PLAYBOOK.md), [Spark troubleshooting](skills/spark_troubleshooting.md), [dbt troubleshooting](skills/dbt_troubleshooting.md)).
 - [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
 - [`.agents/skills/`](.agents/skills/) holds runnable verification and formal state-machine checking skills.
-- [`tests/`](tests/) contains 25 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, fault scenarios, verification skills, and security hardening. `find tests -maxdepth 1 -name 'test_*.py' | wc -l` prints `25`.
+- [`tests/`](tests/) contains 25 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, fault scenarios, verification skills, and security hardening.

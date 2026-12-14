@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -597,7 +597,7 @@ class _FormalPRClient:
         title: str,
         body: str,
         draft: bool = False,
-        labels: list[str] | tuple[str, ...] = (),
+        labels: Sequence[str] = (),
     ) -> PullRequestRecord:
         del draft, labels
         if self.fail_create:
@@ -882,7 +882,7 @@ def run_live_code_conformance() -> dict[str, Any]:
                 ws_pr,
                 runs_dir,
                 policies=policies,
-                pr_client=pr_client,  # type: ignore[arg-type]
+                pr_client=pr_client,
             )
             store_pr = CheckpointStore(runs_dir, "formal-pr-promo")
 
@@ -1412,8 +1412,9 @@ def run_live_code_conformance() -> dict[str, Any]:
 
         _run_named_check("crash_resume_preserves_invariants", checks, _check_crash_resume_invariants)
 
-        # Check 7: Closed-loop reject -> resume -> GitHub PR Promotion in an isolated external
-        # repository: one trace, refreshed approval packet, bounded +8 turns, prod checkout intact.
+        # Check 7: Closed-loop reject -> resume -> GitHub PR Promotion in a fresh git
+        # workspace with a github_pr manifest: one trace, refreshed approval packet,
+        # bounded +8 turns, prod checkout intact.
         def _check_closed_loop_reject_to_pr_promote() -> None:
             run_id = "formal-closed-loop"
             ext_ws = _init_mini_git_workspace(tmp / "ws_closed_loop")
@@ -1521,8 +1522,8 @@ def run_live_code_conformance() -> dict[str, Any]:
             rt_path.parent.mkdir(parents=True, exist_ok=True)
             rt_path.write_text(cfg.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
-            # Deterministic dbt execution keeps the live transition path real while the
-            # shadow backend's dbt subprocess is stubbed, matching the other checks.
+            # Stub only the dbt subprocess executor so real worktree, loop, and StopGate
+            # paths execute without spawning dbt.
             original_shadow_backend_executor = shadow_backend_module._default_dbt_executor
             original_shadow_verifier_executor = shadow_verifier_module._default_dbt_executor
             shadow_backend_module._default_dbt_executor = _ok_dbt
@@ -1559,7 +1560,7 @@ def run_live_code_conformance() -> dict[str, Any]:
                     ext_ws,
                     runs_dir,
                     policies=policies,
-                    pr_client=pr_client,  # type: ignore[arg-type]
+                    pr_client=pr_client,
                 )
                 resume_loop = reconstruct_loop_for_resume(
                     run_id, workspace=ext_ws, runs_dir=runs_dir
@@ -1630,7 +1631,7 @@ def run_live_code_conformance() -> dict[str, Any]:
                 "GitHub PR Promotion mutated the local production checkout."
             )
 
-            branch = "dataops-harness/INC-CLOSED-LOOP"
+            branch = f"dataops-harness/{resolved_state.incident_id}"
             branch_show = subprocess.run(
                 ["git", "-C", str(bare), "show", f"refs/heads/{branch}:{rel_file}"],
                 check=False,
@@ -1735,18 +1736,11 @@ def main(argv: list[str] | None = None) -> int:
             "rollback_leak_caught": negative_controls["rollback_leak"]["caught"],
             "rollback_leak_violations": negative_controls["rollback_leak"]["violations"],
             "rollback_leak_counterexample": negative_controls["rollback_leak"]["counterexample"],
-            "github_pr_prod_mutation_caught": negative_controls["github_pr_prod_mutation"][
-                "caught"
-            ],
-            "github_pr_prod_mutation_violations": negative_controls["github_pr_prod_mutation"][
-                "violations"
-            ],
-            "reject_skips_reverify_caught": negative_controls["reject_skips_reverify"]["caught"],
-            "reject_skips_reverify_violations": negative_controls["reject_skips_reverify"][
-                "violations"
-            ],
-            "unbounded_reject_caught": negative_controls["unbounded_reject"]["caught"],
-            "unbounded_reject_violations": negative_controls["unbounded_reject"]["violations"],
+            **{
+                f"{key}_{field}": negative_controls[key][field]
+                for key in ("github_pr_prod_mutation", "reject_skips_reverify", "unbounded_reject")
+                for field in ("caught", "violations", "counterexample")
+            },
             "negative_controls": negative_controls,
         },
         "live_code_conformance": live,
