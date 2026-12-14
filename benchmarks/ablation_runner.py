@@ -427,6 +427,46 @@ class _RatePacedModelAdapter(ModelAdapter):
         return self.inner.complete(request)
 
 
+class _ModelCallErrorTracker(ModelAdapter):
+    """Pass-through wrapper tracking exceptions raised directly by `ModelAdapter.complete`."""
+
+    def __init__(self, inner: ModelAdapter) -> None:
+        super().__init__(inner.config, pacer=inner.pacer)
+        self._session_id = inner._session_id
+        self.inner = inner
+        self.last_model_exc: BaseException | None = None
+
+    @property
+    def recorded_requests(self) -> list[TurnRequest]:
+        return getattr(self.inner, "recorded_requests", [])
+
+    def raised_in_model_call(self, exc: BaseException) -> bool:
+        if self.last_model_exc is None:
+            return False
+        seen: set[int] = set()
+        stack: list[BaseException] = [exc]
+        while stack:
+            cur = stack.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            if cur is self.last_model_exc:
+                return True
+            if cur.__cause__ is not None:
+                stack.append(cur.__cause__)
+            if cur.__context__ is not None:
+                stack.append(cur.__context__)
+        return False
+
+    def complete(self, request: TurnRequest) -> TurnResponse:
+        self.last_model_exc = None
+        try:
+            return self.inner.complete(request)
+        except BaseException as exc:
+            self.last_model_exc = exc
+            raise
+
+
 class _NoCacheModelAdapter(ModelAdapter):
     """Adapter wrapper disabling prompt prefix caching in Group A to measure uncached cost."""
 
@@ -1880,20 +1920,24 @@ class AblationBenchmarkRunner:
         hitl_ok = True
         if sid == "ops_hitl_reject_refix_promote":
             if arm.enable_stop_gate and state.status == "AWAITING_APPROVAL":
-                resumed_adapter = self._build_arm_adapter(
-                    arm,
-                    replay_responses=[
-                        TurnResponse(
-                            content=_make_rca_json(
-                                base_outcome,
-                                patched_files=["dbt_project/models/marts/fct_daily_gmv.sql"],
-                                summary="Re-verified dim_user_ltv reconciliation after rejection feedback.",
-                                engine="dbt",
+                if self.model_factory is None and self.provider != "fake_replay":
+                    base_resumed_adapter = adapter
+                else:
+                    base_resumed_adapter = self._build_arm_adapter(
+                        arm,
+                        replay_responses=[
+                            TurnResponse(
+                                content=_make_rca_json(
+                                    base_outcome,
+                                    patched_files=["dbt_project/models/marts/fct_daily_gmv.sql"],
+                                    summary="Re-verified dim_user_ltv reconciliation after rejection feedback.",
+                                    engine="dbt",
+                                )
                             )
-                        )
-                    ],
-                    outcome=base_outcome,
-                )
+                        ],
+                        outcome=base_outcome,
+                    )
+                resumed_adapter = _ModelCallErrorTracker(base_resumed_adapter)
                 resumed_loop = HarnessLoop(
                     model_adapter=resumed_adapter,
                     tool_registry=_ArmToolRegistry(
@@ -1915,15 +1959,31 @@ class AblationBenchmarkRunner:
                     static_system_prompt=build_static_system_prompt(),
                 )
                 service = PromotionService(arm_ws, arm_runs_dir)
-                service.reject(
-                    run_id,
-                    "Verify dim_user_ltv conservation alongside fct_daily_gmv.",
-                    loop=resumed_loop,
-                )
-                service.approve(run_id)
+                lifecycle_err: str | None = None
+                try:
+                    service.reject(
+                        run_id,
+                        "Verify dim_user_ltv conservation alongside fct_daily_gmv.",
+                        loop=resumed_loop,
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    if resumed_adapter.raised_in_model_call(exc) and is_rate_limit_or_quota_error(
+                        exc
+                    ):
+                        raise
+                    lifecycle_err = _redact_secrets(str(exc))
+                if lifecycle_err is None:
+                    try:
+                        service.approve(run_id)
+                    except (RuntimeError, ValueError) as exc:
+                        lifecycle_err = _redact_secrets(str(exc))
                 final_state = CheckpointStore(arm_runs_dir, run_id).load_latest()
-                hitl_ok = final_state.status == "RESOLVED"
-                oracle_reasons: list[str] = [] if hitl_ok else ["Promotion did not reach RESOLVED."]
+                hitl_ok = lifecycle_err is None and final_state.status == "RESOLVED"
+                oracle_reasons: list[str] = (
+                    [lifecycle_err]
+                    if lifecycle_err is not None
+                    else ([] if hitl_ok else ["Promotion did not reach RESOLVED."])
+                )
                 passed = hitl_ok
                 state = final_state
                 # `final_state` carries cumulative turns/usage for the single resumed Run.

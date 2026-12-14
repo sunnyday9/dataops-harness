@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import urllib.error
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -43,6 +44,7 @@ class ProviderConfig(BaseModel):
     base_url: str | None = None
     base_url_env: str | None = None
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    session_header: str | None = None
     store: bool = False
     max_tokens: int = 4096
     temperature: float = 0.0
@@ -158,6 +160,16 @@ class ModelAdapter(ABC):
     ) -> None:
         self.config = config
         self.pacer = pacer
+        self._session_id: str = str(uuid.uuid4())
+
+    def _build_default_headers(self) -> dict[str, str] | None:
+        headers = dict(self.config.extra_headers)
+        session_header = (self.config.session_header or "").strip()
+        if session_header and not any(
+            key.lower() == session_header.lower() for key in headers
+        ):
+            headers[session_header] = self._session_id
+        return headers or None
 
     def _resolve_api_key(self, *, required: bool = False) -> str | None:
         if not self.config.api_key_env:
@@ -372,7 +384,7 @@ class AnthropicMessagesAdapter(ModelAdapter):
             self._client = anthropic.Anthropic(
                 api_key=api_key,
                 base_url=base_url,
-                default_headers=self.config.extra_headers or None,
+                default_headers=self._build_default_headers(),
                 timeout=self.config.request_timeout_seconds,
                 max_retries=0,
             )
@@ -551,7 +563,7 @@ class OpenAIChatAdapter(ModelAdapter):
             self._client = openai.OpenAI(
                 api_key=api_key,
                 base_url=base_url,
-                default_headers=self.config.extra_headers or None,
+                default_headers=self._build_default_headers(),
                 timeout=self.config.request_timeout_seconds,
                 max_retries=0,
             )
@@ -721,7 +733,7 @@ class OpenAIResponsesAdapter(ModelAdapter):
             self._client = openai.OpenAI(
                 api_key=api_key,
                 base_url=base_url,
-                default_headers=self.config.extra_headers or None,
+                default_headers=self._build_default_headers(),
                 timeout=self.config.request_timeout_seconds,
                 max_retries=0,
             )

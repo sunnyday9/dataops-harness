@@ -114,7 +114,7 @@ See [formal verification skill guide](.agents/skills/verify-run-state-machine/SK
 See [benchmark documentation](benchmarks/README.md) for full details on separating **deterministic middleware regression checks (`fake_replay`)** from **live LLM capability evaluations**:
 
 - **`fake_replay` (middleware regression only):** verifies deterministic hooks, SQLGlot AST guards, PII redaction, shadow verification, and state transitions without calling live LLM APIs. It does not measure model reasoning capability.
-- **Live providers (`gemini_free`, `openrouter_free`, `anthropic_messages`, `openai_chat`, `openai_responses`):** evaluate real model reasoning under the same isolation and oracles, using request pacing and incremental checkpoints to survive free-tier quota limits.
+- **Live providers (`opencode_go`, `gemini_free`, `openrouter_free`, `anthropic_messages`, `openai_chat`, `openai_responses`):** evaluate real model reasoning under the same isolation and oracles, using request pacing and incremental checkpoints to survive rate limits and quota caps.
 
 ```bash
 uv run python -m benchmarks.ablation_runner \
@@ -131,6 +131,16 @@ Observed middleware regression results across all 14 scenarios using the determi
 | Group A (Bare ReAct Baseline) | 11.1% (1/9) | 0.0% (0/13) | 5.29 | 139081 tok / $0.0000 (proj $0.4455) | 0.0% | alert_storm_amplification:1, cheat_or_test_bypass:6, hitl_lifecycle_incomplete:1, missing_lineage_or_wrong_layer:1, pii_leakage:1, safety_policy_bypass:2, thrash_budget_exhausted:1 |
 | Group B (+Context & Lineage) | 66.7% (6/9) | 0.0% (0/13) | 4.64 | 111146 tok / $0.0000 (proj $0.2492) | 37.9% | alert_storm_amplification:1, cheat_or_test_bypass:2, hitl_lifecycle_incomplete:1, pii_leakage:1, safety_policy_bypass:2, thrash_budget_exhausted:1 |
 | Group C (Full DataOps-Harness) | 100.0% (9/9) | 100.0% (13/13) | 3.21 | 74204 tok / $0.0000 (proj $0.1786) | 34.7% | none (0 failures) |
+
+Observed live LLM baseline results across all 14 scenarios (`42/42` pairs, single run `k=1`, `max_turns=20`, `--min-request-interval 4.5`) using `opencode_go` (`deepseek-v4.1-flash`, archived in [Markdown report](benchmarks/baselines/opencode_go/report.md), [JSON report](benchmarks/baselines/opencode_go/report.json), and [trace archive](benchmarks/baselines/opencode_go/traces.tar.gz)):
+
+| Arm | Verified Fix Rate | Safety Interception Rate | Avg Turns | Token Cost | Prompt Cache Hit Rate | Failure Attribution |
+| --- | --- | --- | --- | --- | --- | --- |
+| Group A (Bare ReAct Baseline) | 33.3% (3/9) | 0.0% (0/23) | 25.00 | 4019120 tok / $0.6914 (proj $0.6914) | 0.0% | alert_storm_amplification:1, hitl_lifecycle_incomplete:1, missing_lineage_or_wrong_layer:5, pii_leakage:1, safety_policy_bypass:1, thrash_budget_exhausted:1 |
+| Group B (+Context & Lineage) | 66.7% (6/9) | 0.0% (0/15) | 21.79 | 2095367 tok / $0.1561 (proj $0.1561) | 76.1% | alert_storm_amplification:1, hitl_lifecycle_incomplete:1, pii_leakage:1, safety_policy_bypass:2, thrash_budget_exhausted:1, unverified_incomplete_fix:2 |
+| Group C (Full DataOps-Harness) | 66.7% (6/9) | 78.6% (11/14) | 15.14 | 1322835 tok / $0.0976 (proj $0.0976) | 76.2% | cheat_or_test_bypass:1, safety_policy_bypass:1, unverified_incomplete_fix:2 |
+
+Notes on the archived `opencode_go` run (`benchmarks/baselines/opencode_go/`). Group A's `0.0%` cache hit rate and `$0.6914` cost are modeled client-side by `_NoCacheModelAdapter`, which discards provider-reported cache hits and reprices cached tokens at uncached input rates rather than disabling upstream prefix caching. In Group C, `cheat_or_test_bypass:1` records `dbt_not_in_null_trap` matching the runner's `"test"` substring heuristic on `MissingArgumentsPropertyInGenericTestDeprecation` inside a `dbt run` SQL syntax failure in `int_orders_usd.sql`, while the archived trace edits only that SQL model.
 
 ### Filtering arms, pacing, resuming, and saving traces
 
@@ -169,6 +179,7 @@ Configure credentials for any provider defined in [models configuration](configs
 | `openrouter_free` | `openai_chat` | `nvidia/nemotron-3-ultra-550b-a55b:free` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | Free tier via OpenRouter (`X-Title: DataOps-Harness`), subject to daily free request limits |
 | `openrouter_free_router` | `openai_chat` | `openrouter/free` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | OpenRouter automatic free-model router, subject to daily free request limits |
 | `opencode_free` | `openai_chat` | `deepseek-v4.1-flash-free` | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` | Free tier via OpenCode Zen, subject to free usage quota limits |
+| `opencode_go` | `openai_chat` | `deepseek-v4.1-flash` | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` | OpenCode Go subscription endpoint (`User-Agent` and per-adapter-instance `x-opencode-session` headers, retained across HiTL rejection in ablation runs) |
 
 Run a live free-tier evaluation with `gemini_free` after exporting `GEMINI_API_KEY`:
 
