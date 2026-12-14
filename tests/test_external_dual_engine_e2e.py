@@ -93,6 +93,61 @@ def _cli_env(
     return env
 
 
+def _assert_pr_promotion_clean(
+    approve_out: dict[str, Any],
+    *,
+    tmp_path: Path,
+    env: dict[str, str],
+    repo: Path,
+    bare: Path,
+    runs_dir: Path,
+    run_id: str,
+    incident_id: str,
+    head_before: str,
+    sql_path: Path,
+    sql_before: str,
+    rel_sql_path: str,
+    gh_state_path: Path,
+    expected_pr_url: str,
+) -> None:
+    """Assert GitHub PR promotion stayed off local prod and left clean worktrees."""
+    branch_name = f"dataops-harness/{incident_id}"
+    assert approve_out["status"] == "RESOLVED"
+    assert approve_out["promotion_mode"] == "github_pr"
+    assert approve_out["pr_action"] == "created"
+    assert approve_out["pr_number"] == 1
+    assert approve_out["branch_name"] == branch_name
+    assert approve_out["pr_url"] == expected_pr_url
+
+    final_status = _cli_json(
+        ["status", run_id, "--runs-dir", str(runs_dir)],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert final_status["status"] == "RESOLVED"
+
+    assert _git(repo, "rev-parse", "HEAD") == head_before
+    assert sql_path.read_text(encoding="utf-8") == sql_before
+
+    pushed_sql = _git(bare, "show", f"refs/heads/{branch_name}:{rel_sql_path}")
+    assert "* 2.0" not in pushed_sql
+    assert "ROUND(SUM(amount_usd), 2)" in pushed_sql
+
+    gh_state = json.loads(gh_state_path.read_text(encoding="utf-8"))
+    assert len(gh_state["prs"]) == 1
+    assert gh_state["prs"][0]["headRefName"] == branch_name
+    assert f"<!-- dataops-harness:incident={incident_id} -->" in gh_state["prs"][0]["body"]
+
+    assert not (runs_dir / run_id / "worktree").exists()
+    assert not (runs_dir / run_id / ".promo_worktree").exists()
+
+    spans = JsonlTraceExporter(runs_dir, run_id).read_spans()
+    assert len({s.trace_id for s in spans}) == 1
+    names = {s.name for s in spans}
+    assert {"dataops.run", "dataops.hitl.reject", "dataops.hitl.promote"}.issubset(names)
+    assert len([s for s in spans if s.name == "dataops.run"]) == 2
+
+
 def _dbt(dbt_exe: str, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [dbt_exe, "--no-version-check", *args, "--profiles-dir", str(cwd)],
@@ -524,42 +579,23 @@ def test_external_dbt_duckdb_fix_closed_loop_reject_and_bare_remote_pr_e2e(
         cwd=tmp_path,
         env=env,
     )
-    branch_name = f"dataops-harness/{incident_id}"
-    assert approve_out["status"] == "RESOLVED"
-    assert approve_out["promotion_mode"] == "github_pr"
-    assert approve_out["pr_action"] == "created"
-    assert approve_out["pr_number"] == 1
-    assert approve_out["branch_name"] == branch_name
-    assert approve_out["pr_url"] == "https://github.com/acme/ext-duck-shop/pull/1"
-
-    final_status = _cli_json(
-        ["status", run_id, "--runs-dir", str(runs_dir)],
-        cwd=tmp_path,
+    _assert_pr_promotion_clean(
+        approve_out,
+        tmp_path=tmp_path,
         env=env,
+        repo=repo,
+        bare=bare,
+        runs_dir=runs_dir,
+        run_id=run_id,
+        incident_id=incident_id,
+        head_before=head_before,
+        sql_path=sql_path,
+        sql_before=sql_before,
+        rel_sql_path="models/marts/fct_sales.sql",
+        gh_state_path=gh_state_path,
+        expected_pr_url="https://github.com/acme/ext-duck-shop/pull/1",
     )
-    assert final_status["status"] == "RESOLVED"
-
-    # Production checkout, SQL file, and lakehouse database remain untouched.
-    assert _git(repo, "rev-parse", "HEAD") == head_before
-    assert sql_path.read_text(encoding="utf-8") == sql_before
     assert abs(_duckdb_total_usd(db_path) - 300.0) <= 0.01
-
-    pushed_sql = _git(bare, "show", f"refs/heads/{branch_name}:models/marts/fct_sales.sql")
-    assert "* 2.0" not in pushed_sql
-    assert "ROUND(SUM(amount_usd), 2)" in pushed_sql
-
-    gh_state = json.loads(gh_state_path.read_text(encoding="utf-8"))
-    assert len(gh_state["prs"]) == 1
-    assert gh_state["prs"][0]["headRefName"] == branch_name
-    assert f"<!-- dataops-harness:incident={incident_id} -->" in gh_state["prs"][0]["body"]
-
-    assert not (runs_dir / run_id / "worktree").exists()
-    assert not (runs_dir / run_id / ".promo_worktree").exists()
-
-    final_spans = JsonlTraceExporter(runs_dir, run_id).read_spans()
-    assert len({s.trace_id for s in final_spans}) == 1
-    names = {s.name for s in final_spans}
-    assert {"dataops.run", "dataops.hitl.reject", "dataops.hitl.promote"}.issubset(names)
 
 
 _PG_RAW_ORDERS = (
@@ -1144,36 +1180,21 @@ def test_external_dbt_postgres_cli_run_fix_reject_and_mocked_pr_e2e(
         cwd=tmp_path,
         env=env,
     )
-    branch_name = f"dataops-harness/{incident_id}"
-    assert approve_out["status"] == "RESOLVED"
-    assert approve_out["promotion_mode"] == "github_pr"
-    assert approve_out["pr_action"] == "created"
-    assert approve_out["pr_number"] == 1
-    assert approve_out["branch_name"] == branch_name
-    assert approve_out["pr_url"] == "https://github.com/acme/ext-pg-shop/pull/1"
-
+    _assert_pr_promotion_clean(
+        approve_out,
+        tmp_path=tmp_path,
+        env=env,
+        repo=repo,
+        bare=bare,
+        runs_dir=runs_dir,
+        run_id=run_id,
+        incident_id=incident_id,
+        head_before=head_before,
+        sql_path=sql_path,
+        sql_before=sql_before,
+        rel_sql_path="models/marts/mart_daily_revenue.sql",
+        gh_state_path=gh_state_path,
+        expected_pr_url="https://github.com/acme/ext-pg-shop/pull/1",
+    )
     assert _pg_shadow_schemas(dsn) == set()
     assert _pg_mart_totals(dsn) == {"2026-01-01": "300.00", "2026-01-02": "200.00"}
-    assert _git(repo, "rev-parse", "HEAD") == head_before
-    assert sql_path.read_text(encoding="utf-8") == sql_before
-
-    pushed_sql = _git(
-        bare,
-        "show",
-        f"refs/heads/{branch_name}:models/marts/mart_daily_revenue.sql",
-    )
-    assert "* 2.0" not in pushed_sql
-    assert "ROUND(SUM(amount_usd), 2)" in pushed_sql
-
-    gh_state = json.loads(gh_state_path.read_text(encoding="utf-8"))
-    assert len(gh_state["prs"]) == 1
-    assert gh_state["prs"][0]["headRefName"] == branch_name
-
-    assert not (runs_dir / run_id / "worktree").exists()
-    assert not (runs_dir / run_id / ".promo_worktree").exists()
-
-    spans = JsonlTraceExporter(runs_dir, run_id).read_spans()
-    assert len({s.trace_id for s in spans}) == 1
-    names = {s.name for s in spans}
-    assert {"dataops.run", "dataops.hitl.reject", "dataops.hitl.promote"}.issubset(names)
-    assert len([s for s in spans if s.name == "dataops.run"]) == 2

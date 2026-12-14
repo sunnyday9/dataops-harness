@@ -162,7 +162,7 @@ def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
 
 
 def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) -> None:
-    """Run verify-dataops-harness end-to-end and prove all 5 proof artifacts survive teardown."""
+    """Run verify-dataops-harness end-to-end and prove all 6 proof artifacts survive teardown."""
     proof_dir = tmp_path / "durable_proof"
     script = SKILLS_ROOT / "verify-dataops-harness" / "scripts" / "run_verification.py"
     proc = subprocess.run(
@@ -183,6 +183,7 @@ def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) ->
         "cli_lifecycle.json",
         "formal_check.json",
         "ablation_report.md",
+        "external_e2e.json",
         "verification_summary.md",
     ):
         p = proof_dir / artifact
@@ -191,3 +192,17 @@ def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) ->
     cli_data = json.loads((proof_dir / "cli_lifecycle.json").read_text(encoding="utf-8"))
     assert cli_data["final_status"]["status"] == "RESOLVED"
     assert abs(cli_data["promoted_gmv_total"] - cli_data["baseline_gmv_total"]) <= 0.01
+
+    ext_data = json.loads((proof_dir / "external_e2e.json").read_text(encoding="utf-8"))
+    assert ext_data["passed"] is True
+    assert ext_data["duckdb"]["passed"] is True
+    assert ext_data["duckdb"]["after_approve"]["pr_action"] == "created"
+    if sys.platform != "win32":
+        try:
+            import pgserver as _pgserver  # type: ignore[import-not-found]
+        except ImportError:
+            _pgserver = None
+        if _pgserver is not None:
+            assert ext_data["postgres"]["passed"] is True
+            assert ext_data["postgres"]["after_approve"]["pr_action"] == "created"
+            assert ext_data["postgres"]["leaked_shadow_schemas"] == 0

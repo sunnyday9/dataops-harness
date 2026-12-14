@@ -114,13 +114,13 @@ def _ext_git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _ext_cli(
+def _run_cli(
     args: list[str],
     *,
-    cwd: Path,
+    cwd: Path = REPO_ROOT,
     env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+) -> dict[str, Any]:
+    proc = subprocess.run(
         [sys.executable, "-m", "src.cli", *args],
         cwd=str(cwd),
         env=env,
@@ -128,18 +128,9 @@ def _ext_cli(
         text=True,
         check=False,
     )
-
-
-def _ext_cli_json(
-    args: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    proc = _ext_cli(args, cwd=cwd, env=env)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"External CLI command failed ({proc.returncode}): {' '.join(args)}\n"
+            f"CLI command failed ({proc.returncode}): {' '.join(args)}\n"
             f"stdout={proc.stdout}\nstderr={proc.stderr}"
         )
     return json.loads(proc.stdout)
@@ -409,6 +400,53 @@ def _ext_duck_rca(incident_id: str, summary: str) -> str:
     )
 
 
+def _verify_pr_promotion_clean(
+    label: str,
+    approve_out: dict[str, Any],
+    *,
+    incident_id: str,
+    repo: Path,
+    bare: Path,
+    runs_dir: Path,
+    run_id: str,
+    head_before: str,
+    sql_path: Path,
+    sql_before: str,
+    rel_sql_path: str,
+    gh_state_path: Path,
+    expected_sql_snippet: str | None = None,
+) -> tuple[str, int]:
+    """Assert GitHub PR promotion updated only the remote branch and cleaned worktrees."""
+    branch_name = f"dataops-harness/{incident_id}"
+    if approve_out["status"] != "RESOLVED" or approve_out["promotion_mode"] != "github_pr":
+        raise RuntimeError(f"{label} promotion failed: {approve_out}")
+    if approve_out["pr_action"] != "created" or approve_out["pr_number"] != 1:
+        raise RuntimeError(f"{label} mocked PR was not created: {approve_out}")
+    if _ext_git(repo, "rev-parse", "HEAD") != head_before:
+        raise RuntimeError(f"{label} production git HEAD changed during PR promotion")
+    if sql_path.read_text(encoding="utf-8") != sql_before:
+        raise RuntimeError(f"{label} production SQL changed during PR promotion")
+    pushed_sql = _ext_git(bare, "show", f"refs/heads/{branch_name}:{rel_sql_path}")
+    if "* 2.0" in pushed_sql or (
+        expected_sql_snippet is not None and expected_sql_snippet not in pushed_sql
+    ):
+        raise RuntimeError(f"{label} remote branch does not contain the fixed SQL")
+    if (runs_dir / run_id / "worktree").exists() or (
+        runs_dir / run_id / ".promo_worktree"
+    ).exists():
+        raise RuntimeError(f"{label} promotion left worktrees behind")
+    gh_state = json.loads(gh_state_path.read_text(encoding="utf-8"))
+    if len(gh_state["prs"]) != 1 or gh_state["prs"][0]["headRefName"] != branch_name:
+        raise RuntimeError(f"{label} mocked gh did not receive the PR: {gh_state}")
+    trace_ids = {
+        span.trace_id
+        for span in JsonlTraceExporter(runs_dir, run_id).read_spans()
+    }
+    if len(trace_ids) != 1:
+        raise RuntimeError(f"{label} spans lost trace continuity: {trace_ids}")
+    return branch_name, len(trace_ids)
+
+
 def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
     """Drive real CLI run/status/reject/approve on an external dbt-duckdb repo."""
     root = isolated_root / "external_duckdb"
@@ -463,7 +501,7 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
     env = os.environ.copy()
     env["PATH"] = f"{gh_bin.parent}{os.pathsep}{env.get('PATH', '')}"
 
-    run_out = _ext_cli_json(
+    run_out = _run_cli(
         [
             "run",
             "--workspace",
@@ -492,13 +530,13 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
     if abs(_ext_duckdb_total(db_path) - 300.0) > 0.01:
         raise RuntimeError("External DuckDB production lakehouse changed before approval")
 
-    status_out = _ext_cli_json(
+    status_out = _run_cli(
         ["status", run_id, "--runs-dir", str(runs_dir)], cwd=root, env=env
     )
     if status_out["status"] != "AWAITING_APPROVAL":
         raise RuntimeError(f"External DuckDB status mismatch: {status_out}")
 
-    reject_out = _ext_cli_json(
+    reject_out = _run_cli(
         [
             "resume",
             run_id,
@@ -514,38 +552,27 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
     if reject_out["rejection_count"] != 1 or reject_out["max_turns"] != 28:
         raise RuntimeError(f"External DuckDB reject did not extend turns: {reject_out}")
 
-    approve_out = _ext_cli_json(
+    approve_out = _run_cli(
         ["resume", run_id, "--runs-dir", str(runs_dir), "--approve"],
         cwd=root,
         env=env,
     )
-    branch_name = f"dataops-harness/{run_out['incident_id']}"
-    if approve_out["status"] != "RESOLVED" or approve_out["promotion_mode"] != "github_pr":
-        raise RuntimeError(f"External DuckDB promotion failed: {approve_out}")
-    if approve_out["pr_action"] != "created" or approve_out["pr_number"] != 1:
-        raise RuntimeError(f"External DuckDB mocked PR was not created: {approve_out}")
-
-    if _ext_git(repo, "rev-parse", "HEAD") != head_before:
-        raise RuntimeError("External DuckDB production git HEAD changed during PR promotion")
-    if sql_path.read_text(encoding="utf-8") != sql_before:
-        raise RuntimeError("External DuckDB production SQL changed during PR promotion")
     if abs(_ext_duckdb_total(db_path) - 300.0) > 0.01:
         raise RuntimeError("External DuckDB production lakehouse changed during PR promotion")
-    if "* 2.0" in _ext_git(bare, "show", f"refs/heads/{branch_name}:models/marts/fct_sales.sql"):
-        raise RuntimeError("External DuckDB remote branch does not contain the fixed SQL")
-    if (runs_dir / run_id / "worktree").exists() or (
-        runs_dir / run_id / ".promo_worktree"
-    ).exists():
-        raise RuntimeError("External DuckDB promotion left worktrees behind")
-    gh_state = json.loads(gh_state_path.read_text(encoding="utf-8"))
-    if len(gh_state["prs"]) != 1 or gh_state["prs"][0]["headRefName"] != branch_name:
-        raise RuntimeError(f"External DuckDB mocked gh did not receive the PR: {gh_state}")
-    trace_ids = {
-        span.trace_id
-        for span in JsonlTraceExporter(runs_dir, run_id).read_spans()
-    }
-    if len(trace_ids) != 1:
-        raise RuntimeError(f"External DuckDB spans lost trace continuity: {trace_ids}")
+    branch_name, trace_id_count = _verify_pr_promotion_clean(
+        "External DuckDB",
+        approve_out,
+        incident_id=run_out["incident_id"],
+        repo=repo,
+        bare=bare,
+        runs_dir=runs_dir,
+        run_id=run_id,
+        head_before=head_before,
+        sql_path=sql_path,
+        sql_before=sql_before,
+        rel_sql_path="models/marts/fct_sales.sql",
+        gh_state_path=gh_state_path,
+    )
 
     return {
         "passed": True,
@@ -569,7 +596,7 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
         "prod_sql_unchanged": True,
         "prod_duckdb_total_usd": 300.0,
         "worktrees_cleaned": True,
-        "trace_id_count": len(trace_ids),
+        "trace_id_count": trace_id_count,
     }
 
 
@@ -651,22 +678,6 @@ def _clone_isolated_workspace(source_ws: Path, target_ws: Path) -> Path:
         capture_output=True,
     )
     return target_ws
-
-
-def _run_cli(args: list[str]) -> dict[str, Any]:
-    proc = subprocess.run(
-        [sys.executable, "-m", "src.cli", *args],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"CLI command failed ({proc.returncode}): {' '.join(args)}\n"
-            f"stdout={proc.stdout}\nstderr={proc.stderr}"
-        )
-    return json.loads(proc.stdout)
 
 
 def drive_cli_lifecycle(isolated_root: Path) -> dict[str, Any]:
@@ -1063,7 +1074,7 @@ def drive_external_postgres_e2e(
                 },
             ],
         )
-        diag_out = _ext_cli_json(
+        diag_out = _run_cli(
             [
                 "run",
                 "--workspace",
@@ -1147,7 +1158,7 @@ def drive_external_postgres_e2e(
         gh_bin, gh_state_path = _ext_install_fake_gh(root)
         env["PATH"] = f"{gh_bin.parent}{os.pathsep}{env.get('PATH', '')}"
 
-        fix_out = _ext_cli_json(
+        fix_out = _run_cli(
             [
                 "run",
                 "--workspace",
@@ -1182,13 +1193,13 @@ def drive_external_postgres_e2e(
         if _ext_pg_mart_totals(dsn) != prod_totals:
             raise RuntimeError("PostgreSQL fix run mutated production mart_daily_revenue")
 
-        status_out = _ext_cli_json(
+        status_out = _run_cli(
             ["status", fix_run_id, "--runs-dir", str(runs_dir)], cwd=root, env=env
         )
         if status_out["status"] != "AWAITING_APPROVAL":
             raise RuntimeError(f"External PostgreSQL status mismatch: {status_out}")
 
-        reject_out = _ext_cli_json(
+        reject_out = _run_cli(
             [
                 "resume",
                 fix_run_id,
@@ -1206,44 +1217,30 @@ def drive_external_postgres_e2e(
         if _ext_pg_shadow_schemas(dsn):
             raise RuntimeError("PostgreSQL closed-loop re-verify leaked shadow schemas")
 
-        approve_out = _ext_cli_json(
+        approve_out = _run_cli(
             ["resume", fix_run_id, "--runs-dir", str(runs_dir), "--approve"],
             cwd=root,
             env=env,
         )
-        branch_name = f"dataops-harness/{fix_out['incident_id']}"
-        if approve_out["status"] != "RESOLVED" or approve_out["promotion_mode"] != "github_pr":
-            raise RuntimeError(f"External PostgreSQL promotion failed: {approve_out}")
-        if approve_out["pr_action"] != "created" or approve_out["pr_number"] != 1:
-            raise RuntimeError(f"External PostgreSQL mocked PR was not created: {approve_out}")
         if _ext_pg_shadow_schemas(dsn):
             raise RuntimeError("PostgreSQL promotion leaked shadow schemas")
         if _ext_pg_mart_totals(dsn) != prod_totals:
             raise RuntimeError("PostgreSQL promotion mutated production mart_daily_revenue")
-        if _ext_git(repo, "rev-parse", "HEAD") != head_before:
-            raise RuntimeError("PostgreSQL production git HEAD changed during PR promotion")
-        if sql_path.read_text(encoding="utf-8") != sql_before:
-            raise RuntimeError("PostgreSQL production SQL changed during PR promotion")
-        pushed_sql = _ext_git(
-            bare,
-            "show",
-            f"refs/heads/{branch_name}:models/marts/mart_daily_revenue.sql",
+        branch_name, trace_id_count = _verify_pr_promotion_clean(
+            "External PostgreSQL",
+            approve_out,
+            incident_id=fix_out["incident_id"],
+            repo=repo,
+            bare=bare,
+            runs_dir=runs_dir,
+            run_id=fix_run_id,
+            head_before=head_before,
+            sql_path=sql_path,
+            sql_before=sql_before,
+            rel_sql_path="models/marts/mart_daily_revenue.sql",
+            gh_state_path=gh_state_path,
+            expected_sql_snippet="ROUND(SUM(amount_usd), 2)",
         )
-        if "* 2.0" in pushed_sql or "ROUND(SUM(amount_usd), 2)" not in pushed_sql:
-            raise RuntimeError("PostgreSQL remote branch does not contain the fixed SQL")
-        if (runs_dir / fix_run_id / "worktree").exists() or (
-            runs_dir / fix_run_id / ".promo_worktree"
-        ).exists():
-            raise RuntimeError("PostgreSQL promotion left worktrees behind")
-        gh_state = json.loads(gh_state_path.read_text(encoding="utf-8"))
-        if len(gh_state["prs"]) != 1 or gh_state["prs"][0]["headRefName"] != branch_name:
-            raise RuntimeError(f"PostgreSQL mocked gh did not receive the PR: {gh_state}")
-        trace_ids = {
-            span.trace_id
-            for span in JsonlTraceExporter(runs_dir, fix_run_id).read_spans()
-        }
-        if len(trace_ids) != 1:
-            raise RuntimeError(f"PostgreSQL spans lost trace continuity: {trace_ids}")
 
         return {
             "passed": True,
@@ -1277,7 +1274,7 @@ def drive_external_postgres_e2e(
             "prod_sql_unchanged": True,
             "leaked_shadow_schemas": 0,
             "worktrees_cleaned": True,
-            "trace_id_count": len(trace_ids),
+            "trace_id_count": trace_id_count,
         }
     finally:
         if server is not None:
