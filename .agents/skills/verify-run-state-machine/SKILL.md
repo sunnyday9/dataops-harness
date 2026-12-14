@@ -34,13 +34,15 @@ Current observed model-check totals: **220 reachable states**, **318 explored tr
 
 ## Run Verification
 
-Execute after editing state transitions, stop gates, promotion logic, or runner resume wiring:
+Execute after editing state transitions, stop gates, promotion logic, runner resume wiring, or `.agents/skills/verify-run-state-machine/`:
 
 ```bash
+uv run ruff check src benchmarks tests .agents/skills
 uv run python .agents/skills/verify-run-state-machine/scripts/check_run_state_machine.py
+uv run pytest tests/test_verification_skills.py -k "not verify_dataops_harness"
 ```
 
-Pass `--json-output <path>` to save the structured model-check and conformance proof artifact. Exit code `0` means:
+Pass `--json-output <path>` on `check_run_state_machine.py` to save the structured model-check and conformance proof artifact. Exit code `0` means:
 1. All 220 reachable states satisfy all 9 safety invariants (covering `RUNNING`, `AWAITING_APPROVAL`, `RESOLVED`, `DIAGNOSED`, `ABORTED_THRASH`, `ABORTED_BUDGET`, `FAILED_ERROR`, `CostOrWallClockBudgetAbort`, `HiTLApproveLocalRollback`, `HiTLApprovePRFailure`, and `HiTLReject`).
 2. Five seeded mutation negative controls fail with shortest-path counterexamples: `BuggyDirectPromote`, `BuggyApproveRollbackLeak`, `BuggyGitHubPRMutatesProd`, `BuggyRejectKeepsStaleGreenShadow`, and `BuggyUnboundedReject`.
 3. Live Python conformance suite confirms 8 end-to-end properties against real `CheckpointStore`, `HarnessLoop`, `ContextCompactorHook`, `AntiThrashHook`, `StopGateHook`, `PromotionService`, `assemble_run_runtime`, and `reconstruct_loop_for_resume`: `no_unapproved_promote_from_running` (including failed dbt, Spark+dbt rollback, and GitHub PR Promotion guards & prod-checkout isolation), `diagnosis_only_never_promotes` (including role mode ceiling clamping), `promotion_requires_green_shadow`, `bounded_rejections_and_turn_extension` (including HiTL pause clock exclusion and `is_rejection_extension`), `terminal_resolved_absorbing` (including concurrent `approve()` vs `reject()` mutual exclusion under `run_hitl_lock` and `HarnessLoop.resume()` terminal status guards across `RESOLVED`, `DIAGNOSED`, `ABORTED_THRASH`, `FAILED_ERROR`, and `ABORTED_BUDGET` without `extra_turns > 0`), `crash_resume_preserves_invariants` (including mid-tool-batch crash reconciliation), `closed_loop_reject_to_pr_promote` (external `dataops-harness.yaml` repo with `github_pr` + DuckDB shadow: reject via `reconstruct_loop_for_resume` grants exactly +8 turns with `extra_turns == 0`, refreshes the `ApprovalPacket`, then GitHub PR Promotion creates `dataops-harness/<incident>` on the bare remote while the local checkout stays byte-identical, all under one `trace_id`), and `anti_thrash_cumulative_strikes` (strike -> clean step -> strike via real `AntiThrashHook` proves strikes accumulate and trip `ABORTED_THRASH` on the second strike). Note: `ABORTED_BUDGET` intentionally permits out-of-band operator `resume(..., extra_turns > 0)`.
