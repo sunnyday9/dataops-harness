@@ -1,6 +1,6 @@
 # DataOps-Harness
 
-DataOps-Harness executes an autonomous troubleshooting loop across PySpark, Delta Lake, and dbt-duckdb data pipelines. It enforces SQL safety, role permissions, PII redaction, context compaction, anti-thrash circuit breaking, isolated shadow verification, and human approval before any patch modifies production storage.
+DataOps-Harness executes an autonomous troubleshooting loop against external repositories that run PySpark, Delta Lake, `dbt-duckdb`, and `dbt-postgres` pipelines. It enforces SQL safety, role permissions, PII redaction, context compaction, and anti-thrash circuit breaking, then isolates candidate patches in a pluggable `ShadowBackend` and delivers them through human-approved `Promotion` as a GitHub pull request.
 
 ## Architecture
 
@@ -11,9 +11,56 @@ A single generic loop runs all diagnosis and remediation work while deterministi
 - **Role and SQL guardrails.** [PolicyRbacHook](src/hooks/policy_rbac.py) enforces `de`, `da`, and `sre` rules from [policies configuration](configs/policies.yaml), while [SqlGuardHook](src/hooks/sql_guard.py) inspects SQLGlot ASTs to block DML or escape functions, enforce partition pruning, and cap result rows at 50.
 - **Run-scoped PII redaction.** [PiiRedactorHook](src/hooks/pii_redactor.py) scrubs sensitive values in SQL results and plain-text tool outputs with Run-scoped HMAC-SHA256 pseudonyms, preserving join cardinality while hiding plaintext across Runs.
 - **Alert convergence and budget control.** [AlertStormAggregator](src/core/aggregator.py) groups cascading downstream alerts into one root Incident by lowest common ancestor, [ContextCompactorHook](src/hooks/compactor.py) spills large outputs into workspace scratch storage and tracks active budgets excluding human review pauses, and [AntiThrashHook](src/hooks/anti_thrash.py) trips after repeated calls or error stagnation.
-- **Shadow Overlay verification and atomic promotion.** [RunWorktreeManager](src/core/worktree.py) isolates candidate patches in detached git worktrees, [StopGateHook](src/hooks/stop_gate.py) runs affected Spark jobs and dbt models through [ShadowOverlayVerifier](src/core/shadow_verifier.py), and [PromotionService](src/core/promotion.py) rolls back production git, DuckDB, and Silver Delta directories on post-commit verification failure.
+- **Shadow Overlay verification and Promotion.** [RunWorktreeManager](src/core/worktree.py) isolates candidate patches in detached git worktrees, [StopGateHook](src/hooks/stop_gate.py) runs affected Spark jobs and dbt models through [ShadowOverlayVerifier](src/core/shadow_verifier.py) against the `ShadowBackend` the Project Manifest declares, and [PromotionService](src/core/promotion.py) either replays the fix into a sandbox or pushes an incident branch and opens a GitHub pull request.
 
-Read [domain glossary](GLOSSARY.md) and the architectural decision records starting at [single-loop architecture](docs/adr/0001-single-loop-harness-over-workflow-graph.md), [dual-engine isolation](docs/adr/0002-subprocess-spark-and-duckdb-dual-engine.md), [stateless local checkpoints](docs/adr/0003-local-stateless-checkpoint-across-llm-apis.md), and [orthogonal tools with stop hooks](docs/adr/0004-six-orthogonal-tools-with-stop-hook-hitl.md) for rationale and constraints.
+Read [domain glossary](GLOSSARY.md) and the architectural decision records starting at [single-loop architecture](docs/adr/0001-single-loop-harness-over-workflow-graph.md), [dual-engine isolation](docs/adr/0002-subprocess-spark-and-duckdb-dual-engine.md), [stateless local checkpoints](docs/adr/0003-local-stateless-checkpoint-across-llm-apis.md), [orthogonal tools with stop hooks](docs/adr/0004-six-orthogonal-tools-with-stop-hook-hitl.md), [open protocols behind the six-tool boundary](docs/adr/0005-open-protocols-behind-six-tool-boundary.md), and [pluggable Shadow Backends with pull-request Promotion](docs/adr/0006-pluggable-shadow-backend-and-pr-promotion.md) for rationale and constraints.
+
+## External repository onboarding (`Project Manifest`)
+
+[ProjectManifest](src/core/project.py) loads `dataops-harness.yaml` or `dataops-harness.yml` from the target repository root. The manifest declares the metadata that OpenLineage events and dbt artifacts cannot supply, and every key is optional. Unknown keys fail validation because each model sets `extra="forbid"`.
+
+- Top level: `version`, `name`, `sql_dialect`, `dbt_project_dir`, `dbt_manifest_path`, `dbt_run_results_path`, `openlineage_paths`, `spark_jobs_dir`, `spark_lineage_path`, and `lakehouse_dir`.
+- `shadow`: `backend` (`duckdb`, `postgres`, `spark`, or `none`), `connection_env`, `duckdb_path`, and `schema_prefix`.
+- `promotion`: `strategy` (`auto`, `local_replay`, or `github_pr`), `remote`, `base_branch`, `branch_prefix`, `github_repo`, `draft`, `labels`, and `lock_timeout_seconds`.
+- `governance`: `default_resolution_mode`, `sql_dialect`, `pii_columns`, `partitioned_tables`, `mart_tables`, `max_limit`, `blocked_functions`, and `role_overrides`. A `role_overrides` entry is keyed by `de`, `da`, or `sre` and accepts `resolution_mode`, `allow_patch_paths`, `allow_read_spark_event_logs`, `sql_scope`, `allowed_tables`, and `sql_mode`.
+
+A minimal manifest for a `dbt-postgres` repository:
+
+```yaml
+version: 1
+name: billing
+sql_dialect: postgres
+dbt_project_dir: dbt
+shadow:
+  backend: postgres
+  connection_env: BILLING_PG_DSN
+promotion:
+  strategy: github_pr
+  github_repo: acme/billing
+governance:
+  default_resolution_mode: fix
+  pii_columns:
+    - tax_id
+  partitioned_tables:
+    fct_invoices:
+      - invoice_month
+```
+
+A repository without a manifest resolves to `default_resolution_mode: diagnosis_only`, so the Run reports a root cause and stops before any mutation. Pass `--allow-manifestless-fix` to `dataops-harness run` to permit Fix Mode without a manifest.
+
+## PostgreSQL integration (`dbt-postgres`)
+
+[PostgresAdapter](src/adapters/postgres_adapter.py) adds PostgreSQL as a storage engine, and [PostgresShadowBackend](src/adapters/postgres_adapter.py) provides the Shadow Backend for `dbt-postgres` repositories alongside the DuckDB backend. [SqlGuardHook](src/hooks/sql_guard.py) parses statements with `dialect="postgres"` when the resolved project dialect is PostgreSQL, and the adapter runs each query inside a `SET TRANSACTION READ ONLY` transaction, so the server rejects writes on that connection.
+
+[resolve_postgres_connection](src/adapters/postgres_adapter.py) resolves the DSN in this order:
+
+1. `shadow.connection_env` names an environment variable in `dataops-harness.yaml`.
+2. `DATAOPS_POSTGRES_URL` from the process environment.
+3. A `type: postgres` target in the repository `profiles.yml`, including its `env_var()` references.
+
+`PostgresShadowBackend` creates one `shadow_<run_id>` schema per Run, runs the affected dbt models inside it, diffs the shadow tables against the production schema, and drops the schema with `DROP SCHEMA IF EXISTS ... CASCADE` on teardown.
+
+Live PostgreSQL tests need `pgserver`. [pyproject.toml](pyproject.toml) declares it in the `dev` dependency group only on POSIX (`pgserver>=0.1.0; sys_platform != 'win32'`), so `uv sync` installs it in Linux or WSL and the tests skip on Windows.
 
 ## Quickstart
 
@@ -51,45 +98,69 @@ Install Python 3.11 or Python 3.12, OpenJDK 17, Git, and `uv`.
 	uv run pytest tests/test_harness_core.py tests/test_governance_hooks.py tests/test_shadow_and_hitl.py -v
 	```
 
-## Human-in-the-loop CLI workflow
+## CLI workflow
 
-When a Fix Mode Run passes [DefaultIntegrityOracle](src/core/shadow_verifier.py) and shadow execution, [StopGateHook](src/hooks/stop_gate.py) writes an approval packet and pauses the Run in `AWAITING_APPROVAL`. Operators review and finish the Run through [the CLI module](src/cli.py).
+The `dataops-harness` console script and `python -m src.cli` expose the same subcommands from [the CLI module](src/cli.py). Examples use `uv run dataops-harness`, and `uv run python -m src.cli` accepts the same arguments.
 
-1. Inspect the paused Run checkpoint before approving or rejecting.
+1. Start a Run. `run` discovers project metadata, ingests alerts, and executes the loop.
 
 	```bash
-	uv run python -m src.cli status <run_id> --runs-dir runs
+	uv run dataops-harness run \
+		--workspace /path/to/repo \
+		--runs-dir runs \
+		--role da \
+		--mode fix \
+		--alert "dbt run failed: fct_daily_gmv" \
+		--openlineage openlineage/events.jsonl \
+		--dbt-run-results dbt/target/run_results.json \
+		--dbt-manifest dbt/target/manifest.json
+	```
+
+	- `--workspace` sets the repository root and defaults to `.`.
+	- `--runs-dir` sets the checkpoint root and defaults to `runs`.
+	- `--role` accepts `de`, `da`, or `sre`.
+	- `--mode` accepts `fix` or `diagnosis_only` and overrides the manifest default.
+	- `--alert` accepts failure text or a path to an OpenLineage or dbt JSON file, and repeats.
+	- `--openlineage`, `--dbt-run-results`, and `--dbt-manifest` add artifact paths.
+	- `--provider` selects an entry from [models configuration](configs/models.yaml).
+	- `--replay-script` replays a deterministic tool script.
+	- `--allow-manifestless-fix` permits Fix Mode in a repository without a `Project Manifest`.
+
+2. When a Fix Mode Run passes [DefaultIntegrityOracle](src/core/shadow_verifier.py) and shadow execution, [StopGateHook](src/hooks/stop_gate.py) writes an approval packet and pauses the Run in `AWAITING_APPROVAL`. Inspect the paused Run checkpoint before approving or rejecting.
+
+	```bash
+	uv run dataops-harness status <run_id> --runs-dir runs
 	```
 
 	The command prints JSON showing `"status": "AWAITING_APPROVAL"`, `"rejection_count"`, `"patched_files"`, and `"has_approval_packet": true`.
 
-2. Reject a candidate patch to return feedback to the model and grant 8 extra turns, up to `max_rejections: 2` in [policies configuration](configs/policies.yaml).
+3. Reject a candidate patch to return feedback to the model and grant 8 extra turns, up to `max_rejections: 2` in [policies configuration](configs/policies.yaml). Unless `--no-execute` is set, `resume --reject` rebuilds the loop from `runs/<run_id>/runtime.json`, reuses the Run's stored `trace_id` so `get_or_create_trace_id` appends new spans to `runs/<run_id>/traces.jsonl`, records `replay_offset_base` when the replay script changes, and re-verifies the next patch in the Shadow Overlay.
 
 	```bash
-	uv run python -m src.cli resume <run_id> \
+	uv run dataops-harness resume <run_id> \
 		--workspace workspace \
 		--runs-dir runs \
 		--reject \
 		--reason "Confirm dim_user_ltv conservation alongside fct_daily_gmv."
 	```
 
-3. Approve a verified candidate patch to apply it to production sandbox git, replay affected Spark and dbt assets, and transition the Run to `RESOLVED`.
+4. Approve a verified candidate patch. With `promotion.strategy: github_pr`, or with `auto` when the remote resolves to GitHub, [PromotionService](src/core/promotion.py) commits the patch in an ephemeral `runs/<run_id>/.promo_worktree`, pushes `dataops-harness/<incident_id>` to the configured remote, and creates or updates the pull request through an authenticated `gh` CLI. The local production checkout stays unchanged, and the Run transitions to `RESOLVED`. `local_replay` applies the patch to a sandbox instead and remains the default when no GitHub remote resolves.
 
 	```bash
-	uv run python -m src.cli resume <run_id> \
+	uv run dataops-harness resume <run_id> \
 		--workspace workspace \
 		--runs-dir runs \
 		--approve
 	```
 
-4. Run the isolated end-to-end verifier to exercise toolchain doctor checks, CLI rejection and promotion lifecycle, formal checks, and ablation execution inside `/tmp` without altering the repository `workspace/`.
+5. Run the isolated end-to-end verifier to exercise toolchain doctor checks, CLI rejection and promotion lifecycle, formal checks, ablation execution, and the dual-engine external repository E2E test inside `/tmp` without altering the repository `workspace/`.
 
 	```bash
 	uv run python .agents/skills/verify-dataops-harness/scripts/run_verification.py \
 		--proof-dir /tmp/dataops-verify-proof
 	```
 
-	On the current codebase, `doctor.json` reports `passed: true` with `baseline_mart_order_count` equal to `5116`. In `cli_lifecycle.json`, `--reject` updates `max_turns` from `20` to `28`, and `--approve` validates exact mart conservation with both `baseline_gmv_total` and `promoted_gmv_total` equal to `734033.52`. See [end-to-end verification skill](.agents/skills/verify-dataops-harness/SKILL.md) for all proof artifacts.
+	On the current codebase, `doctor.json` reports `passed: true` with `baseline_mart_order_count` equal to `5116`. In `cli_lifecycle.json`, `--reject` updates `max_turns` from `20` to `28`, and `--approve` validates exact mart conservation with both `baseline_gmv_total` and `promoted_gmv_total` equal to `734033.52`. The verifier writes 6 durable proof artifacts: `doctor.json`, `cli_lifecycle.json`, `formal_check.json`, `ablation_report.md`, `external_e2e.json`, and `verification_summary.md`. See [end-to-end verification skill](.agents/skills/verify-dataops-harness/SKILL.md) for details.
 
 ## Formal state-machine verification
 
@@ -101,9 +172,9 @@ uv run python .agents/skills/verify-run-state-machine/scripts/check_run_state_ma
 
 Running this command exits with code `0` and verifies these guarantees:
 
-- **Exhaustive BFS exploration.** Explores 110 reachable states and 159 transitions up to depth 9 with zero violations across `NoUnapprovedProdMutation`, `PromotionRequiresGreenShadow`, `AwaitingApprovalRequiresGreenShadow`, `DiagnosisOnlyNeverPromotes`, `BoundedRejections`, `TurnBudgetBounded`, and `TerminalStatesAbsorbing`.
-- **Mutation negative controls.** Confirms injected faults (`BuggyDirectPromote` and `BuggyApproveRollbackLeak`) fail immediately with counterexample traces.
-- **Live Python conformance.** Exercises real [CheckpointStore](src/core/context.py), [HarnessLoop](src/core/loop.py), [ContextCompactorHook](src/hooks/compactor.py), [StopGateHook](src/hooks/stop_gate.py), and [PromotionService](src/core/promotion.py) implementations across all 6 conformance checks, including Spark and dbt failed-promotion rollback and `FAILED_ERROR` resume blocking.
+- **Exhaustive BFS exploration.** Explores 220 reachable states and 318 transitions up to depth 9 with zero violations across the `TypeOK`, `NoUnapprovedProdMutation`, `GitHubPRNeverMutatesLocalProd`, `PromotionRequiresGreenShadow`, `AwaitingApprovalRequiresGreenShadow`, `RejectionRequiresReverification`, `DiagnosisOnlyNeverPromotes`, `BoundedRejections`, and `TurnBudgetBounded` invariants.
+- **Mutation negative controls.** Confirms five injected faults (`BuggyDirectPromote`, `BuggyApproveRollbackLeak`, `BuggyGitHubPRMutatesProd`, `BuggyRejectKeepsStaleGreenShadow`, and `BuggyUnboundedReject`) fail immediately with counterexample traces.
+- **Live Python conformance.** Exercises real [CheckpointStore](src/core/context.py), [HarnessLoop](src/core/loop.py), [ContextCompactorHook](src/hooks/compactor.py), [StopGateHook](src/hooks/stop_gate.py), and [PromotionService](src/core/promotion.py) implementations across all 7 conformance checks, including `closed_loop_reject_to_pr_promote`, Spark and dbt failed-promotion rollback, and `FAILED_ERROR` resume blocking.
 
 See [formal verification skill guide](.agents/skills/verify-run-state-machine/SKILL.md) whenever modifying Run lifecycle code.
 
@@ -202,4 +273,4 @@ uv run python -m benchmarks.ablation_runner \
 - [`skills/`](skills/) holds read-only operational playbooks ([global playbook](skills/GLOBAL_PLAYBOOK.md), [Spark troubleshooting](skills/spark_troubleshooting.md), [dbt troubleshooting](skills/dbt_troubleshooting.md)).
 - [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
 - [`.agents/skills/`](.agents/skills/) holds runnable verification and formal state-machine checking skills.
-- [`tests/`](tests/) contains 13 pytest modules covering core runtime, governance hooks, shadow isolation, fault scenarios, verification skills, and security hardening.
+- [`tests/`](tests/) contains 25 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, fault scenarios, verification skills, and security hardening. `find tests -maxdepth 1 -name 'test_*.py' | wc -l` prints `25`.
