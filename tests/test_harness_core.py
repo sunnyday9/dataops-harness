@@ -242,7 +242,7 @@ def test_model_config_loads_all_four_providers() -> None:
     assert go_cfg.model == "deepseek-v4.1-flash"
     assert go_cfg.base_url == "https://opencode.ai/inference/go/openai/v1"
     assert go_cfg.session_header == "x-opencode-session"
-    assert go_cfg.extra_headers == {"User-Agent": "dataops-harness/0.1.0"}
+    assert go_cfg.extra_headers == {"User-Agent": "dataops-harness"}
     assert go_cfg.pricing_per_1m_tokens.input == pytest.approx(0.15)
     assert go_cfg.pricing_per_1m_tokens.cached_input == pytest.approx(0.003)
     assert go_cfg.pricing_per_1m_tokens.output == pytest.approx(0.60)
@@ -357,8 +357,8 @@ def test_opencode_go_adapter_emits_per_instance_session_header_across_turns(
     assert isinstance(headers_a2, dict)
     assert isinstance(headers_b, dict)
     assert headers_a1 == headers_a2
-    assert headers_a1["User-Agent"] == "dataops-harness/0.1.0"
-    assert headers_b["User-Agent"] == "dataops-harness/0.1.0"
+    assert headers_a1["User-Agent"] == "dataops-harness"
+    assert headers_b["User-Agent"] == "dataops-harness"
 
     session_a = headers_a1["x-opencode-session"]
     session_b = headers_b["x-opencode-session"]
@@ -366,7 +366,7 @@ def test_opencode_go_adapter_emits_per_instance_session_header_across_turns(
     assert str(uuid.UUID(session_a)) == session_a
     assert str(uuid.UUID(session_b)) == session_b
     assert session_a != session_b
-    assert adapter_a.config.extra_headers == {"User-Agent": "dataops-harness/0.1.0"}
+    assert adapter_a.config.extra_headers == {"User-Agent": "dataops-harness"}
 
 
 def test_session_header_respects_explicit_override_and_omits_empty_default_headers(
