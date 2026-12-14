@@ -120,7 +120,7 @@ providers:
     base_url: https://opencode.ai/inference/go/openai/v1
     base_url_env: OPENCODE_BASE_URL
     extra_headers:
-      User-Agent: dataops-harness/0.1.0
+      User-Agent: dataops-harness
     session_header: x-opencode-session
     max_tokens: 4096
     temperature: 0.0
