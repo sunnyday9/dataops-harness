@@ -57,7 +57,44 @@ jobs:
         run: uv run python .agents/skills/verify-run-state-machine/scripts/check_run_state_machine.py
 
       - name: Run pytest suite (excluding 14-scenario full ablation)
-        run: uv run pytest -v -k "not all_fourteen"
+        run: uv run pytest -v -k "not test_ablation_runner_zero_token_dry_run_all_fourteen_scenarios"
+
+  ablation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up OpenJDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Cache Spark/Delta Ivy artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.ivy2
+          key: ${{ runner.os }}-ivy2-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ivy2-
+
+      - name: Sync dependencies
+        run: uv sync --locked --python 3.12
+
+      - name: Seed benchmark workspace
+        run: uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000
 
       - name: Run 14-scenario ablation verification
-        run: uv run pytest tests/test_ablation_runner.py -k "all_fourteen" -v
+        run: uv run pytest tests/test_ablation_runner.py -k "test_ablation_runner_zero_token_dry_run_all_fourteen_scenarios" -v

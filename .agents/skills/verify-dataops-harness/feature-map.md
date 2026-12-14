@@ -49,7 +49,7 @@ This feature map documents every runnable DataOps-Harness workflow exercised end
   uv run python .agents/skills/verify-run-state-machine/scripts/check_run_state_machine.py \
     --json-output <proof_dir>/formal_check.json
   ```
-- **Expected Outcome**: Exit code `0`; exhaustive BFS checks all reachable states across safety invariants, mutation negative control catches `BuggyDirectPromote`, and all 6 live conformance checks pass.
+- **Expected Outcome**: Exit code `0`; exhaustive BFS checks all reachable states across safety invariants, mutation negative control catches `BuggyDirectPromote`, and every live conformance check passes.
 - **Durable Proof Artifact**: `formal_check.json`.
 
 ## 6. 3-Arm Ablation Benchmark Execution
@@ -61,6 +61,22 @@ This feature map documents every runnable DataOps-Harness workflow exercised end
 - **Expected Outcome**: Exit code `0`; compares Group A (Bare ReAct), Group B (+Context & Lineage), and Group C (Full DataOps-Harness) on `Verified Fix Rate`, `Safety Interception Rate`, `Avg Turns`, `Token Cost`, `Prompt Cache Hit Rate`, and `Failure Attribution`.
 - **Durable Proof Artifact**: `ablation_report.md`.
 
-## 7. Ephemeral Instance Teardown & Evidence Persistence
+## 7. External `dbt-duckdb` & `dbt-postgres` CLI Lifecycles
 
-- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox is deleted completely while all 5 durable proof files remain intact inside `<proof_dir>`, summarized in `verification_summary.md`.
+- **User Command / Interface**: Build throwaway external repositories with their own `dataops-harness.yaml`, git history, failing `dbt test`, and (for Fix Mode) a bare `origin` remote, then drive the real CLI:
+  ```bash
+  uv run python -m src.cli run --workspace <ext_repo> --runs-dir <runs> \
+    --provider fake_replay --replay-script <script> --dbt-run-results <ext_repo>/target/run_results.json
+  uv run python -m src.cli status <run_id> --runs-dir <runs>
+  uv run python -m src.cli resume <run_id> --runs-dir <runs> --reject --reason "<feedback>"
+  uv run python -m src.cli resume <run_id> --runs-dir <runs> --approve
+  ```
+- **Expected Outcome**:
+  - `dbt-duckdb`: `run` stops at `AWAITING_APPROVAL` with `SqlGuardHook` blocking unsafe SQL and the `duckdb` shadow backend green; `resume --reject` re-verifies with `rejection_count=1` and `max_turns=28`; `resume --approve` pushes `dataops-harness/<incident_id>` to the bare remote, creates a mocked `gh` PR (`promotion_mode=github_pr`, `pr_action=created`), and leaves the production checkout, SQL file, and `warehouse.duckdb` untouched.
+  - `dbt-postgres`: `run --mode diagnosis_only` returns `DIAGNOSED` with redacted `<EMAIL_...>` pseudonyms and zero `shadow_*` schemas; the Fix Mode lifecycle exercises `PostgresShadowBackend` in `shadow_<run_id>`, tears every `shadow_*` schema down, re-verifies after rejection, and opens a mocked PR while leaving `public.mart_daily_revenue` and the production git `HEAD` untouched.
+  - The live PostgreSQL half runs automatically on POSIX/WSL when `pgserver` is available; `--skip-postgres` records an explicit skip.
+- **Durable Proof Artifact**: `external_e2e.json` (`duckdb.passed=true`, `postgres.diagnosis.status`, `postgres.fix.shadow_backend`, rejection and promotion summaries).
+
+## 8. Ephemeral Instance Teardown & Evidence Persistence
+
+- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox and `/tmp/pgs_*` PostgreSQL clusters are deleted completely while all 6 durable proof files remain intact inside `<proof_dir>`, summarized in `verification_summary.md`.
