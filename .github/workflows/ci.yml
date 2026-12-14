@@ -18,12 +18,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository with full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up OpenJDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -37,7 +37,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Cache Spark/Delta Ivy artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2
           key: ${{ runner.os }}-ivy2-${{ hashFiles('pyproject.toml', 'uv.lock') }}
@@ -64,12 +64,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository with full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up OpenJDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -83,7 +83,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Cache Spark/Delta Ivy artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2
           key: ${{ runner.os }}-ivy2-${{ hashFiles('pyproject.toml', 'uv.lock') }}
