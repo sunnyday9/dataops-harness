@@ -10,6 +10,8 @@ Routes:
 - `GET /healthz`: liveness probe returning `{"status": "ok"}`.
 - `POST /approvals/{run_id}/decision`: apply a signed decision token supplied
   as a JSON body `{"token": "<signed-token>"}`.
+- `POST /feishu/events` and `POST /feishu/card`: verify Feishu request
+  signatures, answer URL challenges, and process card action callbacks.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -25,6 +28,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from src.adapters.feishu_approval import (
+    FeishuApprovalAdapter,
+    FeishuApprovalDispatcher,
+    FeishuCallbackAuditLog,
+    FeishuCardSender,
+    FeishuConfig,
+)
 from src.core.approval_decisions import apply_approval_decision
 from src.core.approval_tokens import ApprovalTokenError, verify_approval_token
 from src.core.promotion import PromotionService
@@ -81,6 +91,10 @@ class ApprovalDaemonApp:
         workspace: Path | None = None,
         policies_config: Path | None = None,
         service_resolver: Callable[[str], PromotionService] | None = None,
+        feishu_config: FeishuConfig | None = None,
+        feishu_sender: FeishuCardSender | None = None,
+        feishu_audit_log: FeishuCallbackAuditLog | None = None,
+        feishu_clock: Callable[[], float] | None = None,
     ) -> None:
         secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
         if not secret_bytes:
@@ -92,6 +106,33 @@ class ApprovalDaemonApp:
         self._service_resolver = service_resolver
         self._services: dict[str, PromotionService] = {}
         self._services_lock = threading.Lock()
+        self.feishu_config = feishu_config
+        self.feishu_audit_log: FeishuCallbackAuditLog | None = None
+        self.feishu_adapter: FeishuApprovalAdapter | None = None
+        self.feishu_dispatcher: FeishuApprovalDispatcher | None = None
+        if feishu_config is not None:
+            audit_log = (
+                feishu_audit_log
+                if feishu_audit_log is not None
+                else FeishuCallbackAuditLog(self.runs_dir)
+            )
+            clock = feishu_clock if feishu_clock is not None else time.time
+            self.feishu_audit_log = audit_log
+            self.feishu_adapter = FeishuApprovalAdapter(
+                config=feishu_config,
+                approval_secret=self.secret,
+                runs_dir=self.runs_dir,
+                resolve_service=self._service_for,
+                clock=clock,
+                audit_log=audit_log,
+            )
+            self.feishu_dispatcher = FeishuApprovalDispatcher(
+                config=feishu_config,
+                approval_secret=self.secret,
+                runs_dir=self.runs_dir,
+                sender=feishu_sender,
+                clock=clock,
+            )
 
     def _resolve_service(self, run_id: str) -> PromotionService:
         if self._service_resolver is not None:
@@ -131,7 +172,6 @@ class ApprovalDaemonApp:
         body: bytes,
     ) -> HttpResult:
         """Dispatch one HTTP request and return a JSON-ready response."""
-        del headers  # Reserved for Feishu signature headers in the adapter layer.
         path = urlsplit(raw_target).path
         upper_method = method.upper()
 
@@ -143,6 +183,26 @@ class ApprovalDaemonApp:
                     headers={"Allow": "GET"},
                 )
             return HttpResult(HTTPStatus.OK, {"status": "ok"})
+
+        if path in {"/feishu/events", "/feishu/card"}:
+            if upper_method != "POST":
+                return _error_result(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    "method not allowed",
+                    headers={"Allow": "POST"},
+                )
+            if self.feishu_adapter is None:
+                return _error_result(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "Feishu integration is not configured",
+                )
+            if len(body) > MAX_REQUEST_BODY_BYTES:
+                return _error_result(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    "request body too large",
+                )
+            result = self.feishu_adapter.handle(raw_target, headers, body)
+            return HttpResult(result.status, result.payload, result.headers)
 
         if path.startswith("/approvals/"):
             remainder = path[len("/approvals/") :]
@@ -158,6 +218,16 @@ class ApprovalDaemonApp:
                     return self._handle_decision(raw_run_id, body)
 
         return _error_result(HTTPStatus.NOT_FOUND, "not found")
+
+    def start_feishu_dispatcher(self) -> None:
+        """Start automatic Feishu approval-card dispatch when configured."""
+        if self.feishu_dispatcher is not None:
+            self.feishu_dispatcher.start()
+
+    def stop_feishu_dispatcher(self) -> None:
+        """Stop the background Feishu approval-card dispatcher when configured."""
+        if self.feishu_dispatcher is not None:
+            self.feishu_dispatcher.stop()
 
     def _handle_decision(self, raw_run_id: str, body: bytes) -> HttpResult:
         try:
@@ -327,10 +397,12 @@ def serve_approval_daemon(
         flush=True,
     )
     try:
+        app.start_feishu_dispatcher()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        app.stop_feishu_dispatcher()
         server.server_close()
 
 
