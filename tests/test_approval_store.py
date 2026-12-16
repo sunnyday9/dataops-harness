@@ -171,12 +171,12 @@ def test_concurrent_appends_from_multiple_threads_and_stores(tmp_path: Path) -> 
     run_id = "run-concurrent"
     worker_count = 8
     barrier = threading.Barrier(worker_count + 3)
-    duplicate = _record("nonce-dup", actor="dup-actor")
+    duplicate = _record("nonce-dup", run_id=run_id, actor="dup-actor")
 
     def append_distinct(index: int) -> ApprovalDecisionRecord:
         barrier.wait()
         store = FileApprovalStore(runs_dir, run_id)
-        record = _record(f"nonce-{index}", actor=f"actor-{index}")
+        record = _record(f"nonce-{index}", run_id=run_id, actor=f"actor-{index}")
         return store.record_decision(record)
 
     def append_duplicate() -> ApprovalDecisionRecord:
