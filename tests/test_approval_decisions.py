@@ -9,9 +9,11 @@ from pathlib import Path
 
 import pytest
 
+from src.cli import main as cli_main
 from src.core.approval_decisions import apply_approval_decision
 from src.core.approval_store import ApprovalDecisionRecord, FileApprovalStore
 from src.core.approval_tokens import (
+    APPROVAL_SECRET_ENV,
     ApprovalTokenClaims,
     ApprovalTokenError,
     approval_packet_hash,
@@ -381,3 +383,46 @@ def test_concurrent_duplicate_token_application_rejects_once(tmp_path: Path) -> 
     stored = FileApprovalStore(runs_dir, "run-decision").get_decision("nonce-concurrent")
     assert isinstance(stored, ApprovalDecisionRecord)
     assert stored.outcome["rejection_count"] == 1
+
+
+def test_cli_decision_applies_and_replays_reject_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace, runs_dir, packet = _create_paused_run(tmp_path)
+    monkeypatch.setenv(APPROVAL_SECRET_ENV, SECRET)
+    live_now = int(datetime.now(UTC).timestamp())
+    token = _mint_token(
+        packet,
+        nonce="nonce-cli-reject",
+        issued_at=live_now - 5,
+        expires_at=live_now + 3600,
+    )
+    argv = [
+        "decision",
+        "run-decision",
+        "--token",
+        token,
+        "--workspace",
+        str(workspace),
+        "--runs-dir",
+        str(runs_dir),
+    ]
+
+    assert cli_main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["replayed"] is False
+    assert first["record"]["decision"] == "reject"
+    assert first["outcome"]["status"] == "RUNNING"
+    assert first["outcome"]["rejection_count"] == 1
+    assert first["outcome"]["max_turns"] == 28
+    events_after_first = CheckpointStore(runs_dir, "run-decision").read_events()
+
+    assert cli_main(argv) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["replayed"] is True
+    assert replay["outcome"] == first["outcome"]
+    assert replay["record"] == first["record"]
+    assert CheckpointStore(runs_dir, "run-decision").read_events() == events_after_first
+    assert len(_audit_lines(runs_dir, "run-decision")) == 1
