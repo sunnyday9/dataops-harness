@@ -7,6 +7,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from src.adapters.approval_http import ApprovalDaemonApp, serve_approval_daemon
 from src.adapters.github_pr import redact_url_credentials
 from src.core.approval_decisions import apply_approval_decision
 from src.core.approval_tokens import approval_secret_from_env
@@ -140,6 +141,16 @@ def build_parser() -> argparse.ArgumentParser:
     decision_parser.add_argument("--workspace", type=Path, default=None)
     decision_parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
     decision_parser.add_argument("--policies-config", type=Path, default=None)
+
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Run the HTTP approval daemon with health check and signed callback endpoints.",
+    )
+    serve_parser.add_argument("--host", type=str, default="127.0.0.1")
+    serve_parser.add_argument("--port", type=int, default=8787)
+    serve_parser.add_argument("--workspace", type=Path, default=None)
+    serve_parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    serve_parser.add_argument("--policies-config", type=Path, default=None)
     return parser
 
 
@@ -176,6 +187,17 @@ def main(
             )
             summary = run_cli_request(request)
             print(summary.model_dump_json(indent=2))
+            return 0
+
+        if args.command == "serve":
+            secret = approval_secret_from_env()
+            app = ApprovalDaemonApp(
+                runs_dir=args.runs_dir,
+                secret=secret,
+                workspace=args.workspace,
+                policies_config=args.policies_config,
+            )
+            serve_approval_daemon(app, host=args.host, port=args.port)
             return 0
 
         if args.command == "status":
