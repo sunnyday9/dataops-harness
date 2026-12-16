@@ -162,6 +162,24 @@ The `dataops-harness` console script and `python -m src.cli` expose the same sub
 
 	On the current codebase, `doctor.json` reports `passed: true` with `baseline_mart_order_count` equal to `5116`. In `cli_lifecycle.json`, `--reject` updates `max_turns` from `20` to `28`, and `--approve` validates exact mart conservation with both `baseline_gmv_total` and `promoted_gmv_total` equal to `734033.52`. The verifier writes 6 durable proof artifacts: `doctor.json`, `cli_lifecycle.json`, `formal_check.json`, `ablation_report.md`, `external_e2e.json`, and `verification_summary.md`. See [end-to-end verification skill](.agents/skills/verify-dataops-harness/SKILL.md) for details.
 
+## Feishu approval cards
+
+When the required Feishu environment variables are set, `dataops-harness serve` also runs a background dispatcher ([src/adapters/feishu_approval.py](src/adapters/feishu_approval.py)) that posts a Feishu Card JSON 2.0 approval card with signed **Approve** and **Reject** buttons to the configured chat whenever a Run enters `AWAITING_APPROVAL`. The HTTP daemon ([src/adapters/approval_http.py](src/adapters/approval_http.py)) exposes:
+
+- `GET /healthz`: liveness probe returning `{"status": "ok"}`.
+- `POST /feishu/events` and `POST /feishu/card`: Feishu URL verification challenges, SHA-256 request-signature checks, AES-256-CBC encrypted or plaintext payload handling, and `card.action.trigger` callbacks.
+- `POST /approvals/{run_id}/decision`: generic signed decision-token callback.
+
+Card buttons carry HMAC-SHA256 signed action values bound to the Run, incident, approval packet hash, decision, nonce, and expiry. An accepted click is translated into the existing signed decision-token path ([src/core/approval_decisions.py](src/core/approval_decisions.py)), so each nonce takes effect exactly once. Duplicate clicks replay the prior outcome, expired actions change nothing, and invalid, forged, wrong-chat, or conflicting actions are rejected and audited in `runs/feishu_callbacks.jsonl`; applied decisions are recorded in `runs/<run_id>/approval_decisions.jsonl` with `channel: "feishu"`.
+
+Environment variables: `DATAOPS_HARNESS_APPROVAL_SECRET` (always required by `serve`), `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `FEISHU_VERIFICATION_TOKEN`, `FEISHU_ENCRYPT_KEY`, and `FEISHU_APPROVAL_CHAT_ID`. Optional overrides: `FEISHU_API_BASE_URL` (default `https://open.feishu.cn`) and `FEISHU_APPROVAL_ACTION_TTL_SECONDS` (default `3600`). Partial Feishu configuration fails closed at startup and lists only missing variable names; when no Feishu variables are set, health checks and generic signed callbacks still work and the `/feishu/*` routes return `503`.
+
+```bash
+uv run dataops-harness serve --host 0.0.0.0 --port 8787 --workspace workspace --runs-dir runs
+```
+
+The local signed emulator tests in [tests/test_feishu_adapter.py](tests/test_feishu_adapter.py) cover the Feishu protocol fixtures, real paused Run Approve and Reject flows through CLI `serve`, replay, expiry, invalid actions, and a 200-callback performance probe (`p95 < 500 ms`, `max < 1 s`). See the [Feishu approval runbook](docs/runbooks/feishu-approval.md) for app setup, public callback URLs, the GitHub Codespaces live smoke, and troubleshooting.
+
 ## Formal state-machine verification
 
 The [Run lifecycle TLA+ specification](.agents/skills/verify-run-state-machine/specs/RunLifecycle.tla) and [model checker script](.agents/skills/verify-run-state-machine/scripts/check_run_state_machine.py) verify safety properties across `RUNNING`, `AWAITING_APPROVAL`, `RESOLVED`, `DIAGNOSED`, `ABORTED_THRASH`, `ABORTED_BUDGET`, and `FAILED_ERROR`.
@@ -271,6 +289,6 @@ uv run python -m benchmarks.ablation_runner \
 - [`benchmarks/`](benchmarks/) holds synthetic environment reset scripts ([reset script](benchmarks/reset_env.py)), Fault Scenarios, and the 3-arm ablation benchmark runner ([ablation runner](benchmarks/ablation_runner.py)).
 - [`configs/`](configs/) defines LLM provider settings ([models configuration](configs/models.yaml)) and governance bounds ([policies configuration](configs/policies.yaml)).
 - [`skills/`](skills/) holds read-only operational playbooks ([global playbook](skills/GLOBAL_PLAYBOOK.md), [Spark troubleshooting](skills/spark_troubleshooting.md), [dbt troubleshooting](skills/dbt_troubleshooting.md)).
-- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
+- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/)) and operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
 - [`.agents/skills/`](.agents/skills/) holds runnable verification and formal state-machine checking skills.
-- [`tests/`](tests/) contains 25 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, fault scenarios, verification skills, and security hardening.
+- [`tests/`](tests/) contains 30 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, Feishu approval cards, fault scenarios, verification skills, and security hardening.
