@@ -8,6 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from src.adapters.github_pr import redact_url_credentials
+from src.core.approval_decisions import apply_approval_decision
+from src.core.approval_tokens import approval_secret_from_env
 from src.core.context import CheckpointStore
 from src.core.loop import HarnessLoop
 from src.core.promotion import PromotionService
@@ -124,6 +126,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Record rejection metadata without reconstructing and resuming the loop.",
     )
+
+    decision_parser = subparsers.add_parser(
+        "decision",
+        help="Apply a signed approval decision token to a Run awaiting approval.",
+    )
+    decision_parser.add_argument("run_id", help="Run identifier.")
+    decision_parser.add_argument(
+        "--token",
+        required=True,
+        help="Signed approval decision token.",
+    )
+    decision_parser.add_argument("--workspace", type=Path, default=None)
+    decision_parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    decision_parser.add_argument("--policies-config", type=Path, default=None)
     return parser
 
 
@@ -179,6 +195,32 @@ def main(
                 "rca_report_path": str(rca_path) if rca_path.is_file() else None,
             }
             print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.command == "decision":
+            secret = approval_secret_from_env()
+            resolved_ws, policies, resume_project, resume_lineage = (
+                resolve_resume_promotion_context(
+                    args.workspace,
+                    args.policies_config,
+                    args.runs_dir,
+                    args.run_id,
+                )
+            )
+            service = PromotionService(
+                resolved_ws,
+                args.runs_dir,
+                policies=policies,
+                project=resume_project,
+                lineage_adapter=resume_lineage,
+            )
+            result = apply_approval_decision(
+                service,
+                args.run_id,
+                args.token,
+                secret=secret,
+            )
+            print(result.model_dump_json(indent=2))
             return 0
 
         if args.command == "resume":

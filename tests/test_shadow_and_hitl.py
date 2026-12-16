@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb
@@ -13,6 +14,12 @@ from src.adapters.duckdb_adapter import DuckDBAdapter
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
 from src.cli import main as cli_main
+from src.core.approval_tokens import (
+    APPROVAL_SECRET_ENV,
+    ApprovalTokenClaims,
+    approval_packet_hash,
+    mint_approval_token,
+)
 from src.core.context import CheckpointStore, IncidentInput, ToolCall, UserContext
 from src.core.loop import HarnessLoop
 from src.core.promotion import PromotionService
@@ -439,6 +446,156 @@ def test_full_hitl_reject_extension_approve_promotion_and_cli(
     assert CheckpointStore(runs_dir, run_id).load_latest().status == "RESOLVED"
     with pytest.raises(ValueError, match="RESOLVED"):
         service.approve(run_id)
+
+
+def test_signed_approval_token_approve_and_replay_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signed CLI decision approves a real paused Run and replays without a second promotion."""
+    prod_ws = _create_isolated_workspace(tmp_path, inject_fct_bug=True)
+    runs_dir = tmp_path / "runs"
+    run_id = "run-signed-approval"
+    secret = "signed-approval-test-secret"
+    monkeypatch.setenv(APPROVAL_SECRET_ENV, secret)
+
+    wt = RunWorktreeManager.create(prod_ws, runs_dir, run_id)
+    verifier = ShadowOverlayVerifier(prod_ws, runs_dir)
+    initial_model = FakeReplayModelAdapter(
+        [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id="p1", name="apply_patch", arguments={"patch": _fix_fct_patch()})
+                ]
+            ),
+            TurnResponse(content=_rca_json("INC-SIGNED")),
+        ]
+    )
+    loop = HarnessLoop(
+        model_adapter=initial_model,
+        tool_registry=ToolRegistry(workspace_dir=wt, skills_dir=SKILLS_DIR),
+        hooks=HookPipeline(stop_hooks=[StopGateHook(verifier=verifier, worktree_dir=wt)]),
+        runs_dir=runs_dir,
+    )
+    state = loop.run(
+        IncidentInput(incident_id="INC-SIGNED", title="GMV 2x", summary="fct_daily_gmv mismatch"),
+        UserContext(role="de"),
+        run_id=run_id,
+    )
+    assert state.status == "AWAITING_APPROVAL"
+    packet_path = runs_dir / run_id / "approval_packet.json"
+    assert packet_path.is_file()
+    packet = ApprovalPacket.model_validate_json(packet_path.read_text(encoding="utf-8"))
+    assert packet.shadow_verification.passed is True
+
+    now = datetime.now(UTC)
+    claims = ApprovalTokenClaims(
+        run_id=run_id,
+        incident_id="INC-SIGNED",
+        approval_packet_hash=approval_packet_hash(packet),
+        decision="approve",
+        nonce="nonce-signed-approve-1",
+        actor="reviewer@example.com",
+        channel="cli",
+        reason="Approved after reviewing shadow verification.",
+        issued_at=int(now.timestamp()) - 5,
+        expires_at=int(now.timestamp()) + 3600,
+    )
+    token = mint_approval_token(claims, secret=secret)
+    checkpoint_store = CheckpointStore(runs_dir, run_id)
+    events_before = checkpoint_store.read_events()
+    head_before = subprocess.run(
+        ["git", "-C", str(prod_ws), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    commit_count_before = subprocess.run(
+        ["git", "-C", str(prod_ws), "rev-list", "--count", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    cli_args = [
+        "decision",
+        run_id,
+        "--token",
+        token,
+        "--workspace",
+        str(prod_ws),
+        "--runs-dir",
+        str(runs_dir),
+    ]
+    assert cli_main(cli_args) == 0
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out["replayed"] is False
+    assert first_out["record"]["run_id"] == run_id
+    assert first_out["record"]["incident_id"] == "INC-SIGNED"
+    assert first_out["record"]["approval_packet_hash"] == approval_packet_hash(packet)
+    assert first_out["record"]["nonce"] == "nonce-signed-approve-1"
+    assert first_out["record"]["decision"] == "approve"
+    assert first_out["record"]["actor"] == "reviewer@example.com"
+    assert first_out["record"]["channel"] == "cli"
+    assert first_out["record"]["decided_at"]
+
+    promoted = first_out["outcome"]["promotion"]
+    assert first_out["outcome"]["status"] == "RESOLVED"
+    assert promoted["status"] == "RESOLVED"
+    assert promoted["commit_sha"] and promoted["commit_sha"] != head_before
+    assert promoted["dbt_run_ok"] is True
+    assert promoted["dbt_test_ok"] is True
+    assert not wt.exists()
+    assert "* 2.0" not in (prod_ws / "dbt_project/models/marts/fct_daily_gmv.sql").read_text(
+        encoding="utf-8"
+    )
+    assert checkpoint_store.load_latest().status == "RESOLVED"
+    events_after_first = checkpoint_store.read_events()
+    assert len(events_after_first) == len(events_before) + 1
+    assert events_after_first[-1]["event_type"] == "run_promoted"
+    promoted_head = subprocess.run(
+        ["git", "-C", str(prod_ws), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert promoted_head == promoted["commit_sha"]
+    commit_count_after_first = subprocess.run(
+        ["git", "-C", str(prod_ws), "rev-list", "--count", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert int(commit_count_after_first) == int(commit_count_before) + 1
+
+    # Replaying the same token returns the stored outcome with no second promotion commit.
+    assert cli_main(cli_args) == 0
+    replay_out = json.loads(capsys.readouterr().out)
+    assert replay_out["replayed"] is True
+    assert replay_out["outcome"] == first_out["outcome"]
+    assert replay_out["record"] == first_out["record"]
+    assert len(checkpoint_store.read_events()) == len(events_after_first)
+    replay_head = subprocess.run(
+        ["git", "-C", str(prod_ws), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert replay_head == promoted_head
+    replay_commit_count = subprocess.run(
+        ["git", "-C", str(prod_ws), "rev-list", "--count", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert replay_commit_count == commit_count_after_first
+    audit_lines = (
+        (runs_dir / run_id / "approval_decisions.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert len(audit_lines) == 1
 
 
 def test_incremental_block_detection_controls_full_refresh(tmp_path: Path) -> None:
