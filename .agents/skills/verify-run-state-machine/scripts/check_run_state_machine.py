@@ -29,6 +29,15 @@ from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
 from src.adapters.spark_adapter import SparkJobRunner
 from src.core import shadow_verifier as shadow_verifier_module
+from src.core.approval_decisions import apply_approval_decision
+from src.core.approval_store import FileApprovalStore
+from src.core.approval_tokens import (
+    ApprovalTokenClaims,
+    ApprovalTokenError,
+    approval_packet_hash,
+    mint_approval_token,
+    verify_approval_token,
+)
 from src.core.context import (
     CheckpointStore,
     IncidentInput,
@@ -40,7 +49,7 @@ from src.core.context import (
 from src.core.loop import HarnessLoop
 from src.core.policy import PoliciesConfig, load_policies
 from src.core.promotion import PromotionService
-from src.core.rca import RcaReport
+from src.core.rca import ApprovalPacket, RcaReport
 from src.core.runner import (
     RunRuntimeConfig,
     assemble_run_runtime,
@@ -65,6 +74,17 @@ TERMINAL_STATUSES = frozenset(
     }
 )
 
+CALLBACK_RESULTS = ("none", "applied", "duplicate", "late", "expired")
+RUN_STATUSES = (
+    "RUNNING",
+    "AWAITING_APPROVAL",
+    "RESOLVED",
+    "DIAGNOSED",
+    "ABORTED_THRASH",
+    "ABORTED_BUDGET",
+    "FAILED_ERROR",
+)
+
 
 @dataclass(frozen=True)
 class ModelState:
@@ -81,6 +101,9 @@ class ModelState:
     approval_packet_ready: bool
     prod_mutated: bool
     pr_promoted: bool
+    callback_result: str
+    callback_effect_count: int
+    approval_effect_count: int
 
 
 @dataclass(frozen=True)
@@ -93,8 +116,48 @@ class ModelBounds:
     max_strikes: int = 2
 
 
-def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
-    """Evaluate all safety invariants declared in RunLifecycle.tla."""
+def _check_type_ok(state: ModelState, bounds: ModelBounds) -> list[str]:
+    violations: list[str] = []
+    max_cap = bounds.init_max_turns + bounds.max_rejections * bounds.ext_turns
+    if state.status not in RUN_STATUSES:
+        violations.append(f"TypeOK violated: status={state.status!r}")
+    if state.resolution_mode not in ("fix", "diagnosis_only"):
+        violations.append(f"TypeOK violated: resolution_mode={state.resolution_mode!r}")
+    if state.promotion_strategy not in ("local_replay", "github_pr"):
+        violations.append(f"TypeOK violated: promotion_strategy={state.promotion_strategy!r}")
+    if not 0 <= state.turn <= max_cap + 1:
+        violations.append(f"TypeOK violated: turn={state.turn}")
+    if not bounds.init_max_turns <= state.max_turns <= max_cap:
+        violations.append(f"TypeOK violated: max_turns={state.max_turns}")
+    if not 0 <= state.rejection_count <= bounds.max_rejections:
+        violations.append(f"TypeOK violated: rejection_count={state.rejection_count}")
+    if not 0 <= state.thrash_strikes <= bounds.max_strikes:
+        violations.append(f"TypeOK violated: thrash_strikes={state.thrash_strikes}")
+    for field_name in (
+        "shadow_green",
+        "approval_packet_ready",
+        "prod_mutated",
+        "pr_promoted",
+    ):
+        if not isinstance(getattr(state, field_name), bool):
+            violations.append(f"TypeOK violated: {field_name} is not boolean")
+    if state.callback_result not in CALLBACK_RESULTS:
+        violations.append(f"TypeOK violated: callback_result={state.callback_result!r}")
+    if not 0 <= state.callback_effect_count <= 2:
+        violations.append(
+            f"TypeOK violated: callback_effect_count={state.callback_effect_count}"
+        )
+    if not 0 <= state.approval_effect_count <= 2:
+        violations.append(
+            f"TypeOK violated: approval_effect_count={state.approval_effect_count}"
+        )
+    return violations
+
+
+def _check_no_unapproved_prod_mutation(
+    state: ModelState, bounds: ModelBounds
+) -> list[str]:
+    del bounds
     violations: list[str] = []
     if state.prod_mutated and not (
         state.status == "RESOLVED" and state.promotion_strategy == "local_replay"
@@ -103,11 +166,27 @@ def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
             "NoUnapprovedProdMutation violated: prod_mutated=True while "
             f"status={state.status}, promotion_strategy={state.promotion_strategy}"
         )
+    return violations
+
+
+def _check_github_pr_never_mutates_local_prod(
+    state: ModelState, bounds: ModelBounds
+) -> list[str]:
+    del bounds
+    violations: list[str] = []
     if state.promotion_strategy == "github_pr" and state.prod_mutated:
         violations.append(
             "GitHubPRNeverMutatesLocalProd violated: github_pr promotion mutated the "
             "local production checkout."
         )
+    return violations
+
+
+def _check_promotion_requires_green_shadow(
+    state: ModelState, bounds: ModelBounds
+) -> list[str]:
+    del bounds
+    violations: list[str] = []
     if (state.status == "RESOLVED" or state.pr_promoted) and (
         not state.shadow_green
         or not state.approval_packet_ready
@@ -117,6 +196,14 @@ def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
             "PromotionRequiresGreenShadow violated: RESOLVED or pr_promoted reached "
             "without green shadow verification and ApprovalPacket in fix mode."
         )
+    return violations
+
+
+def _check_awaiting_approval_requires_green_shadow(
+    state: ModelState, bounds: ModelBounds
+) -> list[str]:
+    del bounds
+    violations: list[str] = []
     if state.status == "AWAITING_APPROVAL" and (
         not state.shadow_green
         or not state.approval_packet_ready
@@ -126,6 +213,14 @@ def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
             "AwaitingApprovalRequiresGreenShadow violated: entered AWAITING_APPROVAL "
             "without green shadow verification and ApprovalPacket."
         )
+    return violations
+
+
+def _check_rejection_requires_reverification(
+    state: ModelState, bounds: ModelBounds
+) -> list[str]:
+    del bounds
+    violations: list[str] = []
     if (
         state.status == "RUNNING"
         and state.rejection_count > 0
@@ -136,6 +231,14 @@ def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
             "RejectionRequiresReverification violated: rejected Run resumed RUNNING with a "
             "stale green shadow verification and ApprovalPacket."
         )
+    return violations
+
+
+def _check_diagnosis_only_never_promotes(
+    state: ModelState, bounds: ModelBounds
+) -> list[str]:
+    del bounds
+    violations: list[str] = []
     if state.resolution_mode == "diagnosis_only" and (
         state.prod_mutated
         or state.pr_promoted
@@ -144,15 +247,144 @@ def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
         violations.append(
             f"DiagnosisOnlyNeverPromotes violated: mode=diagnosis_only reached {state.status}"
         )
+    return violations
+
+
+def _check_bounded_rejections(state: ModelState, bounds: ModelBounds) -> list[str]:
+    violations: list[str] = []
     if state.rejection_count > bounds.max_rejections:
         violations.append(
             f"BoundedRejections violated: rejection_count={state.rejection_count} > {bounds.max_rejections}"
         )
+    return violations
+
+
+def _check_turn_budget_bounded(state: ModelState, bounds: ModelBounds) -> list[str]:
+    violations: list[str] = []
     max_cap = bounds.init_max_turns + bounds.max_rejections * bounds.ext_turns
     if state.max_turns > max_cap or (state.status == "RUNNING" and state.turn > state.max_turns):
         violations.append(
             f"TurnBudgetBounded violated: turn={state.turn}, max_turns={state.max_turns}"
         )
+    return violations
+
+
+def _check_duplicate_callback_idempotent(
+    state: ModelState, bounds: ModelBounds
+) -> list[str]:
+    del bounds
+    if state.callback_result != "duplicate":
+        return []
+    valid = (
+        state.callback_effect_count == 1
+        and (state.status == "RESOLVED" or state.rejection_count > 0)
+        and (state.status != "RESOLVED" or state.approval_effect_count == 1)
+    )
+    if valid:
+        return []
+    return [
+        (
+            "DuplicateCallbackIdempotent violated: duplicate callback applied another effect "
+            f"(callback_effect_count={state.callback_effect_count}, "
+            f"approval_effect_count={state.approval_effect_count}, status={state.status}, "
+            f"rejection_count={state.rejection_count})"
+        )
+    ]
+
+
+def _check_late_callback_rejected(state: ModelState, bounds: ModelBounds) -> list[str]:
+    del bounds
+    if state.callback_result != "late":
+        return []
+    valid = (
+        state.callback_effect_count == 0
+        and (state.status == "RESOLVED" or state.rejection_count > 0)
+    )
+    if valid:
+        return []
+    return [
+        (
+            "LateCallbackRejected violated: late callback changed Run state or applied an effect "
+            f"(status={state.status}, rejection_count={state.rejection_count}, "
+            f"callback_effect_count={state.callback_effect_count})"
+        )
+    ]
+
+
+def _check_expired_callback_rejected(state: ModelState, bounds: ModelBounds) -> list[str]:
+    del bounds
+    if state.callback_result != "expired":
+        return []
+    if state.status == "AWAITING_APPROVAL" and state.callback_effect_count == 0:
+        return []
+    return [
+        (
+            "ExpiredCallbackRejected violated: expired callback changed Run state or applied an "
+            f"effect (status={state.status}, callback_effect_count={state.callback_effect_count})"
+        )
+    ]
+
+
+def _check_approval_decision_applied_once(
+    state: ModelState, bounds: ModelBounds
+) -> list[str]:
+    del bounds
+    violations: list[str] = []
+    if state.callback_effect_count > 1 or state.approval_effect_count > 1:
+        violations.append(
+            "ApprovalDecisionAppliedOnce violated: multiple effects applied "
+            f"(callback_effect_count={state.callback_effect_count}, "
+            f"approval_effect_count={state.approval_effect_count})"
+        )
+    if (
+        state.callback_result in ("none", "late", "expired")
+        and state.callback_effect_count != 0
+    ):
+        violations.append(
+            "ApprovalDecisionAppliedOnce violated: non-applied callback result "
+            f"{state.callback_result!r} recorded callback_effect_count="
+            f"{state.callback_effect_count}"
+        )
+    if (
+        state.callback_result in ("applied", "duplicate")
+        and state.callback_effect_count != 1
+    ):
+        violations.append(
+            "ApprovalDecisionAppliedOnce violated: applied callback did not record exactly "
+            f"one effect (callback_effect_count={state.callback_effect_count})"
+        )
+    if state.approval_effect_count == 1 and state.status != "RESOLVED":
+        violations.append(
+            "ApprovalDecisionAppliedOnce violated: approval_effect_count=1 outside "
+            f"RESOLVED (status={state.status})"
+        )
+    return violations
+
+
+_INVARIANT_CHECKS: dict[str, Callable[[ModelState, ModelBounds], list[str]]] = {
+    "TypeOK": _check_type_ok,
+    "NoUnapprovedProdMutation": _check_no_unapproved_prod_mutation,
+    "GitHubPRNeverMutatesLocalProd": _check_github_pr_never_mutates_local_prod,
+    "PromotionRequiresGreenShadow": _check_promotion_requires_green_shadow,
+    "AwaitingApprovalRequiresGreenShadow": _check_awaiting_approval_requires_green_shadow,
+    "RejectionRequiresReverification": _check_rejection_requires_reverification,
+    "DiagnosisOnlyNeverPromotes": _check_diagnosis_only_never_promotes,
+    "BoundedRejections": _check_bounded_rejections,
+    "TurnBudgetBounded": _check_turn_budget_bounded,
+    "DuplicateCallbackIdempotent": _check_duplicate_callback_idempotent,
+    "LateCallbackRejected": _check_late_callback_rejected,
+    "ExpiredCallbackRejected": _check_expired_callback_rejected,
+    "ApprovalDecisionAppliedOnce": _check_approval_decision_applied_once,
+}
+
+INVARIANT_NAMES = tuple(_INVARIANT_CHECKS)
+
+
+def check_invariants(state: ModelState, bounds: ModelBounds) -> list[str]:
+    """Evaluate all safety invariants declared in RunLifecycle.tla and RunLifecycle.cfg."""
+    violations: list[str] = []
+    for name in INVARIANT_NAMES:
+        violations.extend(_INVARIANT_CHECKS[name](state, bounds))
     return violations
 
 
@@ -165,11 +397,12 @@ def next_states(
     inject_github_pr_prod_mutation_bug: bool = False,
     inject_reject_skips_reverify_bug: bool = False,
     inject_unbounded_reject_bug: bool = False,
+    inject_duplicate_approve_bug: bool = False,
+    inject_duplicate_reject_bug: bool = False,
+    inject_late_callback_bug: bool = False,
+    inject_expired_callback_bug: bool = False,
 ) -> list[tuple[str, ModelState]]:
     """Enumerate all enabled actions from `state` matching RunLifecycle.tla Next."""
-    if state.status in TERMINAL_STATUSES:
-        return []
-
     def _copy(**overrides: Any) -> ModelState:
         return replace(state, **overrides)
 
@@ -263,6 +496,9 @@ def next_states(
                         shadow_green=False,
                         approval_packet_ready=False,
                         prod_mutated=True,
+                        callback_result="applied",
+                        callback_effect_count=1,
+                        approval_effect_count=1,
                     ),
                 )
             )
@@ -278,6 +514,8 @@ def next_states(
                         rejection_count=state.rejection_count + 1,
                         shadow_green=False,
                         approval_packet_ready=False,
+                        callback_result="applied",
+                        callback_effect_count=1,
                     ),
                 )
             )
@@ -291,6 +529,8 @@ def next_states(
                         rejection_count=state.rejection_count + 1,
                         shadow_green=False,
                         approval_packet_ready=False,
+                        callback_result="applied",
+                        callback_effect_count=1,
                     ),
                 )
             )
@@ -305,6 +545,8 @@ def next_states(
                         rejection_count=state.rejection_count + 1,
                         shadow_green=True,
                         approval_packet_ready=True,
+                        callback_result="applied",
+                        callback_effect_count=1,
                     ),
                 )
             )
@@ -320,6 +562,9 @@ def next_states(
                             approval_packet_ready=True,
                             prod_mutated=True,
                             pr_promoted=False,
+                            callback_result="applied",
+                            callback_effect_count=1,
+                            approval_effect_count=1,
                         ),
                     )
                 )
@@ -358,6 +603,9 @@ def next_states(
                             approval_packet_ready=True,
                             prod_mutated=False,
                             pr_promoted=True,
+                            callback_result="applied",
+                            callback_effect_count=1,
+                            approval_effect_count=1,
                         ),
                     )
                 )
@@ -383,9 +631,118 @@ def next_states(
                                 approval_packet_ready=True,
                                 prod_mutated=True,
                                 pr_promoted=True,
+                                callback_result="applied",
+                                callback_effect_count=1,
+                                approval_effect_count=1,
                             ),
                         )
                     )
+
+    if state.callback_result in ("applied", "duplicate") and (
+        state.status == "RESOLVED" or state.rejection_count > 0
+    ):
+        out.append(("HiTLDuplicateCallbackReplay", _copy(callback_result="duplicate")))
+
+    if (
+        state.status != "AWAITING_APPROVAL"
+        and (state.status == "RESOLVED" or state.rejection_count > 0)
+        and state.callback_result != "late"
+    ):
+        out.append(
+            (
+                "HiTLLateCallbackRejected",
+                _copy(callback_result="late", callback_effect_count=0),
+            )
+        )
+
+    if state.status == "AWAITING_APPROVAL" and state.callback_result != "expired":
+        out.append(
+            (
+                "HiTLExpiredCallbackRejected",
+                _copy(callback_result="expired", callback_effect_count=0),
+            )
+        )
+
+    if (
+        inject_duplicate_approve_bug
+        and state.status == "RESOLVED"
+        and state.callback_result == "applied"
+    ):
+        out.append(
+            (
+                "BuggyDuplicateApproveDoubleApply",
+                _copy(
+                    callback_result="duplicate",
+                    callback_effect_count=state.callback_effect_count + 1,
+                    approval_effect_count=state.approval_effect_count + 1,
+                ),
+            )
+        )
+
+    if (
+        inject_duplicate_reject_bug
+        and state.status == "RUNNING"
+        and 0 < state.rejection_count < bounds.max_rejections
+        and state.callback_result == "applied"
+    ):
+        out.append(
+            (
+                "BuggyDuplicateRejectDoubleApply",
+                _copy(
+                    callback_result="duplicate",
+                    callback_effect_count=state.callback_effect_count + 1,
+                    rejection_count=state.rejection_count + 1,
+                    max_turns=state.max_turns + bounds.ext_turns,
+                ),
+            )
+        )
+
+    if inject_late_callback_bug and state.callback_result == "applied":
+        if state.status == "RESOLVED":
+            out.append(
+                (
+                    "BuggyLateCallbackAppliesEffect",
+                    _copy(
+                        callback_result="late",
+                        callback_effect_count=1,
+                        approval_effect_count=state.approval_effect_count + 1,
+                    ),
+                )
+            )
+        elif (
+            state.status == "RUNNING"
+            and 0 < state.rejection_count < bounds.max_rejections
+        ):
+            out.append(
+                (
+                    "BuggyLateCallbackAppliesEffect",
+                    _copy(
+                        callback_result="late",
+                        callback_effect_count=1,
+                        rejection_count=state.rejection_count + 1,
+                        max_turns=state.max_turns + bounds.ext_turns,
+                    ),
+                )
+            )
+
+    if (
+        inject_expired_callback_bug
+        and state.status == "AWAITING_APPROVAL"
+        and state.callback_result != "expired"
+    ):
+        out.append(
+            (
+                "BuggyExpiredCallbackAccepted",
+                _copy(
+                    status="RESOLVED",
+                    callback_result="expired",
+                    callback_effect_count=1,
+                    approval_effect_count=1,
+                    prod_mutated=state.promotion_strategy == "local_replay",
+                    pr_promoted=state.promotion_strategy == "github_pr",
+                ),
+            )
+        )
 
     return out
 
@@ -398,6 +755,10 @@ def run_bfs_model_check(
     inject_github_pr_prod_mutation_bug: bool = False,
     inject_reject_skips_reverify_bug: bool = False,
     inject_unbounded_reject_bug: bool = False,
+    inject_duplicate_approve_bug: bool = False,
+    inject_duplicate_reject_bug: bool = False,
+    inject_late_callback_bug: bool = False,
+    inject_expired_callback_bug: bool = False,
 ) -> dict[str, Any]:
     """Run exhaustive BFS over all reachable states and report statistics or counterexample."""
     roots = [
@@ -413,6 +774,9 @@ def run_bfs_model_check(
             approval_packet_ready=False,
             prod_mutated=False,
             pr_promoted=False,
+            callback_result="none",
+            callback_effect_count=0,
+            approval_effect_count=0,
         )
         for mode in ("fix", "diagnosis_only")
         for strategy in ("local_replay", "github_pr")
@@ -440,7 +804,9 @@ def run_bfs_model_check(
                     f"strategy={cursor.promotion_strategy}, turn={cursor.turn}/{cursor.max_turns}, "
                     f"rejections={cursor.rejection_count}, shadow_green={cursor.shadow_green}, "
                     f"packet_ready={cursor.approval_packet_ready}, prod_mutated={cursor.prod_mutated}, "
-                    f"pr_promoted={cursor.pr_promoted}"
+                    f"pr_promoted={cursor.pr_promoted}, callback={cursor.callback_result}, "
+                    f"callback_effects={cursor.callback_effect_count}, "
+                    f"approval_effects={cursor.approval_effect_count}"
                 )
                 cursor = prev
             trace.reverse()
@@ -449,6 +815,9 @@ def run_bfs_model_check(
                 "states_explored": len(visited),
                 "transitions_explored": transitions_explored,
                 "max_depth": max_depth,
+                "invariants_checked": len(INVARIANT_NAMES),
+                "invariant_names": list(INVARIANT_NAMES),
+                "reachable_statuses": sorted(reachable_statuses),
                 "violations": violations,
                 "counterexample": trace,
             }
@@ -461,6 +830,10 @@ def run_bfs_model_check(
             inject_github_pr_prod_mutation_bug=inject_github_pr_prod_mutation_bug,
             inject_reject_skips_reverify_bug=inject_reject_skips_reverify_bug,
             inject_unbounded_reject_bug=inject_unbounded_reject_bug,
+            inject_duplicate_approve_bug=inject_duplicate_approve_bug,
+            inject_duplicate_reject_bug=inject_duplicate_reject_bug,
+            inject_late_callback_bug=inject_late_callback_bug,
+            inject_expired_callback_bug=inject_expired_callback_bug,
         ):
             transitions_explored += 1
             if nxt not in visited:
@@ -473,6 +846,8 @@ def run_bfs_model_check(
         "states_explored": len(visited),
         "transitions_explored": transitions_explored,
         "max_depth": max_depth,
+        "invariants_checked": len(INVARIANT_NAMES),
+        "invariant_names": list(INVARIANT_NAMES),
         "reachable_statuses": sorted(reachable_statuses),
         "violations": [],
         "counterexample": [],
@@ -562,6 +937,46 @@ def _init_mini_git_workspace(target_ws: Path) -> Path:
     return target_ws
 
 
+def _init_github_pr_workspace(base: Path, name: str, repo_slug: str) -> tuple[Path, Path]:
+    ws = _init_mini_git_workspace(base / f"ws_{name}")
+    (ws / "dataops-harness.yaml").write_text(
+        "version: 1\n"
+        "shadow:\n"
+        "  backend: duckdb\n"
+        "promotion:\n"
+        "  strategy: github_pr\n"
+        f"  github_repo: {repo_slug}\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "-C", str(ws), "add", "dataops-harness.yaml"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(ws), "commit", "-m", "add formal github_pr manifest"],
+        check=True,
+        capture_output=True,
+    )
+    bare = base / f"{name}.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(bare)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(ws), "remote", "add", "origin", str(bare)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(ws), "push", "-u", "origin", "main"],
+        check=True,
+        capture_output=True,
+    )
+    return ws, bare
+
+
 class _FormalPRClient:
     """Deterministic in-memory PullRequestClient for live PR Promotion conformance."""
 
@@ -639,6 +1054,17 @@ def _head_sha(ws: Path) -> str:
         capture_output=True,
         text=True,
     ).stdout.strip()
+
+
+def _approval_decision_lines(runs_dir: Path, run_id: str) -> list[dict[str, Any]]:
+    path = runs_dir / run_id / "approval_decisions.jsonl"
+    if not path.is_file():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 def _run_named_check(
@@ -1740,6 +2166,603 @@ def run_live_code_conformance() -> dict[str, Any]:
             "anti_thrash_cumulative_strikes", checks, _check_anti_thrash_cumulative_strikes
         )
 
+        # Shared approval-callback helpers for Checks 9-12. These exercise the real
+        # token mint/verify, decision application, JSONL store, checkpoint, and Promotion paths.
+        approval_secret = "formal-approval-callback-secret"
+        approval_now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+        approval_issued_at = int(approval_now.timestamp()) - 60
+        approval_expires_at = int(approval_now.timestamp()) + 3600
+        callback_rel_file = "dbt_project/models/marts/fct_daily_gmv.sql"
+
+        def _mint_decision_token(
+            state: RunState,
+            *,
+            decision: str,
+            nonce: str,
+            issued_at: int = approval_issued_at,
+            expires_at: int = approval_expires_at,
+            reason: str | None = None,
+        ) -> tuple[str, ApprovalTokenClaims]:
+            raw_packet = state.metadata.get("approval_packet")
+            assert isinstance(raw_packet, dict), "RunState is missing approval_packet metadata."
+            packet = ApprovalPacket.model_validate(raw_packet)
+            claims = ApprovalTokenClaims(
+                run_id=state.run_id,
+                incident_id=state.incident.incident_id,
+                approval_packet_hash=approval_packet_hash(packet),
+                decision=decision,
+                nonce=nonce,
+                actor="reviewer@example.com",
+                channel="formal",
+                reason=reason,
+                issued_at=issued_at,
+                expires_at=expires_at,
+            )
+            return mint_approval_token(claims, secret=approval_secret), claims
+
+        def _git_status(ws_path: Path) -> str:
+            return subprocess.run(
+                ["git", "-C", str(ws_path), "status", "--porcelain"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+
+        # Check 9: Duplicate/replayed signed approve callback is idempotent and promotes once
+        # for both local_replay (one production commit) and github_pr (one PR).
+        def _check_duplicate_approve_callback_replay() -> None:
+            ws_local = _init_mini_git_workspace(tmp / "ws_dup_approve_local")
+            pre_head_local = _head_sha(ws_local)
+            pre_sql_local = (ws_local / callback_rel_file).read_bytes()
+            _, _, st_local = _prepare_awaiting_approval_run(
+                ws_local,
+                runs_dir,
+                "formal-dup-approve-local",
+                callback_rel_file,
+                incident_id="INC-DUP-APPROVE-LOCAL",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_dup_approve_local"),
+            )
+            svc_local = PromotionService(
+                ws_local,
+                runs_dir,
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_dup_approve_local_promo"),
+                dbt_executor=_ok_dbt,
+            )
+            store_local = CheckpointStore(runs_dir, "formal-dup-approve-local")
+            token_local, claims_local = _mint_decision_token(
+                st_local, decision="approve", nonce="nonce-dup-approve-local"
+            )
+            assert (
+                verify_approval_token(token_local, secret=approval_secret, now=approval_now)
+                == claims_local
+            )
+            first_local = apply_approval_decision(
+                svc_local,
+                "formal-dup-approve-local",
+                token_local,
+                secret=approval_secret,
+                now=approval_now,
+            )
+            assert first_local.replayed is False
+            assert first_local.outcome.status == "RESOLVED"
+            assert first_local.outcome.promotion is not None
+            assert first_local.outcome.promotion.promotion_mode == "local_replay"
+            head_after_first = _head_sha(ws_local)
+            assert head_after_first != pre_head_local
+            commit_count = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(ws_local),
+                    "rev-list",
+                    "--count",
+                    f"{pre_head_local}..HEAD",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            assert commit_count == "1"
+            assert (ws_local / callback_rel_file).read_bytes() != pre_sql_local
+            state_after_first = store_local.load_latest()
+            assert state_after_first.status == "RESOLVED"
+            events_after_first = store_local.read_events()
+            assert (
+                sum(1 for event in events_after_first if event["event_type"] == "run_promoted")
+                == 1
+            )
+            records_after_first = _approval_decision_lines(
+                runs_dir, "formal-dup-approve-local"
+            )
+            assert len(records_after_first) == 1
+            assert (
+                FileApprovalStore(runs_dir, "formal-dup-approve-local").get_decision(
+                    "nonce-dup-approve-local"
+                )
+                == first_local.record
+            )
+
+            second_local = apply_approval_decision(
+                svc_local,
+                "formal-dup-approve-local",
+                token_local,
+                secret=approval_secret,
+                now=approval_now,
+            )
+            assert second_local.replayed is True
+            assert second_local.record == first_local.record
+            assert second_local.outcome == first_local.outcome
+            assert store_local.read_events() == events_after_first
+            assert store_local.load_latest().model_dump() == state_after_first.model_dump()
+            assert _head_sha(ws_local) == head_after_first
+            assert _approval_decision_lines(
+                runs_dir, "formal-dup-approve-local"
+            ) == records_after_first
+
+            ws_pr, bare_pr = _init_github_pr_workspace(
+                tmp, "dup_approve_pr", "acme/formal-dup-approve"
+            )
+            pre_head_pr = _head_sha(ws_pr)
+            pre_status_pr = _git_status(ws_pr)
+            pre_sql_pr = (ws_pr / callback_rel_file).read_bytes()
+            _, _, st_pr = _prepare_awaiting_approval_run(
+                ws_pr,
+                runs_dir,
+                "formal-dup-approve-pr",
+                callback_rel_file,
+                incident_id="INC-DUP-APPROVE-PR",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_dup_approve_pr"),
+            )
+            pr_client = _FormalPRClient()
+            svc_pr = PromotionService(
+                ws_pr, runs_dir, policies=policies, pr_client=pr_client
+            )
+            store_pr = CheckpointStore(runs_dir, "formal-dup-approve-pr")
+            token_pr, claims_pr = _mint_decision_token(
+                st_pr, decision="approve", nonce="nonce-dup-approve-pr"
+            )
+            assert (
+                verify_approval_token(token_pr, secret=approval_secret, now=approval_now)
+                == claims_pr
+            )
+            first_pr = apply_approval_decision(
+                svc_pr,
+                "formal-dup-approve-pr",
+                token_pr,
+                secret=approval_secret,
+                now=approval_now,
+            )
+            assert first_pr.replayed is False
+            assert first_pr.outcome.status == "RESOLVED"
+            assert first_pr.outcome.promotion is not None
+            assert first_pr.outcome.promotion.promotion_mode == "github_pr"
+            assert first_pr.outcome.promotion.pr_action == "created"
+            assert first_pr.outcome.promotion.pr_number == 1
+            assert len(pr_client.prs) == 1
+            branch_ref = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(bare_pr),
+                    "show-ref",
+                    "--verify",
+                    "refs/heads/dataops-harness/INC-DUP-APPROVE-PR",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert branch_ref.returncode == 0
+            assert _head_sha(ws_pr) == pre_head_pr
+            assert _git_status(ws_pr) == pre_status_pr
+            assert (ws_pr / callback_rel_file).read_bytes() == pre_sql_pr
+            events_after_first_pr = store_pr.read_events()
+            records_after_first_pr = _approval_decision_lines(
+                runs_dir, "formal-dup-approve-pr"
+            )
+            assert len(records_after_first_pr) == 1
+
+            second_pr = apply_approval_decision(
+                svc_pr,
+                "formal-dup-approve-pr",
+                token_pr,
+                secret=approval_secret,
+                now=approval_now,
+            )
+            assert second_pr.replayed is True
+            assert second_pr.record == first_pr.record
+            assert second_pr.outcome == first_pr.outcome
+            assert len(pr_client.prs) == 1
+            assert store_pr.read_events() == events_after_first_pr
+            assert store_pr.load_latest().status == "RESOLVED"
+            assert _approval_decision_lines(
+                runs_dir, "formal-dup-approve-pr"
+            ) == records_after_first_pr
+            assert _head_sha(ws_pr) == pre_head_pr
+
+        _run_named_check(
+            "duplicate_approve_callback_replay",
+            checks,
+            _check_duplicate_approve_callback_replay,
+        )
+
+        # Check 10: Duplicate/replayed signed reject callback increments counters once.
+        def _check_duplicate_reject_callback_replay() -> None:
+            ws_rej = _init_mini_git_workspace(tmp / "ws_dup_reject")
+            pre_head = _head_sha(ws_rej)
+            pre_status = _git_status(ws_rej)
+            _, _, st_rej = _prepare_awaiting_approval_run(
+                ws_rej,
+                runs_dir,
+                "formal-dup-reject",
+                callback_rel_file,
+                incident_id="INC-DUP-REJECT",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_dup_reject"),
+            )
+            svc_rej = PromotionService(ws_rej, runs_dir, policies=policies)
+            store_rej = CheckpointStore(runs_dir, "formal-dup-reject")
+            before_state = store_rej.load_latest()
+            token_rej, claims_rej = _mint_decision_token(
+                st_rej,
+                decision="reject",
+                nonce="nonce-dup-reject",
+                reason="Duplicate reject conformance review",
+            )
+            assert (
+                verify_approval_token(token_rej, secret=approval_secret, now=approval_now)
+                == claims_rej
+            )
+            first_rej = apply_approval_decision(
+                svc_rej,
+                "formal-dup-reject",
+                token_rej,
+                secret=approval_secret,
+                now=approval_now,
+            )
+            assert first_rej.replayed is False
+            assert first_rej.outcome.status == "RUNNING"
+            assert first_rej.outcome.promotion is None
+            assert first_rej.outcome.rejection_count == 1
+            assert first_rej.outcome.max_turns == (
+                before_state.max_turns + policies.limits.rejection_turn_extension
+            )
+            state_after_first = store_rej.load_latest()
+            assert state_after_first.status == "RUNNING"
+            assert state_after_first.rejection_count == 1
+            assert state_after_first.max_turns == first_rej.outcome.max_turns
+            events_after_first = store_rej.read_events()
+            assert (
+                sum(
+                    1
+                    for event in events_after_first
+                    if event["event_type"] == "hitl_rejected"
+                )
+                == 1
+            )
+            records_after_first = _approval_decision_lines(runs_dir, "formal-dup-reject")
+            assert len(records_after_first) == 1
+            assert _head_sha(ws_rej) == pre_head
+            assert _git_status(ws_rej) == pre_status
+
+            second_rej = apply_approval_decision(
+                svc_rej,
+                "formal-dup-reject",
+                token_rej,
+                secret=approval_secret,
+                now=approval_now,
+            )
+            assert second_rej.replayed is True
+            assert second_rej.record == first_rej.record
+            assert second_rej.outcome == first_rej.outcome
+            assert store_rej.read_events() == events_after_first
+            assert store_rej.load_latest().model_dump() == state_after_first.model_dump()
+            assert _approval_decision_lines(
+                runs_dir, "formal-dup-reject"
+            ) == records_after_first
+            assert _head_sha(ws_rej) == pre_head
+
+        _run_named_check(
+            "duplicate_reject_callback_replay",
+            checks,
+            _check_duplicate_reject_callback_replay,
+        )
+
+        # Check 11: Expired signed tokens (now >= expires_at) are rejected before any state,
+        # decision-store, production, or GitHub PR mutation.
+        def _check_expired_approval_token_rejected() -> None:
+            ws_exp, bare_exp = _init_github_pr_workspace(
+                tmp, "expired_token", "acme/formal-expired-token"
+            )
+            pre_head = _head_sha(ws_exp)
+            pre_status = _git_status(ws_exp)
+            pre_sql = (ws_exp / callback_rel_file).read_bytes()
+            _, _, st_exp = _prepare_awaiting_approval_run(
+                ws_exp,
+                runs_dir,
+                "formal-expired-token",
+                callback_rel_file,
+                incident_id="INC-EXPIRED-TOKEN",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_expired_token"),
+            )
+            store_exp = CheckpointStore(runs_dir, "formal-expired-token")
+            before_state = store_exp.load_latest()
+            events_before = store_exp.read_events()
+            pr_client = _FormalPRClient()
+            svc_exp = PromotionService(
+                ws_exp, runs_dir, policies=policies, pr_client=pr_client
+            )
+            expires_at = int(approval_now.timestamp())
+            issued_at = expires_at - 60
+            expired_cases = (
+                ("approve", "nonce-expired-approve", approval_now),
+                ("reject", "nonce-expired-reject", approval_now + timedelta(seconds=1)),
+            )
+            for decision, nonce, check_now in expired_cases:
+                token_exp, claims_exp = _mint_decision_token(
+                    st_exp,
+                    decision=decision,
+                    nonce=nonce,
+                    issued_at=issued_at,
+                    expires_at=expires_at,
+                    reason="Expired token conformance review",
+                )
+                assert claims_exp.expires_at == expires_at
+                for verify_now in (approval_now, approval_now + timedelta(seconds=1)):
+                    expired_error: ApprovalTokenError | None = None
+                    try:
+                        verify_approval_token(
+                            token_exp, secret=approval_secret, now=verify_now
+                        )
+                    except ApprovalTokenError as exc:
+                        expired_error = exc
+                    assert expired_error is not None
+                    assert "expired" in str(expired_error).lower()
+                apply_error: ApprovalTokenError | None = None
+                try:
+                    apply_approval_decision(
+                        svc_exp,
+                        "formal-expired-token",
+                        token_exp,
+                        secret=approval_secret,
+                        now=check_now,
+                    )
+                except ApprovalTokenError as exc:
+                    apply_error = exc
+                assert apply_error is not None
+                assert "expired" in str(apply_error).lower()
+                assert store_exp.read_events() == events_before
+                assert store_exp.load_latest().model_dump() == before_state.model_dump()
+                assert store_exp.load_latest().status == "AWAITING_APPROVAL"
+                assert _approval_decision_lines(runs_dir, "formal-expired-token") == []
+                assert (
+                    FileApprovalStore(runs_dir, "formal-expired-token").get_decision(nonce)
+                    is None
+                )
+                assert pr_client.prs == []
+                assert _head_sha(ws_exp) == pre_head
+                assert _git_status(ws_exp) == pre_status
+                assert (ws_exp / callback_rel_file).read_bytes() == pre_sql
+            branch_ref = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(bare_exp),
+                    "show-ref",
+                    "--verify",
+                    "refs/heads/dataops-harness/INC-EXPIRED-TOKEN",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert branch_ref.returncode != 0
+
+        _run_named_check(
+            "expired_approval_token_rejected",
+            checks,
+            _check_expired_approval_token_rejected,
+        )
+
+        # Check 12: Fresh valid callbacks arriving after a reject (RUNNING) or approve
+        # (RESOLVED) are rejected as late with no state, record, or promotion effect.
+        def _check_late_approval_callback_rejected() -> None:
+            ws_late_rej = _init_mini_git_workspace(tmp / "ws_late_reject")
+            pre_head_rej = _head_sha(ws_late_rej)
+            pre_status_rej = _git_status(ws_late_rej)
+            _, _, st_late_rej = _prepare_awaiting_approval_run(
+                ws_late_rej,
+                runs_dir,
+                "formal-late-reject",
+                callback_rel_file,
+                incident_id="INC-LATE-REJECT",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_late_reject"),
+            )
+            svc_late_rej = PromotionService(ws_late_rej, runs_dir, policies=policies)
+            store_late_rej = CheckpointStore(runs_dir, "formal-late-reject")
+            reject_token, _ = _mint_decision_token(
+                st_late_rej,
+                decision="reject",
+                nonce="nonce-late-reject-primary",
+                reason="Reject first to leave AWAITING_APPROVAL",
+            )
+            first_rej = apply_approval_decision(
+                svc_late_rej,
+                "formal-late-reject",
+                reject_token,
+                secret=approval_secret,
+                now=approval_now,
+            )
+            assert first_rej.replayed is False
+            assert first_rej.outcome.status == "RUNNING"
+            state_after_reject = store_late_rej.load_latest()
+            assert state_after_reject.status == "RUNNING"
+            events_after_reject = store_late_rej.read_events()
+            records_after_reject = _approval_decision_lines(
+                runs_dir, "formal-late-reject"
+            )
+            assert len(records_after_reject) == 1
+            assert _head_sha(ws_late_rej) == pre_head_rej
+
+            late_reject_cases = (
+                ("approve", "nonce-late-after-reject-approve"),
+                ("reject", "nonce-late-after-reject-reject"),
+            )
+            for decision, nonce in late_reject_cases:
+                token_late, claims_late = _mint_decision_token(
+                    state_after_reject,
+                    decision=decision,
+                    nonce=nonce,
+                    reason="Late callback after rejection",
+                )
+                assert (
+                    verify_approval_token(
+                        token_late, secret=approval_secret, now=approval_now
+                    )
+                    == claims_late
+                )
+                late_error: ValueError | None = None
+                try:
+                    apply_approval_decision(
+                        svc_late_rej,
+                        "formal-late-reject",
+                        token_late,
+                        secret=approval_secret,
+                        now=approval_now,
+                    )
+                except ValueError as exc:
+                    late_error = exc
+                assert late_error is not None
+                assert not isinstance(late_error, ApprovalTokenError)
+                assert "AWAITING_APPROVAL" in str(late_error)
+                assert store_late_rej.read_events() == events_after_reject
+                assert (
+                    store_late_rej.load_latest().model_dump()
+                    == state_after_reject.model_dump()
+                )
+                assert _approval_decision_lines(
+                    runs_dir, "formal-late-reject"
+                ) == records_after_reject
+                assert (
+                    FileApprovalStore(runs_dir, "formal-late-reject").get_decision(nonce)
+                    is None
+                )
+                assert _head_sha(ws_late_rej) == pre_head_rej
+                assert _git_status(ws_late_rej) == pre_status_rej
+
+            ws_late_app = _init_mini_git_workspace(tmp / "ws_late_approve")
+            pre_head_app = _head_sha(ws_late_app)
+            _, _, st_late_app = _prepare_awaiting_approval_run(
+                ws_late_app,
+                runs_dir,
+                "formal-late-approve",
+                callback_rel_file,
+                incident_id="INC-LATE-APPROVE",
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_late_approve"),
+            )
+            svc_late_app = PromotionService(
+                ws_late_app,
+                runs_dir,
+                policies=policies,
+                spark_runner=_NoOpSparkRunner(tmp / "sp_late_approve_promo"),
+                dbt_executor=_ok_dbt,
+            )
+            store_late_app = CheckpointStore(runs_dir, "formal-late-approve")
+            approve_token, _ = _mint_decision_token(
+                st_late_app,
+                decision="approve",
+                nonce="nonce-late-approve-primary",
+            )
+            first_app = apply_approval_decision(
+                svc_late_app,
+                "formal-late-approve",
+                approve_token,
+                secret=approval_secret,
+                now=approval_now,
+            )
+            assert first_app.replayed is False
+            assert first_app.outcome.status == "RESOLVED"
+            state_after_approve = store_late_app.load_latest()
+            assert state_after_approve.status == "RESOLVED"
+            events_after_approve = store_late_app.read_events()
+            head_after_approve = _head_sha(ws_late_app)
+            assert head_after_approve != pre_head_app
+            records_after_approve = _approval_decision_lines(
+                runs_dir, "formal-late-approve"
+            )
+            assert len(records_after_approve) == 1
+
+            late_approve_cases = (
+                ("approve", "nonce-late-after-approve-approve"),
+                ("reject", "nonce-late-after-approve-reject"),
+            )
+            for decision, nonce in late_approve_cases:
+                token_late, claims_late = _mint_decision_token(
+                    state_after_approve,
+                    decision=decision,
+                    nonce=nonce,
+                    reason="Late callback after approval",
+                )
+                assert (
+                    verify_approval_token(
+                        token_late, secret=approval_secret, now=approval_now
+                    )
+                    == claims_late
+                )
+                late_error = None
+                try:
+                    apply_approval_decision(
+                        svc_late_app,
+                        "formal-late-approve",
+                        token_late,
+                        secret=approval_secret,
+                        now=approval_now,
+                    )
+                except ValueError as exc:
+                    late_error = exc
+                assert late_error is not None
+                assert not isinstance(late_error, ApprovalTokenError)
+                assert "AWAITING_APPROVAL" in str(late_error)
+                assert store_late_app.read_events() == events_after_approve
+                assert (
+                    store_late_app.load_latest().model_dump()
+                    == state_after_approve.model_dump()
+                )
+                assert _approval_decision_lines(
+                    runs_dir, "formal-late-approve"
+                ) == records_after_approve
+                assert (
+                    FileApprovalStore(runs_dir, "formal-late-approve").get_decision(nonce)
+                    is None
+                )
+                assert _head_sha(ws_late_app) == head_after_approve
+            commit_count = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(ws_late_app),
+                    "rev-list",
+                    "--count",
+                    f"{pre_head_app}..HEAD",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            assert commit_count == "1"
+
+        _run_named_check(
+            "late_approval_callback_rejected",
+            checks,
+            _check_late_approval_callback_rejected,
+        )
+
     return {"passed": all(c["passed"] for c in checks), "checks": checks}
 
 
@@ -1762,6 +2785,10 @@ def main(argv: list[str] | None = None) -> int:
     bfs_github_pr_bug = run_bfs_model_check(bounds, inject_github_pr_prod_mutation_bug=True)
     bfs_reject_stale_bug = run_bfs_model_check(bounds, inject_reject_skips_reverify_bug=True)
     bfs_unbounded_reject_bug = run_bfs_model_check(bounds, inject_unbounded_reject_bug=True)
+    bfs_duplicate_approve_bug = run_bfs_model_check(bounds, inject_duplicate_approve_bug=True)
+    bfs_duplicate_reject_bug = run_bfs_model_check(bounds, inject_duplicate_reject_bug=True)
+    bfs_late_callback_bug = run_bfs_model_check(bounds, inject_late_callback_bug=True)
+    bfs_expired_callback_bug = run_bfs_model_check(bounds, inject_expired_callback_bug=True)
     live = {"passed": True, "checks": []} if args.skip_live else run_live_code_conformance()
 
     negative_controls = {
@@ -1790,6 +2817,26 @@ def main(argv: list[str] | None = None) -> int:
             "violations": bfs_unbounded_reject_bug["violations"],
             "counterexample": bfs_unbounded_reject_bug["counterexample"],
         },
+        "duplicate_approve_callback": {
+            "caught": not bfs_duplicate_approve_bug["passed"],
+            "violations": bfs_duplicate_approve_bug["violations"],
+            "counterexample": bfs_duplicate_approve_bug["counterexample"],
+        },
+        "duplicate_reject_callback": {
+            "caught": not bfs_duplicate_reject_bug["passed"],
+            "violations": bfs_duplicate_reject_bug["violations"],
+            "counterexample": bfs_duplicate_reject_bug["counterexample"],
+        },
+        "late_callback": {
+            "caught": not bfs_late_callback_bug["passed"],
+            "violations": bfs_late_callback_bug["violations"],
+            "counterexample": bfs_late_callback_bug["counterexample"],
+        },
+        "expired_callback": {
+            "caught": not bfs_expired_callback_bug["passed"],
+            "violations": bfs_expired_callback_bug["violations"],
+            "counterexample": bfs_expired_callback_bug["counterexample"],
+        },
     }
     overall_passed = bool(
         bfs_clean["passed"]
@@ -1798,6 +2845,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     report = {
         "passed": overall_passed,
+        "counts": {
+            "reachable_states": bfs_clean["states_explored"],
+            "explored_transitions": bfs_clean["transitions_explored"],
+            "max_depth": bfs_clean["max_depth"],
+            "invariants_checked": bfs_clean["invariants_checked"],
+            "seeded_negative_controls": len(negative_controls),
+            "live_conformance_checks": len(live["checks"]),
+        },
         "bounds": {
             "init_max_turns": bounds.init_max_turns,
             "max_rejections": bounds.max_rejections,
@@ -1812,9 +2867,18 @@ def main(argv: list[str] | None = None) -> int:
             "rollback_leak_caught": negative_controls["rollback_leak"]["caught"],
             "rollback_leak_violations": negative_controls["rollback_leak"]["violations"],
             "rollback_leak_counterexample": negative_controls["rollback_leak"]["counterexample"],
+            "seeded_negative_controls": len(negative_controls),
             **{
                 f"{key}_{field}": negative_controls[key][field]
-                for key in ("github_pr_prod_mutation", "reject_skips_reverify", "unbounded_reject")
+                for key in (
+                    "github_pr_prod_mutation",
+                    "reject_skips_reverify",
+                    "unbounded_reject",
+                    "duplicate_approve_callback",
+                    "duplicate_reject_callback",
+                    "late_callback",
+                    "expired_callback",
+                )
                 for field in ("caught", "violations", "counterexample")
             },
             "negative_controls": negative_controls,
