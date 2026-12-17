@@ -140,6 +140,154 @@ curl -fsS http://127.0.0.1:8787/healthz
 # {"status": "ok"}
 ```
 
+## Container and Kubernetes deployment
+
+The approval daemon ships as a single container image and a Kubernetes Deployment plus Service.
+The image runs as non-root UID/GID `10001` and expects `/data/runs` and `/data/workspace` to be
+writable volumes; the Kubernetes Deployment enforces a read-only root filesystem and drops all
+capabilities. See
+[ADR-0007](../adr/0007-approval-plane.md) for the threat model and deployment constraints.
+
+### Docker
+
+Build the image from the repository root:
+
+```bash
+docker build --tag dataops-harness:0.3.0 .
+```
+
+Prepare writable host directories and run the daemon with both volumes mounted. Export
+`DATAOPS_HARNESS_APPROVAL_SECRET` and, when Feishu is enabled, the same `FEISHU_*` variables
+listed in [Environment variables](#environment-variables). Pass them by name with `--env` so
+values never appear in the Dockerfile or container arguments:
+
+```bash
+mkdir -p runs workspace
+docker run --rm --name dataops-harness-approval \
+  -p 8787:8787 \
+  -v "$PWD/runs:/data/runs" \
+  -v "$PWD/workspace:/data/workspace" \
+  --env DATAOPS_HARNESS_APPROVAL_SECRET \
+  --env FEISHU_APP_ID \
+  --env FEISHU_APP_SECRET \
+  --env FEISHU_VERIFICATION_TOKEN \
+  --env FEISHU_ENCRYPT_KEY \
+  --env FEISHU_APPROVAL_CHAT_ID \
+  dataops-harness:0.3.0
+```
+
+If the host directories are owned by a different UID, make them writable by `10001:10001`
+before starting the container. Verify the health check:
+
+```bash
+curl -fsS http://127.0.0.1:8787/healthz
+# {"status": "ok"}
+```
+
+The image `CMD` already runs `dataops-harness serve --host 0.0.0.0 --port 8787 --workspace
+/data/workspace --runs-dir /data/runs --policies-config /app/configs/policies.yaml`.
+
+### Kubernetes
+
+`deploy/k8s/daemon.yaml` defines Deployment `dataops-harness-approval` and ClusterIP Service
+`dataops-harness-approval`. It intentionally does not define PersistentVolumeClaims or Secrets so
+each cluster can supply its own storage class and secret management.
+
+Prerequisites:
+
+1. Create the Secret `dataops-harness-approval-secrets` with the variables listed under
+   [Environment variables](#environment-variables). The daemon reads secret values only from the
+   environment; do not add literal values to the manifest.
+2. Create PersistentVolumeClaims `dataops-harness-runs` and `dataops-harness-workspace` (or let a
+   cluster provisioner bind them) before applying the Deployment.
+3. Optional: create ConfigMap `dataops-harness-approval-config` with key `feishu-api-base-url` to
+   override `FEISHU_API_BASE_URL` (for example `http://feishu-emulator:9000` in a kind test).
+
+Example Secret and PVC creation without committing values:
+
+```bash
+kubectl create secret generic dataops-harness-approval-secrets \
+  --from-literal=DATAOPS_HARNESS_APPROVAL_SECRET="$DATAOPS_HARNESS_APPROVAL_SECRET" \
+  --from-literal=FEISHU_APP_ID="$FEISHU_APP_ID" \
+  --from-literal=FEISHU_APP_SECRET="$FEISHU_APP_SECRET" \
+  --from-literal=FEISHU_VERIFICATION_TOKEN="$FEISHU_VERIFICATION_TOKEN" \
+  --from-literal=FEISHU_ENCRYPT_KEY="$FEISHU_ENCRYPT_KEY" \
+  --from-literal=FEISHU_APPROVAL_CHAT_ID="$FEISHU_APPROVAL_CHAT_ID"
+
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dataops-harness-runs
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dataops-harness-workspace
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+EOF
+```
+
+Then apply the unmodified Deployment and Service:
+
+```bash
+kubectl apply -f deploy/k8s/daemon.yaml
+kubectl rollout status deployment/dataops-harness-approval --timeout=60s
+```
+
+The Deployment runs one replica with a `Recreate` strategy because the filesystem
+`FileApprovalStore`, checkpoints, and git worktrees require a single writer. Do not scale it
+horizontally.
+
+Verify health and logs through the API server:
+
+```bash
+kubectl port-forward svc/dataops-harness-approval 8787:8787
+curl -fsS http://127.0.0.1:8787/healthz
+kubectl logs deployment/dataops-harness-approval --tail=100
+```
+
+The readiness probe polls `GET /healthz` every second with a one-second timeout so a healthy pod
+becomes ready quickly. The Service is `ClusterIP`; expose it to Feishu only through your own
+ingress or tunnel, and keep the public callback window short.
+
+### Kind CI gate
+
+GitHub Actions job `kind-approval` in [.github/workflows/ci.yml](../../.github/workflows/ci.yml)
+is the live container gate. It builds `dataops-harness:0.3.0`, loads it into a kind cluster,
+creates runtime-only Secret, ConfigMap, PersistentVolume, and PersistentVolumeClaim support
+objects, deploys `deploy/k8s/kind/feishu-emulator.yaml`, applies `deploy/k8s/daemon.yaml`
+unmodified, requires the pod to become ready in under 10 seconds, and drives a signed encrypted
+Feishu callback through the emulator to approve a real paused Run. It also verifies replay
+idempotency, an unsigned callback rejection, and callback latency (`p95 < 500 ms`,
+`max < 1 s`), then uploads `kind-approval-evidence.json` as the `kind-approval-evidence` artifact.
+
+Run the same harness locally when Docker, kind, and kubectl are available:
+
+```bash
+uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000
+uv run python tests/kind_approval_e2e.py \
+  --cluster dataops-approval \
+  --image dataops-harness:0.3.0 \
+  --manifest deploy/k8s/daemon.yaml \
+  --emulator-manifest deploy/k8s/kind/feishu-emulator.yaml \
+  --fixture-dir /tmp/dataops-kind-e2e \
+  --health-timeout 10 \
+  --evidence-file /tmp/kind-approval-evidence.json
+```
+
+Use `--fixture-only` to build and inspect the paused Run fixture without a cluster.
+
+
 ## Trigger and verify a paused Run
 
 1. Start a Fix Mode Run that reaches `AWAITING_APPROVAL` (see the CLI workflow in
@@ -316,6 +464,11 @@ credentials.
 | Clicking a button returns rejected with chat mismatch | Card action was submitted from a chat other than `FEISHU_APPROVAL_CHAT_ID`. | Click in the configured approval chat and verify the chat ID. |
 | Clicking a button returns rejected with decision conflict | Run is no longer `AWAITING_APPROVAL` or nonce state conflicts with an existing decision. | Inspect Run status and `approval_decisions.jsonl`; start a new Run if needed. |
 | Public callback URL is unreachable from Feishu | Codespaces port is private, daemon bound to `127.0.0.1`, or Codespace is stopped. | Verify public `GET /healthz`, check port visibility, bind `--host 0.0.0.0`, and keep the Codespace running during the smoke. |
+| `ImagePullBackOff` or `ErrImagePull` | Image `dataops-harness:0.3.0` is not present in the cluster or cannot be pulled. | For kind, run `kind load docker-image dataops-harness:0.3.0 --name dataops-approval`. For a remote registry, push the image, update `image`, and configure `imagePullSecrets`. |
+| `CrashLoopBackOff` at startup | Secret `dataops-harness-approval-secrets` is missing, or only a partial set of `FEISHU_*` variables is injected so the daemon fails closed. | Inspect `kubectl logs deployment/dataops-harness-approval` and `kubectl describe pod`. Create or update the Secret with all required variable names and restart the Deployment. |
+| Pod stays `Pending` | PersistentVolumeClaims `dataops-harness-runs` or `dataops-harness-workspace` are unbound, or no PersistentVolume or storage class matches. | Check `kubectl get pvc` and `kubectl describe pvc`. Create PVCs and a matching PersistentVolume or storage class before applying the Deployment. |
+| `Permission denied` on `/data/runs`, `/data/workspace`, or `/tmp` | Volume ownership is not UID/GID `10001`, or a process tried to write to the read-only root filesystem. | Make the PVC or hostPath writable by `10001:10001` (for example `chown -R 10001:10001`) and keep all writes under `/data/runs`, `/data/workspace`, or `/tmp`. |
+| Pod does not reach Ready or readiness probe fails | `/healthz` is not listening on `0.0.0.0:8787`, startup failed before serving, or the probe cannot connect on port `http`. | Check `kubectl describe pod` and `kubectl logs`, confirm the container args bind `0.0.0.0:8787`, and verify the readiness probe path `/healthz` and port name `http`. |
 
 ## Security notes
 
