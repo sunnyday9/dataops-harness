@@ -15,7 +15,9 @@ real Feishu credentials are required in CI.
 - When a Run enters `AWAITING_APPROVAL`, the background Feishu dispatcher polls `runs/` (every
   0.25 seconds by default) and posts one Card JSON 2.0 card with **Approve** and **Reject** buttons
   to the configured chat. `runs/<run_id>/feishu_notification.json` remembers the last card sent
-  for that Run state so polling never sends duplicates.
+  for that Run state so polling never sends duplicates. If the card action window expires while the
+  Run is still `AWAITING_APPROVAL`, the dispatcher posts a fresh card with new signed actions and
+  updates the marker.
 - `dataops-harness serve` exposes these routes:
   - `GET /healthz`: liveness probe returning `{"status": "ok"}`.
   - `POST /feishu/events`: Feishu URL verification and event callbacks.
@@ -24,7 +26,9 @@ real Feishu credentials are required in CI.
 - Both Feishu routes accept URL verification challenges and `card.action.trigger` payloads. The
   console mapping below is recommended, but either Feishu route can be used for either callback.
 - Inbound Feishu callbacks support plaintext and AES-256-CBC encrypted payloads, SHA-256 request
-  signature verification, and verification-token checks. Button values are signed with
+  signature verification, and verification-token checks. When signature headers are present, the
+  signature is verified over the raw body before payload decryption or parsing; unsigned non-URL
+  callbacks are rejected with `401 missing_signature_headers`. Button values are signed with
   HMAC-SHA256 using `DATAOPS_HARNESS_APPROVAL_SECRET` and bind the Run, incident, approval packet
   hash, decision, nonce, issue time, and expiry time.
 - An accepted click is translated into a signed approval decision token and applied through the
@@ -188,7 +192,8 @@ curl -fsS http://127.0.0.1:8787/healthz
   (`400 invalid_encrypted_payload`), missing signature headers (`401 missing_signature_headers`),
   invalid signature (`401 invalid_signature`), wrong verification token
   (`401 invalid_verification_token`), or unsupported schema (`400 unsupported_schema`) returns a
-  JSON error and audits `rejected`.
+  JSON error and audits `rejected`. Signed callbacks are authenticated over the raw body before
+  decryption, and unsigned non-URL callbacks are rejected with `401 missing_signature_headers`.
 - **Unsupported non-card event**: `200 {"msg": "ignored"}` and audit `ignored`.
 
 ### Card dispatcher state
@@ -199,8 +204,9 @@ curl -fsS http://127.0.0.1:8787/healthz
   `rejection_count`, chat ID, and an approval-secret fingerprint. Rejecting and re-entering
   `AWAITING_APPROVAL` changes the fingerprint and sends a fresh card for the new review round.
 - `runs/<run_id>/feishu_notification.json` stores the fingerprint, message ID, chat ID, and
-  expiry. It never stores raw secrets. Deleting it is not part of normal operation; the marker is
-  what prevents duplicate cards during repeated polling.
+  expiry. It never stores raw secrets. The marker prevents duplicate cards until its action window
+  expires; after expiry the dispatcher sends a fresh card with a new UUID, nonces, and signatures
+  while the Run remains `AWAITING_APPROVAL`.
 
 ## Local signed emulator verification (no real credentials)
 
@@ -306,7 +312,7 @@ credentials.
 | Callback returns `400 invalid_encrypted_payload` | Encrypt key mismatch or corrupted AES payload. | Match `FEISHU_ENCRYPT_KEY`; if Feishu encryption is disabled, plaintext JSON is accepted. |
 | Card never posts to the chat | Bot not in chat, wrong `FEISHU_APPROVAL_CHAT_ID`, app version not published/approved, missing `im:message:send_as_bot`, or Run is not `AWAITING_APPROVAL`. | Check `dataops-harness status <run_id>`, verify the bot and chat ID, confirm app version approval, and inspect daemon logs. |
 | Card posted once but not again after a new review round | Dispatcher fingerprint did not change, or new state is not `AWAITING_APPROVAL`. | Confirm the Run went through a new rejection/re-verification round and inspect `feishu_notification.json`. |
-| Clicking a button returns expired warning | Action exceeded `FEISHU_APPROVAL_ACTION_TTL_SECONDS`. | Use a fresh card or the CLI/HTTP signed decision path; the Run state is unchanged. |
+| Clicking a button returns expired warning | Action exceeded `FEISHU_APPROVAL_ACTION_TTL_SECONDS`. | The dispatcher reissues a fresh card while the Run remains `AWAITING_APPROVAL`; you can also use the CLI/HTTP signed decision path. Run state is unchanged. |
 | Clicking a button returns rejected with chat mismatch | Card action was submitted from a chat other than `FEISHU_APPROVAL_CHAT_ID`. | Click in the configured approval chat and verify the chat ID. |
 | Clicking a button returns rejected with decision conflict | Run is no longer `AWAITING_APPROVAL` or nonce state conflicts with an existing decision. | Inspect Run status and `approval_decisions.jsonl`; start a new Run if needed. |
 | Public callback URL is unreachable from Feishu | Codespaces port is private, daemon bound to `127.0.0.1`, or Codespace is stopped. | Verify public `GET /healthz`, check port visibility, bind `--host 0.0.0.0`, and keep the Codespace running during the smoke. |
