@@ -664,9 +664,28 @@ def resolve_pod_name(selector: str) -> str:
     return min(ready_names)
 
 
-def pod_exec(pod: str, command: Sequence[str]) -> str:
-    proc = kubectl("exec", pod, "--", *command, timeout=30.0)
+def pod_exec(pod: str, command: Sequence[str], *, timeout: float = 30.0) -> str:
+    proc = kubectl("exec", pod, "--", *command, timeout=timeout)
     return proc.stdout
+
+
+def refresh_container_dbt_views(pod: str) -> None:
+    """Rebuild dbt models in the container so copied DuckDB views use mounted paths."""
+    pod_exec(
+        pod,
+        [
+            "/bin/sh",
+            "-c",
+            (
+                "cd /data/workspace/dbt_project && "
+                "DATAOPS_DUCKDB_PATH=/data/workspace/lakehouse/prod/mart/warehouse.duckdb "
+                "DATAOPS_PROD_SILVER_DIR=/data/workspace/lakehouse/prod/silver "
+                "DBT_PARTIAL_PARSE=false "
+                "/app/.venv/bin/dbt run --full-refresh --profiles-dir ."
+            ),
+        ],
+        timeout=120.0,
+    )
 
 
 def pod_read_text(pod: str, absolute_path: str) -> str:
@@ -1005,6 +1024,7 @@ def run_kind_gate(args: argparse.Namespace) -> dict[str, Any]:
             )
 
         pod = resolve_pod_name(DAEMON_SELECTOR)
+        refresh_container_dbt_views(pod)
         message_record = wait_for_single_card(emulator_forward.base_url, timeout=30.0)
         card = message_record.get("card")
         if not isinstance(card, dict):

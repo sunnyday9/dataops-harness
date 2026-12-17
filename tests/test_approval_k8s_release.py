@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import threading
 import tomllib
@@ -471,6 +472,34 @@ def test_kind_approval_ci_job_contract() -> None:
     e2e_source = (REPO_ROOT / "tests/kind_approval_e2e.py").read_text(encoding="utf-8")
     assert 'kubectl("apply", "-f", str(manifest), timeout=60.0)' in e2e_source
     assert "callbacks={audits[-3:]}" in e2e_source
+    gate_source = e2e_source.split("def run_kind_gate(", 1)[1]
+    assert gate_source.index("refresh_container_dbt_views(pod)") < gate_source.index(
+        "approve_status, approve_payload, _ = http_json_request("
+    )
+
+
+def test_kind_gate_refreshes_container_dbt_views(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
+
+    def fake_kubectl(*args: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(["kubectl", *args], 0, "", "")
+
+    monkeypatch.setattr(_E2E, "kubectl", fake_kubectl)
+    _E2E.refresh_container_dbt_views("approval-pod-0")
+
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[:5] == ("exec", "approval-pod-0", "--", "/bin/sh", "-c")
+    shell_command = args[-1]
+    assert "cd /data/workspace/dbt_project" in shell_command
+    assert (
+        "DATAOPS_DUCKDB_PATH=/data/workspace/lakehouse/prod/mart/warehouse.duckdb" in shell_command
+    )
+    assert "DATAOPS_PROD_SILVER_DIR=/data/workspace/lakehouse/prod/silver" in shell_command
+    assert "DBT_PARTIAL_PARSE=false" in shell_command
+    assert "/app/.venv/bin/dbt run --full-refresh --profiles-dir ." in shell_command
+    assert kwargs == {"timeout": 120.0}
 
 
 def test_e2e_helpers_build_signed_card_action_and_validate_health_budget() -> None:
