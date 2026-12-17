@@ -456,8 +456,21 @@ def test_kind_approval_ci_job_contract() -> None:
     assert "kind-approval-evidence.json" in upload["with"]["path"]
     assert upload["with"]["if-no-files-found"] == "ignore"
 
+    diagnostics = next(
+        step for step in steps if step.get("name") == "Collect kind approval diagnostics"
+    )
+    assert diagnostics["if"] == "failure()"
+    for command in (
+        "kubectl logs deployment/dataops-harness-approval",
+        "cat /data/runs/feishu_callbacks.jsonl",
+        "git -C /data/workspace status --short",
+        "ls -ld /tmp /tmp/.duckdb",
+    ):
+        assert command in diagnostics["run"]
+
     e2e_source = (REPO_ROOT / "tests/kind_approval_e2e.py").read_text(encoding="utf-8")
     assert 'kubectl("apply", "-f", str(manifest), timeout=60.0)' in e2e_source
+    assert "callbacks={audits[-3:]}" in e2e_source
 
 
 def test_e2e_helpers_build_signed_card_action_and_validate_health_budget() -> None:

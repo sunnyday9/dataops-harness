@@ -160,6 +160,27 @@ jobs:
             --health-timeout 10 \
             --evidence-file "$RUNNER_TEMP/kind-approval-evidence.json"
 
+      - name: Collect kind approval diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -o wide || true
+          kubectl get events --sort-by=.metadata.creationTimestamp | tail -n 40 || true
+          kubectl describe deployment/dataops-harness-approval || true
+          kubectl logs deployment/dataops-harness-approval --tail=300 || true
+          kubectl logs deployment/feishu-emulator --tail=100 || true
+          kubectl exec deployment/dataops-harness-approval -- sh -c '
+            echo "--- callback audits ---";
+            cat /data/runs/feishu_callbacks.jsonl 2>&1 || true;
+            echo;
+            echo "--- workspace git ---";
+            git -C /data/workspace status --short 2>&1 || true;
+            git -C /data/workspace log -5 --oneline 2>&1 || true;
+            echo "--- paths ---";
+            ls -ld /tmp /tmp/.duckdb /tmp/.duckdb/extensions /data /data/runs /data/workspace /data/workspace/dbt_project 2>&1 || true;
+            echo "--- dbt project ---";
+            ls -la /data/workspace/dbt_project 2>&1 || true;
+          ' || true
+
       - name: Upload kind approval evidence
         if: always()
         uses: actions/upload-artifact@v7

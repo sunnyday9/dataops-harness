@@ -1064,12 +1064,16 @@ def run_kind_gate(args: argparse.Namespace) -> dict[str, Any]:
             timeout=120.0,
         )
         if approve_status != 200:
+            audits = pod_read_jsonl(pod, "/data/runs/feishu_callbacks.jsonl")
             raise AssertionError(
-                f"approve callback returned HTTP {approve_status}: {approve_payload}"
+                f"approve callback returned HTTP {approve_status}: {approve_payload}; "
+                f"callbacks={audits[-3:]}"
             )
         if (approve_payload.get("toast") or {}).get("type") != "success":
+            audits = pod_read_jsonl(pod, "/data/runs/feishu_callbacks.jsonl")
             raise AssertionError(
-                f"approve callback did not return success toast: {approve_payload}"
+                f"approve callback did not return success toast: {approve_payload}; "
+                f"callbacks={audits[-3:]}"
             )
         response_card = (approve_payload.get("card") or {}).get("data")
         if not isinstance(response_card, dict) or response_card.get("schema") != "2.0":
