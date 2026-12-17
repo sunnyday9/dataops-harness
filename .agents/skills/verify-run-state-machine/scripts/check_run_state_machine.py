@@ -1150,7 +1150,7 @@ def _prepare_awaiting_approval_run(
 
 
 def run_live_code_conformance() -> dict[str, Any]:
-    """Exercise real CheckpointStore, HarnessLoop, ContextCompactorHook, StopGateHook, and PromotionService."""
+    """Exercise real lifecycle, checkpoint, shadow, promotion, and signed approval paths."""
     policies = load_policies()
     checks: list[dict[str, Any]] = []
 
