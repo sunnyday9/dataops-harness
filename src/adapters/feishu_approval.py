@@ -247,6 +247,18 @@ def _normalized_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {str(name).lower(): str(value) for name, value in headers.items()}
 
 
+def _constant_time_text_equal(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+def _missing_signature_headers_error() -> FeishuProtocolError:
+    return FeishuProtocolError(
+        HTTPStatus.UNAUTHORIZED,
+        "missing Feishu signature headers",
+        code="missing_signature_headers",
+    )
+
+
 def feishu_request_signature(
     timestamp: str,
     nonce: str,
@@ -274,16 +286,12 @@ def verify_feishu_request_signature(
     values = [normalized.get(name) for name in _SIGNATURE_HEADER_NAMES]
     present_count = sum(1 for value in values if value is not None and value.strip())
     if present_count != len(_SIGNATURE_HEADER_NAMES):
-        raise FeishuProtocolError(
-            HTTPStatus.UNAUTHORIZED,
-            "missing Feishu signature headers",
-            code="missing_signature_headers",
-        )
+        raise _missing_signature_headers_error()
     timestamp = str(values[0]).strip()
     nonce = str(values[1]).strip()
     provided = str(values[2]).strip().lower()
     expected = feishu_request_signature(timestamp, nonce, encrypt_key, raw_body)
-    if not hmac.compare_digest(provided, expected):
+    if not _constant_time_text_equal(provided, expected):
         raise FeishuProtocolError(
             HTTPStatus.UNAUTHORIZED,
             "invalid Feishu request signature",
@@ -362,7 +370,7 @@ def decrypt_feishu_payload(encrypted: str, encrypt_key: str) -> dict[str, Any]:
             raise ValueError("invalid PKCS7 padding")
         plaintext = padded[:-pad_length].decode("utf-8")
         loaded = json.loads(plaintext)
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise FeishuProtocolError(
             HTTPStatus.BAD_REQUEST,
             "invalid encrypted Feishu payload",
@@ -517,7 +525,7 @@ def verify_feishu_action_value(
         _canonical_json_bytes(unsigned),
         hashlib.sha256,
     ).hexdigest()
-    if not hmac.compare_digest(action.signature.strip().lower(), expected):
+    if not _constant_time_text_equal(action.signature.strip().lower(), expected):
         raise FeishuActionError(
             "invalid_action_signature",
             "Approval action signature is invalid.",
@@ -1264,7 +1272,7 @@ class FeishuApprovalAdapter:
         try:
             decoded = raw_body.decode("utf-8")
             loaded = json.loads(decoded)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise FeishuProtocolError(
                 HTTPStatus.BAD_REQUEST,
                 "request body must be valid JSON",
@@ -1291,7 +1299,7 @@ class FeishuApprovalAdapter:
         return (
             isinstance(token, str)
             and bool(token)
-            and hmac.compare_digest(token, self.config.verification_token)
+            and _constant_time_text_equal(token, self.config.verification_token)
         )
 
     def _handle_url_verification(
@@ -1349,10 +1357,26 @@ class FeishuApprovalAdapter:
         path = urlsplit(route).path
         context = _CallbackContext(route=path)
         normalized_headers = _normalized_headers(headers)
+        signature_present = has_feishu_signature_headers(normalized_headers)
+        if signature_present:
+            try:
+                verify_feishu_request_signature(
+                    normalized_headers,
+                    raw_body,
+                    self.config.encrypt_key,
+                )
+            except FeishuProtocolError as exc:
+                return self._protocol_failure(context, exc, phase="signature")
 
         try:
             payload = self._decode_body(raw_body)
         except FeishuProtocolError as exc:
+            if not signature_present and exc.code == "invalid_encrypted_payload":
+                return self._protocol_failure(
+                    context,
+                    _missing_signature_headers_error(),
+                    phase="signature",
+                )
             return self._protocol_failure(context, exc, phase="decode")
 
         header = payload.get("header")
@@ -1371,20 +1395,12 @@ class FeishuApprovalAdapter:
                 token=token,
             )
 
-        try:
-            if not has_feishu_signature_headers(normalized_headers):
-                raise FeishuProtocolError(
-                    HTTPStatus.UNAUTHORIZED,
-                    "missing Feishu signature headers",
-                    code="missing_signature_headers",
-                )
-            verify_feishu_request_signature(
-                normalized_headers,
-                raw_body,
-                self.config.encrypt_key,
+        if not signature_present:
+            return self._protocol_failure(
+                context,
+                _missing_signature_headers_error(),
+                phase="signature",
             )
-        except FeishuProtocolError as exc:
-            return self._protocol_failure(context, exc, phase="signature")
 
         if token is not None and not self._token_matches(token):
             exc = FeishuProtocolError(
@@ -1489,7 +1505,7 @@ class FeishuApprovalAdapter:
         if isinstance(action_value, str):
             try:
                 action_value = json.loads(action_value)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return self._reject_business(
                     context,
                     reason="invalid_action_value",
