@@ -575,6 +575,18 @@ def test_e2e_helpers_build_signed_card_action_and_validate_health_budget() -> No
         _E2E.assert_no_secret_in_evidence({"detail": APPROVAL_SECRET}, [APPROVAL_SECRET])
 
 
+def test_kind_fixture_refuses_to_replace_unmarked_directory(tmp_path: Path) -> None:
+    protected = tmp_path / "existing-directory"
+    protected.mkdir()
+    sentinel = protected / "keep.txt"
+    sentinel.write_text("keep\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Refusing to replace existing non-fixture directory"):
+        _E2E.build_fixture(protected, run_id=RUN_ID, incident_id=INCIDENT_ID)
+
+    assert sentinel.read_text(encoding="utf-8") == "keep\n"
+
+
 def test_feishu_emulator_openapi_send_card_and_inspection() -> None:
     server = _EMULATOR.create_emulator_server("127.0.0.1", 0)
     host, port = server.server_address[:2]

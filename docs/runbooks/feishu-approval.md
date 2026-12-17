@@ -287,7 +287,6 @@ uv run python tests/kind_approval_e2e.py \
 
 Use `--fixture-only` to build and inspect the paused Run fixture without a cluster.
 
-
 ## Trigger and verify a paused Run
 
 1. Start a Fix Mode Run that reaches `AWAITING_APPROVAL` (see the CLI workflow in
@@ -465,7 +464,7 @@ credentials.
 | Clicking a button returns rejected with decision conflict | Run is no longer `AWAITING_APPROVAL` or nonce state conflicts with an existing decision. | Inspect Run status and `approval_decisions.jsonl`; start a new Run if needed. |
 | Public callback URL is unreachable from Feishu | Codespaces port is private, daemon bound to `127.0.0.1`, or Codespace is stopped. | Verify public `GET /healthz`, check port visibility, bind `--host 0.0.0.0`, and keep the Codespace running during the smoke. |
 | `ImagePullBackOff` or `ErrImagePull` | Image `dataops-harness:0.3.0` is not present in the cluster or cannot be pulled. | For kind, run `kind load docker-image dataops-harness:0.3.0 --name dataops-approval`. For a remote registry, push the image, update `image`, and configure `imagePullSecrets`. |
-| `CrashLoopBackOff` at startup | Secret `dataops-harness-approval-secrets` is missing, or only a partial set of `FEISHU_*` variables is injected so the daemon fails closed. | Inspect `kubectl logs deployment/dataops-harness-approval` and `kubectl describe pod`. Create or update the Secret with all required variable names and restart the Deployment. |
+| `CreateContainerConfigError` or `CrashLoopBackOff` at startup | Secret `dataops-harness-approval-secrets` is missing (configuration error), or only a partial set of `FEISHU_*` variables is injected so the daemon fails closed. | Inspect `kubectl logs deployment/dataops-harness-approval` and `kubectl describe pod`. Create or update the Secret with all required variable names and restart the Deployment. |
 | Pod stays `Pending` | PersistentVolumeClaims `dataops-harness-runs` or `dataops-harness-workspace` are unbound, or no PersistentVolume or storage class matches. | Check `kubectl get pvc` and `kubectl describe pvc`. Create PVCs and a matching PersistentVolume or storage class before applying the Deployment. |
 | `Permission denied` on `/data/runs`, `/data/workspace`, or `/tmp` | Volume ownership is not UID/GID `10001`, or a process tried to write to the read-only root filesystem. | Make the PVC or hostPath writable by `10001:10001` (for example `chown -R 10001:10001`) and keep all writes under `/data/runs`, `/data/workspace`, or `/tmp`. |
 | Pod does not reach Ready or readiness probe fails | `/healthz` is not listening on `0.0.0.0:8787`, startup failed before serving, or the probe cannot connect on port `http`. | Check `kubectl describe pod` and `kubectl logs`, confirm the container args bind `0.0.0.0:8787`, and verify the readiness probe path `/healthz` and port name `http`. |

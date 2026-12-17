@@ -73,6 +73,7 @@ EMULATOR_SELECTOR = (
 SERVICE_ACCOUNT_SECRET_NAME = "dataops-harness-approval-secrets"
 CONFIG_MAP_NAME = "dataops-harness-approval-config"
 EMULATOR_CONFIG_MAP_NAME = "feishu-emulator-script"
+_FIXTURE_MARKER = ".dataops-kind-e2e-fixture"
 
 _READ_TEXT_PY = (
     "import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'), end='')"
@@ -236,13 +237,6 @@ def build_fixture(
     _validate_safe_id("run_id", run_id)
     _validate_safe_id("incident_id", incident_id)
     seeded_workspace = REPO_ROOT / "workspace"
-    warehouse_path = seeded_workspace / WAREHOUSE_REL
-    if not warehouse_path.is_file():
-        raise FileNotFoundError(
-            f"Seeded workspace missing {WAREHOUSE_REL} under {seeded_workspace}. "
-            "Run `uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000` first."
-        )
-
     resolved_fixture = fixture_dir.expanduser().resolve()
     if resolved_fixture == REPO_ROOT or resolved_fixture == seeded_workspace:
         raise ValueError(f"Refusing to overwrite unsafe fixture directory: {resolved_fixture}")
@@ -251,8 +245,26 @@ def build_fixture(
             f"Fixture directory must not be inside the seeded workspace: {resolved_fixture}"
         )
     if resolved_fixture.exists():
+        marker = resolved_fixture / _FIXTURE_MARKER
+        if not resolved_fixture.is_dir() or not marker.is_file():
+            raise ValueError(
+                f"Refusing to replace existing non-fixture directory: {resolved_fixture}"
+            )
+
+    warehouse_path = seeded_workspace / WAREHOUSE_REL
+    if not warehouse_path.is_file():
+        raise FileNotFoundError(
+            f"Seeded workspace missing {WAREHOUSE_REL} under {seeded_workspace}. "
+            "Run `uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000` first."
+        )
+
+    if resolved_fixture.exists():
         shutil.rmtree(resolved_fixture)
     resolved_fixture.mkdir(parents=True)
+    (resolved_fixture / _FIXTURE_MARKER).write_text(
+        "dataops-harness kind approval E2E fixture\n",
+        encoding="utf-8",
+    )
 
     workspace = resolved_fixture / "workspace"
     runs_dir = resolved_fixture / "runs"
