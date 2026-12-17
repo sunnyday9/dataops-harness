@@ -98,3 +98,72 @@ jobs:
 
       - name: Run 14-scenario ablation verification
         run: uv run pytest tests/test_ablation_runner.py -k "test_ablation_runner_zero_token_dry_run_all_fourteen_scenarios" -v
+
+  kind-approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up OpenJDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Cache Spark/Delta Ivy artifacts
+        uses: actions/cache@v6
+        with:
+          path: ~/.ivy2
+          key: ${{ runner.os }}-ivy2-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ivy2-
+
+      - name: Sync dependencies
+        run: uv sync --locked --python 3.12
+
+      - name: Seed benchmark workspace
+        run: uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000
+
+      - name: Build approval daemon image
+        run: docker build --tag dataops-harness:0.3.0 .
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1.15.2
+        with:
+          version: v0.33.0
+          cluster_name: dataops-approval
+          wait: 120s
+
+      - name: Load approval daemon image into kind
+        run: kind load docker-image dataops-harness:0.3.0 --name dataops-approval
+
+      - name: Deploy approval daemon and approve a real paused Run
+        run: |
+          uv run python tests/kind_approval_e2e.py \
+            --cluster dataops-approval \
+            --image dataops-harness:0.3.0 \
+            --manifest deploy/k8s/daemon.yaml \
+            --emulator-manifest deploy/k8s/kind/feishu-emulator.yaml \
+            --fixture-dir "$RUNNER_TEMP/dataops-kind-e2e" \
+            --health-timeout 10 \
+            --evidence-file "$RUNNER_TEMP/kind-approval-evidence.json"
+
+      - name: Upload kind approval evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kind-approval-evidence
+          path: ${{ runner.temp }}/kind-approval-evidence.json
+          if-no-files-found: ignore
