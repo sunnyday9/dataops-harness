@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from src.core.playbooks import DEFAULT_SKILLS_DIR, list_lazy_playbooks
@@ -13,6 +14,27 @@ from src.core.playbooks import DEFAULT_SKILLS_DIR, list_lazy_playbooks
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_ROOT = REPO_ROOT / ".agents" / "skills"
 PLACEHOLDER_TOKENS = ("TODO", "TBD", "FIXME", "<FILL_", "PLACEHOLDER")
+APPROVAL_PLANE_WATCHED_PATHS = (
+    "src/adapters/approval_http.py",
+    "src/adapters/feishu_approval.py",
+    "src/core/approval_decisions.py",
+    "src/core/approval_tokens.py",
+    "src/core/approval_store.py",
+)
+FORMAL_WATCHED_PATHS = (
+    "src/core/context.py",
+    "src/core/loop.py",
+    "src/core/promotion.py",
+    "src/core/runner.py",
+    "src/core/shadow_verifier.py",
+    "src/hooks/stop_gate.py",
+    "src/hooks/compactor.py",
+    "src/hooks/anti_thrash.py",
+    "src/adapters/github_pr.py",
+    "src/adapters/shadow_backend.py",
+    *APPROVAL_PLANE_WATCHED_PATHS,
+    "configs/policies.yaml",
+)
 
 
 def _parse_frontmatter(skill_md: Path) -> dict[str, object]:
@@ -46,26 +68,19 @@ def test_project_skills_frontmatter_zero_placeholders_and_runtime_playbooks_inta
                 assert token not in body, f"Placeholder {token!r} found in {md_file}"
 
     formal_md = (SKILLS_ROOT / "verify-run-state-machine" / "SKILL.md").read_text(encoding="utf-8")
-    for expected_path in (
-        "src/core/context.py",
-        "src/core/loop.py",
-        "src/hooks/stop_gate.py",
-        "src/hooks/compactor.py",
-        "src/hooks/anti_thrash.py",
-        "src/core/promotion.py",
-        "src/core/runner.py",
-        "src/core/shadow_verifier.py",
-        "src/adapters/github_pr.py",
-        "src/adapters/shadow_backend.py",
-        "configs/policies.yaml",
-    ):
+    for expected_path in FORMAL_WATCHED_PATHS:
         assert expected_path in formal_md
         assert (REPO_ROOT / expected_path).is_file()
+    for approval_path in APPROVAL_PLANE_WATCHED_PATHS:
+        assert approval_path in FORMAL_WATCHED_PATHS
+        assert approval_path in formal_md
 
 
-def test_formal_verification_sync_commit_not_stale() -> None:
-    """Formal verification baseline commit must cover all recent state-machine edits."""
-    formal_md = (SKILLS_ROOT / "verify-run-state-machine" / "SKILL.md").read_text(encoding="utf-8")
+def _assert_formal_verification_sync_commit(repo_root: Path) -> str:
+    """Assert the formal skill sync marker covers all watched state/approval modules."""
+    formal_md = (
+        repo_root / ".agents" / "skills" / "verify-run-state-machine" / "SKILL.md"
+    ).read_text(encoding="utf-8")
     match = re.search(r"\*\*Last Verified Sync Commit\*\*:\s*`([0-9a-f]{7,40})`", formal_md)
     assert match is not None, (
         "Missing '**Last Verified Sync Commit**: `<sha>`' marker in "
@@ -74,7 +89,7 @@ def test_formal_verification_sync_commit_not_stale() -> None:
     sync_sha = match.group(1)
 
     rev = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", f"{sync_sha}^{{commit}}"],
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{sync_sha}^{{commit}}"],
         capture_output=True,
         text=True,
         check=False,
@@ -85,22 +100,12 @@ def test_formal_verification_sync_commit_not_stale() -> None:
         [
             "git",
             "-C",
-            str(REPO_ROOT),
+            str(repo_root),
             "log",
             f"{sync_sha}..HEAD",
             "--oneline",
             "--",
-            "src/core/context.py",
-            "src/core/loop.py",
-            "src/core/promotion.py",
-            "src/core/runner.py",
-            "src/core/shadow_verifier.py",
-            "src/hooks/stop_gate.py",
-            "src/hooks/compactor.py",
-            "src/hooks/anti_thrash.py",
-            "src/adapters/github_pr.py",
-            "src/adapters/shadow_backend.py",
-            "configs/policies.yaml",
+            *FORMAL_WATCHED_PATHS,
         ],
         capture_output=True,
         text=True,
@@ -108,16 +113,99 @@ def test_formal_verification_sync_commit_not_stale() -> None:
     )
     assert diff_log.returncode == 0, diff_log.stderr.strip()
     assert diff_log.stdout.strip() == "", (
-        "Covered state-machine/policy files changed after verify-run-state-machine "
+        "Covered state-machine/approval/policy files changed after verify-run-state-machine "
         f"sync commit {sync_sha}. Run /maintain-formal-verification-skill and update "
         f"'Last Verified Sync Commit':\n{diff_log.stdout.strip()}"
     )
+    return sync_sha
+
+
+def test_formal_verification_sync_commit_not_stale() -> None:
+    """Formal verification baseline commit must cover all recent state-machine and approval edits."""
+    sync_sha = _assert_formal_verification_sync_commit(REPO_ROOT)
+    assert sync_sha == "6dfadb7"
+
+
+def test_formal_verification_sync_commit_fails_on_break_link_drift(tmp_path: Path) -> None:
+    """Shared sync-commit checker must pass a clean temp baseline and fail on watched drift."""
+    repo = tmp_path / "temp-repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "-C", str(repo), "init", "-b", "main"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "formal-test"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "formal@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    for rel_path in FORMAL_WATCHED_PATHS:
+        target = repo / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("baseline\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "baseline watched files"],
+        check=True,
+        capture_output=True,
+    )
+    baseline_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    skill_md = repo / ".agents" / "skills" / "verify-run-state-machine" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True, exist_ok=True)
+    skill_md.write_text(
+        "---\n"
+        "name: verify-run-state-machine\n"
+        "description: Temporary baseline fixture for sync-commit drift negative control.\n"
+        "---\n\n"
+        "# Temporary Formal Verification Baseline\n\n"
+        f"**Last Verified Sync Commit**: `{baseline_sha}`\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "add", ".agents"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "record baseline sync commit"],
+        check=True,
+        capture_output=True,
+    )
+
+    assert _assert_formal_verification_sync_commit(repo) == baseline_sha
+
+    drifted = repo / "src" / "core" / "approval_decisions.py"
+    drifted.write_text("baseline\n# break-link drift\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "src/core/approval_decisions.py"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "break approval watch link"],
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(AssertionError, match="Covered state-machine"):
+        _assert_formal_verification_sync_commit(repo)
 
 
 def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
     tmp_path: Path,
 ) -> None:
-    """Run verify-run-state-machine checker and verify BFS, negative controls, and 8 live checks."""
+    """Run checker and verify 13 invariants, 9 negative controls, and 12 live checks."""
     formal_out = tmp_path / "formal_check.json"
     script = SKILLS_ROOT / "verify-run-state-machine" / "scripts" / "check_run_state_machine.py"
     proc = subprocess.run(
@@ -130,8 +218,21 @@ def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     data = json.loads(formal_out.read_text(encoding="utf-8"))
     assert data["passed"] is True
+    assert data["counts"] == {
+        "reachable_states": 554,
+        "explored_transitions": 1468,
+        "max_depth": 10,
+        "invariants_checked": 13,
+        "seeded_negative_controls": 9,
+        "live_conformance_checks": 12,
+    }
     assert data["bfs_model_check"]["passed"] is True
-    assert data["bfs_model_check"]["states_explored"] > 20
+    assert data["bfs_model_check"]["states_explored"] == 554
+    assert data["bfs_model_check"]["transitions_explored"] == 1468
+    assert data["bfs_model_check"]["max_depth"] == 10
+    assert data["bfs_model_check"]["invariants_checked"] == 13
+    assert data["bfs_model_check"]["violations"] == []
+    assert data["bfs_model_check"]["counterexample"] == []
     assert data["bfs_model_check"]["reachable_statuses"] == [
         "ABORTED_BUDGET",
         "ABORTED_THRASH",
@@ -141,6 +242,17 @@ def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
         "RESOLVED",
         "RUNNING",
     ]
+    cfg_text = (
+        SKILLS_ROOT / "verify-run-state-machine" / "specs" / "RunLifecycle.cfg"
+    ).read_text(encoding="utf-8")
+    cfg_invariants = [
+        line.strip()
+        for line in cfg_text.split("INVARIANTS", 1)[1].splitlines()
+        if line.strip()
+    ]
+    assert len(cfg_invariants) == 13
+    assert cfg_invariants == data["bfs_model_check"]["invariant_names"]
+
     controls = data["mutation_negative_control"]
     for key in (
         "bug_caught",
@@ -148,26 +260,92 @@ def test_formal_state_machine_skill_passes_bfs_negative_control_and_conformance(
         "github_pr_prod_mutation_caught",
         "reject_skips_reverify_caught",
         "unbounded_reject_caught",
+        "duplicate_approve_callback_caught",
+        "duplicate_reject_callback_caught",
+        "late_callback_caught",
+        "expired_callback_caught",
     ):
         assert controls[key] is True, f"Negative control {key} was not caught."
-    assert controls["github_pr_prod_mutation_violations"]
-    assert controls["reject_skips_reverify_violations"]
-    assert controls["unbounded_reject_violations"]
+    assert controls["seeded_negative_controls"] == 9
     assert set(controls["negative_controls"]) == {
         "direct_promote",
         "rollback_leak",
         "github_pr_prod_mutation",
         "reject_skips_reverify",
         "unbounded_reject",
+        "duplicate_approve_callback",
+        "duplicate_reject_callback",
+        "late_callback",
+        "expired_callback",
     }
+    for name, control in controls["negative_controls"].items():
+        assert control["caught"] is True, f"Negative control {name} was not caught."
+        assert control["violations"], f"Negative control {name} has no violations."
+        assert control["counterexample"], f"Negative control {name} has no counterexample."
+    assert any(
+        "DuplicateCallbackIdempotent" in violation
+        for violation in controls["negative_controls"]["duplicate_approve_callback"][
+            "violations"
+        ]
+    )
+    assert any(
+        "DuplicateCallbackIdempotent" in violation
+        for violation in controls["negative_controls"]["duplicate_reject_callback"][
+            "violations"
+        ]
+    )
+    assert any(
+        "LateCallbackRejected" in violation
+        for violation in controls["negative_controls"]["late_callback"]["violations"]
+    )
+    assert any(
+        "ExpiredCallbackRejected" in violation
+        for violation in controls["negative_controls"]["expired_callback"]["violations"]
+    )
+
     live = data["live_code_conformance"]
     assert live["passed"] is True
-    assert len(live["checks"]) == 8
+    assert len(live["checks"]) == 12
     assert all(c["passed"] for c in live["checks"])
-    assert [c["name"] for c in live["checks"]][-2:] == [
+    assert [c["name"] for c in live["checks"]] == [
+        "no_unapproved_promote_from_running",
+        "diagnosis_only_never_promotes",
+        "promotion_requires_green_shadow",
+        "bounded_rejections_and_turn_extension",
+        "terminal_resolved_absorbing",
+        "crash_resume_preserves_invariants",
         "closed_loop_reject_to_pr_promote",
         "anti_thrash_cumulative_strikes",
+        "duplicate_approve_callback_replay",
+        "duplicate_reject_callback_replay",
+        "expired_approval_token_rejected",
+        "late_approval_callback_rejected",
     ]
+
+
+def test_formal_check_skip_live_still_reports_model_counts(tmp_path: Path) -> None:
+    """--skip-live must preserve the finite model and negative-control report."""
+    formal_out = tmp_path / "formal_model_only.json"
+    script = SKILLS_ROOT / "verify-run-state-machine" / "scripts" / "check_run_state_machine.py"
+    proc = subprocess.run(
+        [sys.executable, str(script), "--skip-live", "--json-output", str(formal_out)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    data = json.loads(formal_out.read_text(encoding="utf-8"))
+    assert data["passed"] is True
+    assert data["counts"] == {
+        "reachable_states": 554,
+        "explored_transitions": 1468,
+        "max_depth": 10,
+        "invariants_checked": 13,
+        "seeded_negative_controls": 9,
+        "live_conformance_checks": 0,
+    }
+    assert data["live_code_conformance"] == {"passed": True, "checks": []}
 
 
 def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) -> None:
