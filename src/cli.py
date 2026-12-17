@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from src.adapters.approval_http import ApprovalDaemonApp, serve_approval_daemon
+from src.adapters.feishu_approval import FeishuConfig
 from src.adapters.github_pr import redact_url_credentials
 from src.core.approval_decisions import apply_approval_decision
 from src.core.approval_tokens import approval_secret_from_env
@@ -191,11 +192,13 @@ def main(
 
         if args.command == "serve":
             secret = approval_secret_from_env()
+            feishu_config = FeishuConfig.from_env_optional()
             app = ApprovalDaemonApp(
                 runs_dir=args.runs_dir,
                 secret=secret,
                 workspace=args.workspace,
                 policies_config=args.policies_config,
+                feishu_config=feishu_config,
             )
             serve_approval_daemon(app, host=args.host, port=args.port)
             return 0
