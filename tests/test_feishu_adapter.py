@@ -175,6 +175,20 @@ class _EmulatorHandler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         raw_body = self.rfile.read(length) if length > 0 else b""
+        if self.server.emulator.consume_truncated_send(self.path):
+            partial = b'{"code":0,"data"'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(partial)
+            self.wfile.flush()
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
         try:
             parsed_payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -211,6 +225,8 @@ class _FeishuEmulator:
         self.card_requests = 0
         self.unauthorized_once = False
         self.error_with_secret = False
+        self.truncate_next_send = False
+        self.truncated_sends = 0
         self._token_counter = 0
         self._valid_tokens: set[str] = set()
         self._server = _EmulatorHTTPServer(self)
@@ -228,6 +244,15 @@ class _FeishuEmulator:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=10)
+
+    def consume_truncated_send(self, path: str) -> bool:
+        parsed = urlsplit(path)
+        with self._lock:
+            if self.truncate_next_send and parsed.path == "/open-apis/im/v1/messages":
+                self.truncate_next_send = False
+                self.truncated_sends += 1
+                return True
+            return False
 
     def _authenticate(self, authorization: str | None) -> str | None:
         prefix = "Bearer "
@@ -1282,6 +1307,84 @@ def test_feishu_dispatcher_background_thread_polls_and_stops(tmp_path: Path) -> 
     assert len(sender.messages) == 1
 
 
+def test_feishu_dispatcher_resends_expired_card_with_fresh_actions(
+    tmp_path: Path,
+) -> None:
+    _, runs_dir, _ = _create_paused_run(tmp_path)
+    now = [1700000000.0]
+    sender = _RecordingSender()
+    dispatcher = FeishuApprovalDispatcher(
+        config=_make_feishu_config(action_ttl_seconds=60),
+        approval_secret=APPROVAL_SECRET,
+        runs_dir=runs_dir,
+        sender=sender,
+        poll_interval_seconds=0.01,
+        clock=lambda: now[0],
+    )
+    marker_path = runs_dir / "run-feishu" / NOTIFICATION_FILENAME
+
+    assert dispatcher.notify_run("run-feishu") is True
+    assert len(sender.messages) == 1
+    first = sender.messages[0]
+    first_approve = _extract_button_value(first["card"], "approve")
+    first_reject = _extract_button_value(first["card"], "reject")
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["expires_at"] == 1700000060
+
+    now[0] = 1700000059.0
+    assert dispatcher.notify_run("run-feishu") is False
+    assert len(sender.messages) == 1
+
+    now[0] = 1700000060.0
+    assert dispatcher.notify_run("run-feishu") is True
+    assert len(sender.messages) == 2
+    second = sender.messages[1]
+    second_approve = _extract_button_value(second["card"], "approve")
+    second_reject = _extract_button_value(second["card"], "reject")
+    verify_feishu_action_value(second_approve, secret=APPROVAL_SECRET)
+    verify_feishu_action_value(second_reject, secret=APPROVAL_SECRET)
+    assert second["uuid"] != first["uuid"]
+    assert second["message_id"] != first["message_id"]
+    assert second_approve["nonce"] != first_approve["nonce"]
+    assert second_reject["nonce"] != first_reject["nonce"]
+    assert second_approve["issued_at"] == 1700000060
+    assert second_reject["issued_at"] == 1700000060
+    assert second_approve["expires_at"] == 1700000120
+    assert second_reject["expires_at"] == 1700000120
+    assert second_approve["signature"] != first_approve["signature"]
+
+    updated_marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert updated_marker["message_id"] == second["message_id"]
+    assert updated_marker["sent_at"] == 1700000060
+    assert updated_marker["expires_at"] == 1700000120
+    assert dispatcher.notify_run("run-feishu") is False
+    assert len(sender.messages) == 2
+
+
+def test_feishu_dispatcher_recovers_from_truncated_send_response(
+    tmp_path: Path,
+) -> None:
+    _, runs_dir, _ = _create_paused_run(tmp_path)
+    with _running_emulator() as emulator:
+        emulator.truncate_next_send = True
+        config = _make_feishu_config(api_base_url=emulator.base_url)
+        dispatcher = FeishuApprovalDispatcher(
+            config=config,
+            approval_secret=APPROVAL_SECRET,
+            runs_dir=runs_dir,
+            sender=FeishuOpenApiClient(config, timeout_seconds=2.0),
+            poll_interval_seconds=0.02,
+            clock=lambda: 1700000000.0,
+        )
+        try:
+            dispatcher.start()
+            messages = emulator.wait_for_messages(1, timeout=5.0)
+        finally:
+            dispatcher.stop()
+        assert emulator.truncated_sends == 1
+        assert len(messages) == 1
+
+
 def test_feishu_adapter_reject_replay_expiry_and_state_conflicts(
     tmp_path: Path,
 ) -> None:
@@ -1646,9 +1749,9 @@ def test_feishu_protocol_errors_are_rejected_and_audited_without_state_change(
     assert _audit_records(runs_dir)[-1]["reason"] == "invalid_json"
 
     broken_encrypted = adapter.handle("/feishu/card", {}, b'{"encrypt":"***bad***"}')
-    assert broken_encrypted.status == 400
-    assert broken_encrypted.payload["code"] == "invalid_encrypted_payload"
-    assert _audit_records(runs_dir)[-1]["reason"] == "invalid_encrypted_payload"
+    assert broken_encrypted.status == 401
+    assert broken_encrypted.payload["code"] == "missing_signature_headers"
+    assert _audit_records(runs_dir)[-1]["reason"] == "missing_signature_headers"
 
     missing_headers = _post_signed_payload(
         adapter,
@@ -1747,6 +1850,276 @@ def test_feishu_protocol_errors_are_rejected_and_audited_without_state_change(
     assert checkpoint_store.read_events() == events_before
     assert checkpoint_store.load_latest().status == "AWAITING_APPROVAL"
     assert _decision_records(runs_dir, "run-feishu") == []
+
+
+def test_feishu_non_ascii_auth_values_are_rejected_and_audited(
+    tmp_path: Path,
+) -> None:
+    workspace, runs_dir, packet = _create_paused_run(tmp_path)
+    app = _make_feishu_daemon_app(
+        workspace,
+        runs_dir,
+        feishu_clock=lambda: 1700000000.0,
+    )
+    adapter = _feishu_adapter_for(app)
+    checkpoint_store = CheckpointStore(runs_dir, "run-feishu")
+    events_before = checkpoint_store.read_events()
+    card = _build_approval_card(
+        run_id="run-feishu",
+        incident_id="INC-FEISHU",
+        packet=packet,
+        issued_at=1700000000,
+        expires_at=1700003600,
+    )
+    approve_value = _extract_button_value(card, "approve")
+    non_ascii = "\u7b7e\u540d"
+
+    raw_body, headers = build_signed_feishu_request(
+        _card_action_event(approve_value, event_id="evt-non-ascii-auth"),
+        ENCRYPT_KEY,
+        encrypt=True,
+        timestamp="1700000000",
+        nonce="nonce-non-ascii-auth",
+        iv=FIXED_IV,
+    )
+    response = adapter.handle(
+        "/feishu/card",
+        {**headers, "X-Lark-Signature": non_ascii},
+        raw_body,
+    )
+    assert response.status == 401
+    assert response.payload["code"] == "invalid_signature"
+    audit = _audit_records(runs_dir)[-1]
+    assert audit["outcome"] == "rejected"
+    assert audit["reason"] == "invalid_signature"
+
+    url_body = json.dumps(
+        {
+            "type": "url_verification",
+            "token": non_ascii,
+            "challenge": "challenge-non-ascii",
+        }
+    ).encode("utf-8")
+    response = adapter.handle("/feishu/events", {}, url_body)
+    assert response.status == 401
+    assert response.payload["code"] == "invalid_verification_token"
+    audit = _audit_records(runs_dir)[-1]
+    assert audit["outcome"] == "rejected"
+    assert audit["reason"] == "invalid_verification_token"
+
+    forged_value = {**approve_value, "signature": non_ascii}
+    raw_body, headers = build_signed_feishu_request(
+        _card_action_event(forged_value, event_id="evt-non-ascii-action"),
+        ENCRYPT_KEY,
+        encrypt=True,
+        timestamp="1700000000",
+        nonce="nonce-non-ascii-action",
+        iv=FIXED_IV,
+    )
+    response = adapter.handle("/feishu/card", headers, raw_body)
+    assert response.status == 200
+    assert response.payload["toast"]["type"] == "error"
+    audit = _audit_records(runs_dir)[-1]
+    assert audit["outcome"] == "rejected"
+    assert audit["reason"] == "invalid_action_signature"
+    assert checkpoint_store.read_events() == events_before
+    assert checkpoint_store.load_latest().status == "AWAITING_APPROVAL"
+    assert _decision_records(runs_dir, "run-feishu") == []
+
+
+def test_feishu_malformed_json_shapes_are_rejected_and_audited(
+    tmp_path: Path,
+) -> None:
+    workspace, runs_dir, _ = _create_paused_run(tmp_path)
+    app = _make_feishu_daemon_app(
+        workspace,
+        runs_dir,
+        feishu_clock=lambda: 1700000000.0,
+    )
+    adapter = _feishu_adapter_for(app)
+    checkpoint_store = CheckpointStore(runs_dir, "run-feishu")
+    events_before = checkpoint_store.read_events()
+    malformed_cases = [
+        ("deeply_nested", b"[" * 30000 + b"]" * 30000),
+        ("huge_integer", b'{"n":' + b"1" * 5000 + b"}"),
+    ]
+    for label, raw_body in malformed_cases:
+        audits_before = len(_audit_records(runs_dir))
+        response = adapter.handle("/feishu/card", {}, raw_body)
+        assert response.status == 400, label
+        assert response.payload["code"] == "invalid_json", label
+        audits = _audit_records(runs_dir)
+        assert len(audits) == audits_before + 1, label
+        assert audits[-1]["outcome"] == "rejected", label
+        assert audits[-1]["reason"] == "invalid_json", label
+    assert checkpoint_store.read_events() == events_before
+    assert checkpoint_store.load_latest().status == "AWAITING_APPROVAL"
+
+
+def test_feishu_signature_checked_before_payload_decoding(
+    tmp_path: Path,
+) -> None:
+    workspace, runs_dir, packet = _create_paused_run(tmp_path)
+    app = _make_feishu_daemon_app(
+        workspace,
+        runs_dir,
+        feishu_clock=lambda: 1700000000.0,
+    )
+    adapter = _feishu_adapter_for(app)
+    checkpoint_store = CheckpointStore(runs_dir, "run-feishu")
+    events_before = checkpoint_store.read_events()
+    card = _build_approval_card(
+        run_id="run-feishu",
+        incident_id="INC-FEISHU",
+        packet=packet,
+        issued_at=1700000000,
+        expires_at=1700003600,
+    )
+    event = _card_action_event(
+        _extract_button_value(card, "approve"),
+        event_id="evt-signature-order",
+    )
+    raw_body, _ = build_signed_feishu_request(
+        event,
+        ENCRYPT_KEY,
+        encrypt=True,
+        timestamp="1700000000",
+        nonce="nonce-signature-order",
+        iv=FIXED_IV,
+    )
+    bad_encrypted = b'{"encrypt":"***not-base64***"}'
+    bad_timestamp = "1700000000"
+    bad_nonce = "nonce-bad-encrypted"
+    response = adapter.handle(
+        "/feishu/card",
+        {
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Lark-Request-Timestamp": bad_timestamp,
+            "X-Lark-Request-Nonce": bad_nonce,
+            "X-Lark-Signature": "0" * 64,
+        },
+        bad_encrypted,
+    )
+    assert response.status == 401
+    assert response.payload["code"] == "invalid_signature"
+    audit = _audit_records(runs_dir)[-1]
+    assert audit["outcome"] == "rejected"
+    assert audit["reason"] == "invalid_signature"
+    assert audit["phase"] == "signature"
+
+    signed_bad_headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Lark-Request-Timestamp": bad_timestamp,
+        "X-Lark-Request-Nonce": bad_nonce,
+        "X-Lark-Signature": feishu_request_signature(
+            bad_timestamp,
+            bad_nonce,
+            ENCRYPT_KEY,
+            bad_encrypted,
+        ),
+    }
+    response = adapter.handle("/feishu/card", signed_bad_headers, bad_encrypted)
+    assert response.status == 400
+    assert response.payload["code"] == "invalid_encrypted_payload"
+    audit = _audit_records(runs_dir)[-1]
+    assert audit["outcome"] == "rejected"
+    assert audit["reason"] == "invalid_encrypted_payload"
+
+    response = adapter.handle("/feishu/card", {}, raw_body)
+    assert response.status == 401
+    assert response.payload["code"] == "missing_signature_headers"
+    audit = _audit_records(runs_dir)[-1]
+    assert audit["outcome"] == "rejected"
+    assert audit["reason"] == "missing_signature_headers"
+    assert audit["phase"] == "signature"
+
+    ciphertext = json.loads(raw_body.decode("utf-8"))["encrypt"]
+    tampered = bytearray(base64.b64decode(ciphertext.encode("ascii")))
+    tampered[-1] ^= 0xFF
+    tampered_body = json.dumps(
+        {"encrypt": base64.b64encode(bytes(tampered)).decode("ascii")},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    response = adapter.handle("/feishu/card", {}, tampered_body)
+    assert response.status == 401
+    assert response.payload["code"] == "missing_signature_headers"
+    audit = _audit_records(runs_dir)[-1]
+    assert audit["outcome"] == "rejected"
+    assert audit["reason"] == "missing_signature_headers"
+    assert audit["phase"] == "signature"
+
+    assert checkpoint_store.read_events() == events_before
+    assert checkpoint_store.load_latest().status == "AWAITING_APPROVAL"
+    assert _decision_records(runs_dir, "run-feishu") == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError(f"Production git apply --check failed with {APP_SECRET}"),
+        PermissionError(f"workspace is not writable with {APP_SECRET}"),
+        subprocess.SubprocessError(f"git failed with {APP_SECRET}"),
+    ],
+    ids=["runtime", "permission", "subprocess"],
+)
+def test_feishu_card_action_backend_failure_is_rejected_and_audited(
+    tmp_path: Path,
+    failure: Exception,
+) -> None:
+    workspace, runs_dir, packet = _create_paused_run(tmp_path)
+
+    class _FailingService:
+        def __init__(self) -> None:
+            self.runs_dir = runs_dir
+
+        def approve(self, run_id: str) -> Any:
+            raise failure
+
+        def reject(self, run_id: str, reason: str, *, loop: Any = None) -> Any:
+            raise failure
+
+    app = ApprovalDaemonApp(
+        runs_dir=runs_dir,
+        secret=APPROVAL_SECRET,
+        workspace=workspace,
+        feishu_config=_make_feishu_config(),
+        feishu_clock=lambda: 1700000000.0,
+        service_resolver=lambda _run_id: _FailingService(),
+    )
+    checkpoint_store = CheckpointStore(runs_dir, "run-feishu")
+    events_before = checkpoint_store.read_events()
+    card = _build_approval_card(
+        run_id="run-feishu",
+        incident_id="INC-FEISHU",
+        packet=packet,
+        issued_at=1700000000,
+        expires_at=1700003600,
+        approve_nonce=f"nonce-backend-{type(failure).__name__}",
+    )
+    event = _card_action_event(
+        _extract_button_value(card, "approve"),
+        event_id="evt-backend-failure",
+    )
+    raw_body, headers = build_signed_feishu_request(
+        event,
+        ENCRYPT_KEY,
+        encrypt=True,
+        timestamp="1700000000",
+        nonce=f"nonce-request-{type(failure).__name__}",
+        iv=FIXED_IV,
+    )
+    result = app.handle("POST", "/feishu/card", headers, raw_body)
+    assert result.status == 200
+    assert result.payload["toast"]["type"] == "error"
+    assert result.payload["card"]["data"]["schema"] == "2.0"
+    assert checkpoint_store.read_events() == events_before
+    assert checkpoint_store.load_latest().status == "AWAITING_APPROVAL"
+    assert _decision_records(runs_dir, "run-feishu") == []
+    audit = _audit_records(runs_dir)[-1]
+    assert audit["outcome"] == "rejected"
+    assert audit["reason"] == "decision_failed"
+    assert APP_SECRET not in json.dumps(result.payload)
+    assert APP_SECRET not in json.dumps(audit)
 
 
 def test_feishu_http_routes_methods_limits_and_unconfigured_behavior(
