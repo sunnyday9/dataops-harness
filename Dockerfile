@@ -26,7 +26,7 @@ COPY configs/ ./configs/
 COPY skills/ ./skills/
 
 RUN uv sync --frozen --no-dev --python /usr/local/bin/python3.12 \
-    && rm -rf /root/.cache/uv
+    && rm -rf /tmp/.cache/uv /root/.cache/uv
 
 RUN groupadd --gid 10001 dataops \
     && useradd --uid 10001 --gid 10001 --home-dir /tmp --no-create-home --shell /usr/sbin/nologin dataops \
