@@ -13,10 +13,12 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import math
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -771,7 +773,12 @@ class FeishuOpenApiClient:
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
             raw = exc.read()
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        except (
+            urllib.error.URLError,
+            OSError,
+            TimeoutError,
+            http.client.HTTPException,
+        ) as exc:
             raise FeishuApiError(
                 f"Feishu API request failed: {type(exc).__name__}",
                 code="network_error",
@@ -1048,6 +1055,18 @@ def _read_notification_marker(path: Path) -> dict[str, Any] | None:
     except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     return loaded if isinstance(loaded, dict) else None
+
+
+def _notification_marker_is_active(
+    marker: Mapping[str, Any],
+    now_ts: int,
+) -> bool:
+    expires_at = marker.get("expires_at")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return False
+    if isinstance(expires_at, float) and not math.isfinite(expires_at):
+        return False
+    return now_ts < expires_at
 
 
 def _notification_fingerprint(
@@ -1617,6 +1636,13 @@ class FeishuApprovalAdapter:
                 message="Run can no longer accept this approval decision.",
                 detail=self._redact_secrets(str(exc)),
             )
+        except (RuntimeError, PermissionError, subprocess.SubprocessError) as exc:
+            return self._reject_business(
+                context,
+                reason="decision_failed",
+                message="Approval decision could not be applied.",
+                detail=self._redact_secrets(str(exc)),
+            )
 
         if result.replayed:
             response = _replay_response(
@@ -1709,17 +1735,22 @@ class FeishuApprovalDispatcher:
         marker_path = self.runs_dir / run_id / NOTIFICATION_FILENAME
         with exclusive_file_lock("feishu-notification", marker_path):
             marker = _read_notification_marker(marker_path)
+            now_ts = int(self._clock())
             if (
                 marker is not None
                 and marker.get("fingerprint") == fingerprint
                 and isinstance(marker.get("message_id"), str)
                 and bool(marker.get("message_id"))
+                and _notification_marker_is_active(marker, now_ts)
             ):
                 return False
 
-            issued_at = int(self._clock())
+            issued_at = now_ts
             expires_at = issued_at + self.config.action_ttl_seconds
-            nonce_prefix = f"feishu-{fingerprint[:40]}"
+            card_seed = hashlib.sha256(
+                f"{fingerprint}:{issued_at}".encode()
+            ).hexdigest()
+            nonce_prefix = f"feishu-{card_seed[:40]}"
             card = build_feishu_approval_card(
                 run_id=run_id,
                 incident_id=state.incident.incident_id,
@@ -1731,7 +1762,7 @@ class FeishuApprovalDispatcher:
                 reject_nonce=f"{nonce_prefix}-reject",
                 approval_secret=self._approval_secret,
             )
-            uuid = f"dataops-{fingerprint[:40]}"
+            uuid = f"dataops-{card_seed[:40]}"
             try:
                 message_id = self._sender.send_card(chat_id, card, uuid=uuid)
                 if not isinstance(message_id, str) or not message_id.strip():
