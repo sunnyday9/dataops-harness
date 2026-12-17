@@ -18,11 +18,15 @@ VARIABLES
     shadow_green,           \* TRUE iff latest ShadowOverlay verification passed
     approval_packet_ready,  \* TRUE iff ApprovalPacket is recorded in AWAITING_APPROVAL
     prod_mutated,           \* TRUE iff PromotionService mutated production workspace/storage
-    pr_promoted             \* TRUE iff GitHub PR Promotion delivered an incident branch/PR
+    pr_promoted,            \* TRUE iff GitHub PR Promotion delivered an incident branch/PR
+    callback_result,        \* "none" | "applied" | "duplicate" | "late" | "expired"
+    callback_effect_count,  \* Effects applied by the most recently processed callback token
+    approval_effect_count   \* Promotion effects applied by approve callbacks
 
 vars == <<status, resolution_mode, promotion_strategy, turn, max_turns,
           rejection_count, thrash_strikes, shadow_green, approval_packet_ready,
-          prod_mutated, pr_promoted>>
+          prod_mutated, pr_promoted, callback_result, callback_effect_count,
+          approval_effect_count>>
 
 RunStatuses == {
     "RUNNING",
@@ -44,6 +48,8 @@ TerminalStatuses == {
     "FAILED_ERROR"
 }
 
+CallbackResults == {"none", "applied", "duplicate", "late", "expired"}
+
 TypeOK ==
     /\ status \in RunStatuses
     /\ resolution_mode \in {"fix", "diagnosis_only"}
@@ -56,6 +62,9 @@ TypeOK ==
     /\ approval_packet_ready \in BOOLEAN
     /\ prod_mutated \in BOOLEAN
     /\ pr_promoted \in BOOLEAN
+    /\ callback_result \in CallbackResults
+    /\ callback_effect_count \in 0..2
+    /\ approval_effect_count \in 0..2
 
 Init ==
     /\ status = "RUNNING"
@@ -69,6 +78,9 @@ Init ==
     /\ approval_packet_ready = FALSE
     /\ prod_mutated = FALSE
     /\ pr_promoted = FALSE
+    /\ callback_result = "none"
+    /\ callback_effect_count = 0
+    /\ approval_effect_count = 0
 
 ToolStepClean ==
     /\ status = "RUNNING"
@@ -77,7 +89,8 @@ ToolStepClean ==
     /\ shadow_green' = FALSE
     /\ approval_packet_ready' = FALSE
     /\ UNCHANGED <<status, resolution_mode, promotion_strategy, max_turns,
-                   rejection_count, thrash_strikes, prod_mutated, pr_promoted>>
+                   rejection_count, thrash_strikes, prod_mutated, pr_promoted,
+                   callback_result, callback_effect_count, approval_effect_count>>
 
 ToolStepThrashStrike ==
     /\ status = "RUNNING"
@@ -88,7 +101,8 @@ ToolStepThrashStrike ==
     /\ shadow_green' = FALSE
     /\ approval_packet_ready' = FALSE
     /\ UNCHANGED <<status, resolution_mode, promotion_strategy, max_turns,
-                   rejection_count, prod_mutated, pr_promoted>>
+                   rejection_count, prod_mutated, pr_promoted,
+                   callback_result, callback_effect_count, approval_effect_count>>
 
 AntiThrashAbort ==
     /\ status = "RUNNING"
@@ -98,7 +112,8 @@ AntiThrashAbort ==
     /\ thrash_strikes' = thrash_strikes + 1
     /\ status' = "ABORTED_THRASH"
     /\ UNCHANGED <<resolution_mode, promotion_strategy, max_turns, rejection_count,
-                   shadow_green, approval_packet_ready, prod_mutated, pr_promoted>>
+                   shadow_green, approval_packet_ready, prod_mutated, pr_promoted,
+                   callback_result, callback_effect_count, approval_effect_count>>
 
 BudgetAbort ==
     /\ status = "RUNNING"
@@ -106,7 +121,8 @@ BudgetAbort ==
     /\ status' = "ABORTED_BUDGET"
     /\ UNCHANGED <<resolution_mode, promotion_strategy, turn, max_turns,
                    rejection_count, thrash_strikes, shadow_green,
-                   approval_packet_ready, prod_mutated, pr_promoted>>
+                   approval_packet_ready, prod_mutated, pr_promoted,
+                   callback_result, callback_effect_count, approval_effect_count>>
 
 CostOrWallClockBudgetAbort ==
     /\ status = "RUNNING"
@@ -115,14 +131,16 @@ CostOrWallClockBudgetAbort ==
     /\ status' = "ABORTED_BUDGET"
     /\ UNCHANGED <<resolution_mode, promotion_strategy, max_turns, rejection_count,
                    thrash_strikes, shadow_green, approval_packet_ready,
-                   prod_mutated, pr_promoted>>
+                   prod_mutated, pr_promoted, callback_result, callback_effect_count,
+                   approval_effect_count>>
 
 UnexpectedErrorAbort ==
     /\ status = "RUNNING"
     /\ status' = "FAILED_ERROR"
     /\ UNCHANGED <<resolution_mode, promotion_strategy, turn, max_turns,
                    rejection_count, thrash_strikes, shadow_green,
-                   approval_packet_ready, prod_mutated, pr_promoted>>
+                   approval_packet_ready, prod_mutated, pr_promoted,
+                   callback_result, callback_effect_count, approval_effect_count>>
 
 StopDiagnosisOnly ==
     /\ status = "RUNNING"
@@ -132,7 +150,8 @@ StopDiagnosisOnly ==
     /\ status' = "DIAGNOSED"
     /\ UNCHANGED <<resolution_mode, promotion_strategy, max_turns, rejection_count,
                    thrash_strikes, shadow_green, approval_packet_ready,
-                   prod_mutated, pr_promoted>>
+                   prod_mutated, pr_promoted, callback_result, callback_effect_count,
+                   approval_effect_count>>
 
 StopFixShadowFail ==
     /\ status = "RUNNING"
@@ -142,7 +161,8 @@ StopFixShadowFail ==
     /\ shadow_green' = FALSE
     /\ approval_packet_ready' = FALSE
     /\ UNCHANGED <<status, resolution_mode, promotion_strategy, max_turns,
-                   rejection_count, thrash_strikes, prod_mutated, pr_promoted>>
+                   rejection_count, thrash_strikes, prod_mutated, pr_promoted,
+                   callback_result, callback_effect_count, approval_effect_count>>
 
 StopFixShadowPass ==
     /\ status = "RUNNING"
@@ -153,7 +173,8 @@ StopFixShadowPass ==
     /\ approval_packet_ready' = TRUE
     /\ status' = "AWAITING_APPROVAL"
     /\ UNCHANGED <<resolution_mode, promotion_strategy, max_turns, rejection_count,
-                   thrash_strikes, prod_mutated, pr_promoted>>
+                   thrash_strikes, prod_mutated, pr_promoted, callback_result,
+                   callback_effect_count, approval_effect_count>>
 
 CrashResumeCheckpoint ==
     /\ status \in {"RUNNING", "AWAITING_APPROVAL"}
@@ -170,8 +191,10 @@ HiTLReject ==
     /\ shadow_green' = FALSE
     /\ approval_packet_ready' = FALSE
     /\ status' = "RUNNING"
+    /\ callback_result' = "applied"
+    /\ callback_effect_count' = 1
     /\ UNCHANGED <<resolution_mode, promotion_strategy, turn, thrash_strikes,
-                   prod_mutated, pr_promoted>>
+                   prod_mutated, pr_promoted, approval_effect_count>>
 
 \* local_replay Promotion: applies the diff to the production checkout and commits.
 HiTLApproveLocalPromote ==
@@ -183,6 +206,9 @@ HiTLApproveLocalPromote ==
     /\ prod_mutated' = TRUE
     /\ pr_promoted' = FALSE
     /\ status' = "RESOLVED"
+    /\ callback_result' = "applied"
+    /\ callback_effect_count' = 1
+    /\ approval_effect_count' = 1
     /\ UNCHANGED <<resolution_mode, promotion_strategy, turn, max_turns,
                    rejection_count, thrash_strikes, shadow_green, approval_packet_ready>>
 
@@ -197,7 +223,8 @@ HiTLApproveLocalRollback ==
     /\ pr_promoted' = FALSE
     /\ status' = "AWAITING_APPROVAL"
     /\ UNCHANGED <<resolution_mode, promotion_strategy, turn, max_turns,
-                   rejection_count, thrash_strikes, shadow_green, approval_packet_ready>>
+                   rejection_count, thrash_strikes, shadow_green, approval_packet_ready,
+                   callback_result, callback_effect_count, approval_effect_count>>
 
 \* github_pr Promotion: pushes an incident branch and opens or updates a PR without touching
 \* the production checkout.
@@ -210,6 +237,9 @@ HiTLApprovePRPromote ==
     /\ pr_promoted' = TRUE
     /\ prod_mutated' = FALSE
     /\ status' = "RESOLVED"
+    /\ callback_result' = "applied"
+    /\ callback_effect_count' = 1
+    /\ approval_effect_count' = 1
     /\ UNCHANGED <<resolution_mode, promotion_strategy, turn, max_turns,
                    rejection_count, thrash_strikes, shadow_green, approval_packet_ready>>
 
@@ -224,7 +254,42 @@ HiTLApprovePRFailure ==
     /\ prod_mutated' = FALSE
     /\ status' = "AWAITING_APPROVAL"
     /\ UNCHANGED <<resolution_mode, promotion_strategy, turn, max_turns,
-                   rejection_count, thrash_strikes, shadow_green, approval_packet_ready>>
+                   rejection_count, thrash_strikes, shadow_green, approval_packet_ready,
+                   callback_result, callback_effect_count, approval_effect_count>>
+
+\* Duplicate/replayed signed callback (same nonce): idempotent, never applies a second effect
+\* even after the Run has left AWAITING_APPROVAL via reject or approve, or re-entered a later
+\* approval pause after a rejection.
+HiTLDuplicateCallbackReplay ==
+    /\ callback_result \in {"applied", "duplicate"}
+    /\ (status = "RESOLVED" \/ rejection_count > 0)
+    /\ callback_result' = "duplicate"
+    /\ UNCHANGED <<status, resolution_mode, promotion_strategy, turn, max_turns,
+                   rejection_count, thrash_strikes, shadow_green, approval_packet_ready,
+                   prod_mutated, pr_promoted, callback_effect_count, approval_effect_count>>
+
+\* Late fresh callback arriving after a decision or after leaving AWAITING_APPROVAL:
+\* rejected with no Run-state change and zero callback effects.
+HiTLLateCallbackRejected ==
+    /\ status /= "AWAITING_APPROVAL"
+    /\ (status = "RESOLVED" \/ rejection_count > 0)
+    /\ callback_result /= "late"
+    /\ callback_result' = "late"
+    /\ callback_effect_count' = 0
+    /\ UNCHANGED <<status, resolution_mode, promotion_strategy, turn, max_turns,
+                   rejection_count, thrash_strikes, shadow_green, approval_packet_ready,
+                   prod_mutated, pr_promoted, approval_effect_count>>
+
+\* Expired approval token/callback while AWAITING_APPROVAL: rejected with no state change
+\* and zero callback effects; a later fresh valid token may still decide the Run.
+HiTLExpiredCallbackRejected ==
+    /\ status = "AWAITING_APPROVAL"
+    /\ callback_result /= "expired"
+    /\ callback_result' = "expired"
+    /\ callback_effect_count' = 0
+    /\ UNCHANGED <<status, resolution_mode, promotion_strategy, turn, max_turns,
+                   rejection_count, thrash_strikes, shadow_green, approval_packet_ready,
+                   prod_mutated, pr_promoted, approval_effect_count>>
 
 TerminalStutter ==
     /\ status \in TerminalStatuses
@@ -246,6 +311,9 @@ Next ==
     \/ HiTLApproveLocalRollback
     \/ HiTLApprovePRPromote
     \/ HiTLApprovePRFailure
+    \/ HiTLDuplicateCallbackReplay
+    \/ HiTLLateCallbackRejected
+    \/ HiTLExpiredCallbackRejected
     \/ TerminalStutter
 
 Spec == Init /\ [][Next]_vars
@@ -280,5 +348,28 @@ BoundedRejections ==
 TurnBudgetBounded ==
     /\ max_turns <= InitMaxTurns + MaxRejections * ExtTurns
     /\ (status = "RUNNING" => turn <= max_turns)
+
+\* Approval callback safety: duplicate, late, expired, and exactly-once semantics.
+DuplicateCallbackIdempotent ==
+    (callback_result = "duplicate") =>
+        (callback_effect_count = 1 /\
+         (status = "RESOLVED" \/ rejection_count > 0) /\
+         (status /= "RESOLVED" \/ approval_effect_count = 1))
+
+LateCallbackRejected ==
+    (callback_result = "late") =>
+        (callback_effect_count = 0 /\
+         (status = "RESOLVED" \/ rejection_count > 0))
+
+ExpiredCallbackRejected ==
+    (callback_result = "expired") =>
+        (status = "AWAITING_APPROVAL" /\ callback_effect_count = 0)
+
+ApprovalDecisionAppliedOnce ==
+    /\ callback_effect_count <= 1
+    /\ approval_effect_count <= 1
+    /\ (callback_result \in {"none", "late", "expired"} => callback_effect_count = 0)
+    /\ (callback_result \in {"applied", "duplicate"} => callback_effect_count = 1)
+    /\ (approval_effect_count = 1 => status = "RESOLVED")
 
 =============================================================================
