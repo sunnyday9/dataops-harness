@@ -579,4 +579,3 @@ def test_validate_live_gate_evidence_accepts_complete_proof_and_fails_closed(
         mutate(candidate)
         with pytest.raises((AssertionError, TypeError)):
             gate.validate_live_gate_evidence(candidate)
-

@@ -1446,7 +1446,7 @@ class ObservedKubernetesBackend(KubernetesSparkBackend):
                     f"{status.message}"
                 )
             try:
-                last_logs = self._collect_pod_logs(handle.job_name)
+                last_logs = self._collect_pod_logs(handle)
             except RemoteSparkTransportError:
                 last_logs = ""
             configmap = self._get_configmap(artifact_configmap_name(handle.job_name))

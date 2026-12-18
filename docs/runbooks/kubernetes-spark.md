@@ -87,7 +87,7 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
   cancel and timeout paths still have evidence. The runner POSTs a per-Job ConfigMap
   `<job_name>-metrics` through the Kubernetes REST API (`/api/v1/namespaces/<ns>/configmaps`)
   using its ServiceAccount token and CA. On `409 Conflict` it GETs the existing ConfigMap,
-  verifies the `dataops-harness/remote-spark-job` label and payload-hash annotation, and PUTs
+  verifies the `dataops-harness/remote-spark-job` label, payload hash, and owning Job UID, and PUTs
   with the current `resourceVersion`. The ConfigMap stores the exact raw JSON text under
   `data: {spark_metrics.json: "..."}` and is validated again on fetch.
 - **Lifecycle files**: terminal runs write `runs/<run_id>/remote_spark/<job_name>.log`,
@@ -105,9 +105,10 @@ value) fail closed; use small summaries in `spark_metrics.json` and keep large d
   `_run_remote_job` both order operations as `cancel -> fetch_logs -> fetch_metrics -> teardown`.
   `KubernetesSparkBackend.cancel` deletes only the Job (background cascade, non-blocking) so the
   metrics ConfigMap remains readable until teardown; logs are cached from before deletion.
-- `teardown` foreground-deletes the Job with wait and a bounded timeout, lists and deletes any
-  owned leftover Pods, deletes `<job_name>-metrics`, then verifies the Job, owned Pods, and
-  ConfigMap are all absent. Any remaining resource raises `RemoteSparkTransportError`, and the
+- `teardown` requests foreground deletion of the Job and polls until it disappears. It deletes
+  leftover Pods whose owner UID matches the Job, then deletes the matching metrics ConfigMap.
+  Every deletion carries the resource UID as a precondition. The backend verifies all three
+  resources are absent. Any remaining resource raises `RemoteSparkTransportError`, and the
   kind gate retries/asserts cleanup independently as the admin user.
 
 ## Build and load the image

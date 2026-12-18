@@ -18,6 +18,7 @@ from typing import Any
 
 from src.adapters.kubernetes_spark import (
     COMPONENT_LABEL,
+    JOB_UID_ANNOTATION,
     MANAGED_ANNOTATION,
     MANAGED_LABEL,
     METRICS_CONFIGMAP_KEY,
@@ -156,6 +157,7 @@ def build_metrics_configmap_body(
     configmap_name: str,
     job_name: str,
     payload_hash: str,
+    job_uid: str,
 ) -> dict[str, Any]:
     """Build the ConfigMap manifest carrying the exact Spark metrics string."""
 
@@ -175,6 +177,7 @@ def build_metrics_configmap_body(
             "annotations": {
                 MANAGED_ANNOTATION: "true",
                 PAYLOAD_HASH_ANNOTATION: payload_hash,
+                JOB_UID_ANNOTATION: job_uid,
             },
         },
         "data": {METRICS_CONFIGMAP_KEY: metrics_json},
@@ -233,6 +236,7 @@ def upload_metrics_artifact(
     configmap_name: str,
     job_name: str,
     payload_hash: str,
+    job_uid: str,
     api_base_url: str | None = None,
     token_path: Path = SA_TOKEN_PATH,
     ca_path: Path = SA_CA_PATH,
@@ -247,6 +251,7 @@ def upload_metrics_artifact(
         configmap_name=configmap_name,
         job_name=job_name,
         payload_hash=payload_hash,
+        job_uid=job_uid,
     )
     headers: dict[str, str] = {
         "Content-Type": "application/json",
@@ -310,6 +315,7 @@ def upload_metrics_artifact(
         existing_labels.get(POD_JOB_LABEL) != job_name
         or existing_annotations.get(MANAGED_ANNOTATION) != "true"
         or existing_annotations.get(PAYLOAD_HASH_ANNOTATION) != payload_hash
+        or existing_annotations.get(JOB_UID_ANNOTATION) != job_uid
     ):
         raise KubernetesArtifactUploadError(
             f"ConfigMap {configmap_name!r} already exists for a different Spark job or payload."
@@ -339,6 +345,7 @@ def upload_metrics_from_env(
     configmap_name = _required_env(resolved_env, "REMOTE_SPARK_ARTIFACT_CONFIGMAP")
     job_name = _required_env(resolved_env, "REMOTE_SPARK_JOB_NAME")
     payload_hash = _required_env(resolved_env, "REMOTE_SPARK_PAYLOAD_HASH")
+    job_uid = _required_env(resolved_env, "REMOTE_SPARK_JOB_UID")
     configured_path = resolved_env.get("REMOTE_SPARK_METRICS_PATH") or METRICS_MOUNT_PATH
     path = Path(metrics_path) if metrics_path is not None else Path(configured_path)
     if not path.is_file():
@@ -350,6 +357,7 @@ def upload_metrics_from_env(
         configmap_name=configmap_name,
         job_name=job_name,
         payload_hash=payload_hash,
+        job_uid=job_uid,
     )
 
 

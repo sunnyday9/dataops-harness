@@ -13,6 +13,7 @@ import pytest
 
 from src.adapters._shadow_models import ShadowContext
 from src.adapters.kubernetes_spark import (
+    JOB_UID_ANNOTATION,
     KUBERNETES_PROVIDER_NAME,
     MANAGED_ANNOTATION,
     METRICS_CONFIGMAP_KEY,
@@ -82,7 +83,9 @@ def _request(
         run_id=run_id,
         job_path="smoke.py",
         script_sha256="a" * 64,
-        args=args if args is not None else ["--raw-dir", "/work/source", "--output-dir", "/work/output"],
+        args=args
+        if args is not None
+        else ["--raw-dir", "/work/source", "--output-dir", "/work/output"],
         raw_dir="/work/source",
         silver_read_dir="/work/prod-silver",
         silver_output_dir="/work/output",
@@ -137,7 +140,16 @@ class FakeKubernetesApi:
         if rest[0] == "get":
             return self._get(rest)
         if rest[0] == "delete":
-            return self._delete(rest)
+            endpoint = rest[1].removeprefix("--raw=")
+            resource, name = endpoint.rsplit("/", 2)[-2:]
+            objects = {"jobs": self.jobs, "pods": self.pods, "configmaps": self.configmaps}
+            obj = objects[resource].get(name)
+            if obj is None:
+                return KubectlResult(1, "", "Error from server (NotFound)")
+            options = json.loads(input_text or "")
+            if options.get("preconditions") != {"uid": obj["metadata"]["uid"]}:
+                return KubectlResult(1, "", "UID precondition failed")
+            return self._delete(["delete", resource.removesuffix("s"), name])
         if rest[0] == "logs":
             return self._logs(rest)
         return KubectlResult(1, "", f"unsupported fake kubectl command: {argv}")
@@ -191,6 +203,8 @@ class FakeKubernetesApi:
             "kind": "Pod",
             "metadata": {
                 "name": pod_name,
+                "uid": f"uid-{pod_name}",
+                "ownerReferences": [{"kind": "Job", "name": name, "uid": job["metadata"]["uid"]}],
                 "namespace": self.namespace,
                 "creationTimestamp": "2026-01-01T00:00:00Z",
                 "labels": copy.deepcopy(template["metadata"]["labels"]),
@@ -295,13 +309,11 @@ class FakeKubernetesApi:
                     continue
                 job = self.jobs.pop(name)
                 if self.delete_job_removes_pods:
-                    labels = (job.get("metadata") or {}).get("labels") or {}
-                    job_selector = job["spec"]["template"]["metadata"]["labels"][POD_JOB_LABEL]
+                    job_uid = job["metadata"]["uid"]
                     for pod_name, pod in list(self.pods.items()):
-                        pod_labels = (pod.get("metadata") or {}).get("labels") or {}
-                        if pod_labels.get(POD_JOB_LABEL) == job_selector:
+                        owners = pod["metadata"].get("ownerReferences", [])
+                        if any(owner.get("uid") == job_uid for owner in owners):
                             self.pods.pop(pod_name, None)
-                    del labels
             return KubectlResult(0, "", "")
         if resource == "pod":
             for name in names:
@@ -433,8 +445,10 @@ class FakeKubernetesApi:
             configmap_name=artifact_configmap_name(job_name),
             job_name=job_name,
             payload_hash=payload_hash,
+            job_uid=self.jobs[job_name]["metadata"]["uid"],
         )
         body["metadata"]["resourceVersion"] = "1"
+        body["metadata"]["uid"] = f"uid-{job_name}-metrics"
         self.configmaps[artifact_configmap_name(job_name)] = body
         return body
 
@@ -500,7 +514,11 @@ def test_submit_is_idempotent_uses_trusted_spec_and_never_overrides_from_metadat
     assert container["workingDir"] == "/work/source"
     assert container["securityContext"]["allowPrivilegeEscalation"] is False
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
-    env = {item["name"]: item["value"] for item in container["env"]}
+    env = {item["name"]: item["value"] for item in container["env"] if "value" in item}
+    uid_env = next(item for item in container["env"] if item["name"] == "REMOTE_SPARK_JOB_UID")
+    assert uid_env["valueFrom"]["fieldRef"]["fieldPath"] == (
+        "metadata.labels['batch.kubernetes.io/controller-uid']"
+    )
     assert env["REMOTE_SPARK_JOB_NAME"] == request.job_name
     assert env["REMOTE_SPARK_PAYLOAD_HASH"] == request.payload_hash
     assert env["REMOTE_SPARK_NAMESPACE"] == NAMESPACE
@@ -541,7 +559,9 @@ def test_submit_detects_existing_job_collision_without_overwriting() -> None:
 
     assert api.created_jobs == 0
     assert request.job_name in api.jobs
-    assert api.jobs[request.job_name]["metadata"]["annotations"][PAYLOAD_HASH_ANNOTATION] == "f" * 64
+    assert (
+        api.jobs[request.job_name]["metadata"]["annotations"][PAYLOAD_HASH_ANNOTATION] == "f" * 64
+    )
 
 
 def test_submit_handles_create_race_idempotently_for_same_payload() -> None:
@@ -667,6 +687,42 @@ def test_teardown_deletes_job_leftover_pods_and_artifact_configmap_idempotently(
     assert len(api.calls) <= 20
 
 
+def test_teardown_leaves_pods_with_a_different_owner_uid() -> None:
+    api = FakeKubernetesApi(delete_job_removes_pods=False)
+    backend = _backend(api)
+    handle = backend.submit(_request())
+    foreign_pod = copy.deepcopy(api.pods[f"{handle.job_name}-pod"])
+    foreign_pod["metadata"]["name"] = "other-pod"
+    foreign_pod["metadata"]["uid"] = "other-pod-uid"
+    foreign_pod["metadata"]["ownerReferences"][0]["uid"] = "other-job-uid"
+    api.pods["other-pod"] = foreign_pod
+
+    backend.teardown(handle)
+
+    assert api.jobs == {}
+    assert api.pods == {"other-pod": foreign_pod}
+
+
+def test_stale_handle_cannot_cancel_or_delete_same_name_replacement() -> None:
+    api = FakeKubernetesApi()
+    backend = _backend(api)
+    request = _request()
+    stale = backend.submit(request)
+    backend.teardown(stale)
+    replacement = backend.submit(request)
+    assert replacement.job_name == stale.job_name
+    assert replacement.job_id != stale.job_id
+
+    begin = len(api.calls)
+    with pytest.raises(RemoteSparkTransportError, match="no longer matches handle UID"):
+        backend.cancel(stale)
+    with pytest.raises(RemoteSparkTransportError, match="no longer matches handle UID"):
+        backend.teardown(stale)
+
+    assert not any(call[2] == "delete" for call in api.calls[begin:])
+    assert backend.poll(replacement).state is RemoteSparkJobState.PENDING
+
+
 def test_teardown_uses_bounded_polling_instead_of_blocking_delete_watches() -> None:
     api = FakeKubernetesApi(delete_job_removes_pods=False)
     backend = _backend(api)
@@ -679,8 +735,8 @@ def test_teardown_uses_bounded_polling_instead_of_blocking_delete_watches() -> N
     delete_calls = [call[2:] for call in api.calls if call[2] == "delete"]
     assert delete_calls
     for call in delete_calls:
-        assert "--wait=false" in call
-        assert not any(arg.startswith("--timeout=") for arg in call)
+        assert call[1].startswith("--raw=")
+        assert call[2:] == ["-f", "-"]
     assert any(call[2:4] == ["get", "job"] for call in api.calls)
     assert any(call[2:5] == ["get", "pods", "-l"] for call in api.calls)
     assert not any(call[2] == "list" for call in api.calls)
@@ -885,6 +941,7 @@ def test_runner_verifies_script_hash_runs_script_and_preserves_exact_metrics(
         "REMOTE_SPARK_NAMESPACE": NAMESPACE,
         "REMOTE_SPARK_ARTIFACT_CONFIGMAP": "job-metrics",
         "REMOTE_SPARK_JOB_NAME": "job-k8s",
+        "REMOTE_SPARK_JOB_UID": "job-test-uid",
         "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
     }
     uploads: list[tuple[Path, dict[str, str]]] = []
@@ -939,6 +996,7 @@ def test_runner_uploads_exact_metrics_while_spark_script_is_still_running(
         "REMOTE_SPARK_NAMESPACE": NAMESPACE,
         "REMOTE_SPARK_ARTIFACT_CONFIGMAP": "job-metrics",
         "REMOTE_SPARK_JOB_NAME": "job-k8s",
+        "REMOTE_SPARK_JOB_UID": "job-test-uid",
         "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
         "TEST_UPLOADED": str(uploaded_marker),
         "TEST_SCRIPT_DONE": str(script_done),
@@ -989,10 +1047,12 @@ def test_verify_job_script_and_metrics_validation_fail_closed(tmp_path: Path) ->
         configmap_name="job-metrics",
         job_name="job-k8s",
         payload_hash="b" * 64,
+        job_uid="job-test-uid",
     )
     assert body["data"][METRICS_CONFIGMAP_KEY] == raw
     assert body["metadata"]["labels"][POD_JOB_LABEL] == "job-k8s"
     assert body["metadata"]["annotations"][PAYLOAD_HASH_ANNOTATION] == "b" * 64
+    assert body["metadata"]["annotations"][JOB_UID_ANNOTATION] == "job-test-uid"
 
 
 def test_artifact_uploader_creates_and_updates_configmap_with_exact_metrics() -> None:
@@ -1011,6 +1071,7 @@ def test_artifact_uploader_creates_and_updates_configmap_with_exact_metrics() ->
                             "annotations": {
                                 MANAGED_ANNOTATION: "true",
                                 PAYLOAD_HASH_ANNOTATION: "b" * 64,
+                                JOB_UID_ANNOTATION: "job-test-uid",
                             },
                         }
                     }
@@ -1031,6 +1092,7 @@ def test_artifact_uploader_creates_and_updates_configmap_with_exact_metrics() ->
         configmap_name="job-metrics",
         job_name="job-k8s",
         payload_hash="b" * 64,
+        job_uid="job-test-uid",
         api_base_url="https://kubernetes.default.svc",
         sender=sender,
     )
@@ -1040,6 +1102,7 @@ def test_artifact_uploader_creates_and_updates_configmap_with_exact_metrics() ->
         configmap_name="job-metrics",
         job_name="job-k8s",
         payload_hash="b" * 64,
+        job_uid="job-test-uid",
         api_base_url="https://kubernetes.default.svc",
         sender=sender,
     )
@@ -1062,6 +1125,7 @@ def test_artifact_uploader_creates_and_updates_configmap_with_exact_metrics() ->
             configmap_name="job-metrics",
             job_name="job-k8s",
             payload_hash="b" * 64,
+            job_uid="job-test-uid",
             api_base_url="https://kubernetes.default.svc",
             sender=forbidden,
         )
@@ -1073,9 +1137,7 @@ def test_pod_config_rejects_reserved_or_unsafe_spec_values() -> None:
     with pytest.raises(ValueError):
         KubernetesSparkPodConfig(image="bad image")
     with pytest.raises(ValueError, match="extra_forbidden|Extra inputs"):
-        KubernetesSparkPodConfig.model_validate(
-            {"image": IMAGE, "hostNetwork": True}
-        )
+        KubernetesSparkPodConfig.model_validate({"image": IMAGE, "hostNetwork": True})
     with pytest.raises(ValueError, match="exactly one"):
         KubernetesVolumeMountConfig(
             name="source",
@@ -1144,19 +1206,15 @@ def test_kubernetes_cancel_run_fetches_logs_metrics_then_tears_down(tmp_path: Pa
     assert api.configmaps == {}
     cancel_calls = api.calls[calls_before_cancel:]
     configmap_get = next(
-        index
-        for index, call in enumerate(cancel_calls)
-        if call[2:4] == ["get", "configmap"]
+        index for index, call in enumerate(cancel_calls) if call[2:4] == ["get", "configmap"]
     )
     configmap_delete = next(
         index
         for index, call in enumerate(cancel_calls)
-        if call[2:4] == ["delete", "configmap"]
+        if call[2] == "delete" and "/configmaps/" in call[3]
     )
     assert configmap_get < configmap_delete
-    record = json.loads(
-        (evidence_dir / "cancellations.json").read_text(encoding="utf-8")
-    )[0]
+    record = json.loads((evidence_dir / "cancellations.json").read_text(encoding="utf-8"))[0]
     assert record["status"]["state"] == "cancelled"
     assert record["cancel_error"] is None
     assert record["logs_error"] is None
