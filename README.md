@@ -13,7 +13,7 @@ A single generic loop runs all diagnosis and remediation work while deterministi
 - **Alert convergence and budget control.** [AlertStormAggregator](src/core/aggregator.py) groups cascading downstream alerts into one root Incident by lowest common ancestor, [ContextCompactorHook](src/hooks/compactor.py) spills large outputs into workspace scratch storage and tracks active budgets excluding human review pauses, and [AntiThrashHook](src/hooks/anti_thrash.py) trips after repeated calls or error stagnation.
 - **Shadow Overlay verification and Promotion.** [RunWorktreeManager](src/core/worktree.py) isolates candidate patches in detached git worktrees, [StopGateHook](src/hooks/stop_gate.py) runs affected Spark jobs and dbt models through [ShadowOverlayVerifier](src/core/shadow_verifier.py) against the `ShadowBackend` the Project Manifest declares, and [PromotionService](src/core/promotion.py) either replays the fix into a sandbox or pushes an incident branch and opens a GitHub pull request.
 
-Read [domain glossary](GLOSSARY.md) and the architectural decision records starting at [single-loop architecture](docs/adr/0001-single-loop-harness-over-workflow-graph.md), [dual-engine isolation](docs/adr/0002-subprocess-spark-and-duckdb-dual-engine.md), [stateless local checkpoints](docs/adr/0003-local-stateless-checkpoint-across-llm-apis.md), [orthogonal tools with stop hooks](docs/adr/0004-six-orthogonal-tools-with-stop-hook-hitl.md), [open protocols behind the six-tool boundary](docs/adr/0005-open-protocols-behind-six-tool-boundary.md), and [pluggable Shadow Backends with pull-request Promotion](docs/adr/0006-pluggable-shadow-backend-and-pr-promotion.md) for rationale and constraints.
+Read [domain glossary](GLOSSARY.md) and the architectural decision records starting at [single-loop architecture](docs/adr/0001-single-loop-harness-over-workflow-graph.md), [dual-engine isolation](docs/adr/0002-subprocess-spark-and-duckdb-dual-engine.md), [stateless local checkpoints](docs/adr/0003-local-stateless-checkpoint-across-llm-apis.md), [orthogonal tools with stop hooks](docs/adr/0004-six-orthogonal-tools-with-stop-hook-hitl.md), [open protocols behind the six-tool boundary](docs/adr/0005-open-protocols-behind-six-tool-boundary.md), [pluggable Shadow Backends with pull-request Promotion](docs/adr/0006-pluggable-shadow-backend-and-pr-promotion.md), and the [approval plane](docs/adr/0007-approval-plane.md) for rationale and constraints.
 
 ## External repository onboarding (`Project Manifest`)
 
@@ -180,6 +180,36 @@ uv run dataops-harness serve --host 0.0.0.0 --port 8787 --workspace workspace --
 
 The local signed emulator tests in [tests/test_feishu_adapter.py](tests/test_feishu_adapter.py) cover the Feishu protocol fixtures, real paused Run Approve and Reject flows through CLI `serve`, replay, expiry, invalid actions, and a 200-callback performance probe (`p95 < 500 ms`, `max < 1 s`). See the [Feishu approval runbook](docs/runbooks/feishu-approval.md) for app setup, public callback URLs, the GitHub Codespaces live smoke, and troubleshooting.
 
+### Container and Kubernetes deployment
+
+The approval daemon ships as a single image defined by [Dockerfile](Dockerfile) and a Kubernetes Deployment plus Service in [deploy/k8s/daemon.yaml](deploy/k8s/daemon.yaml). The image runs as non-root UID/GID `10001` and expects `/data/runs` and `/data/workspace` from PersistentVolumeClaims; the Kubernetes Deployment runs it with a read-only root filesystem and dropped capabilities, and probes both readiness and liveness through `GET /healthz`.
+
+```bash
+docker build --tag dataops-harness:0.3.0 .
+docker run --rm -p 8787:8787 \
+  -v "$PWD/runs:/data/runs" \
+  -v "$PWD/workspace:/data/workspace" \
+  --env DATAOPS_HARNESS_APPROVAL_SECRET \
+  --env FEISHU_APP_ID \
+  --env FEISHU_APP_SECRET \
+  --env FEISHU_VERIFICATION_TOKEN \
+  --env FEISHU_ENCRYPT_KEY \
+  --env FEISHU_APPROVAL_CHAT_ID \
+  dataops-harness:0.3.0
+```
+
+For Kubernetes, create the Secret `dataops-harness-approval-secrets` and the PersistentVolumeClaims `dataops-harness-runs` and `dataops-harness-workspace`, optionally set `FEISHU_API_BASE_URL` through ConfigMap `dataops-harness-approval-config`, then deploy:
+
+```bash
+kubectl apply -f deploy/k8s/daemon.yaml
+kubectl port-forward svc/dataops-harness-approval 8787:8787
+curl -fsS http://127.0.0.1:8787/healthz
+```
+
+For the signed callback flow, while the daemon runs it posts a Card JSON 2.0 approval card when a Run enters `AWAITING_APPROVAL`; clicking **Approve** or **Reject** sends a signed and AES-encrypted `card.action.trigger` callback to `POST /feishu/card`, which verifies the signature, decrypts the payload, validates the signed button value and nonce, and applies exactly one decision or returns the prior replay outcome. `GET /healthz` returns `{"status": "ok"}`; readiness and liveness probes use the same endpoint.
+
+See [ADR-0007](docs/adr/0007-approval-plane.md) for the threat model and token lifecycle, the [Feishu approval runbook](docs/runbooks/feishu-approval.md) for Docker, Kubernetes, kind, and troubleshooting steps, and the [v0.3.0 release notes](docs/releases/v0.3.0.md) for the release checklist. The `kind-approval` CI job builds the image, deploys `deploy/k8s/daemon.yaml` unmodified into kind, and approves a real paused Run through the signed Feishu callback gate.
+
 ## Formal state-machine verification
 
 The [Run lifecycle TLA+ specification](.agents/skills/verify-run-state-machine/specs/RunLifecycle.tla) and [model checker script](.agents/skills/verify-run-state-machine/scripts/check_run_state_machine.py) verify safety properties across `RUNNING`, `AWAITING_APPROVAL`, `RESOLVED`, `DIAGNOSED`, `ABORTED_THRASH`, `ABORTED_BUDGET`, and `FAILED_ERROR`.
@@ -289,6 +319,7 @@ uv run python -m benchmarks.ablation_runner \
 - [`benchmarks/`](benchmarks/) holds synthetic environment reset scripts ([reset script](benchmarks/reset_env.py)), Fault Scenarios, and the 3-arm ablation benchmark runner ([ablation runner](benchmarks/ablation_runner.py)).
 - [`configs/`](configs/) defines LLM provider settings ([models configuration](configs/models.yaml)) and governance bounds ([policies configuration](configs/policies.yaml)).
 - [`skills/`](skills/) holds read-only operational playbooks ([global playbook](skills/GLOBAL_PLAYBOOK.md), [Spark troubleshooting](skills/spark_troubleshooting.md), [dbt troubleshooting](skills/dbt_troubleshooting.md)).
-- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/)) and operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
+- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/), including [ADR-0007 approval plane](docs/adr/0007-approval-plane.md)), operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md)), and release notes ([v0.3.0 release notes](docs/releases/v0.3.0.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
+- [`Dockerfile`](Dockerfile) and [`.dockerignore`](.dockerignore) build the approval daemon image; [`deploy/k8s/`](deploy/k8s/) holds the Kubernetes Deployment and Service ([daemon manifest](deploy/k8s/daemon.yaml)), the kind Feishu emulator ([emulator manifest](deploy/k8s/kind/feishu-emulator.yaml)), and the [end-to-end kind gate](tests/kind_approval_e2e.py).
 - [`.agents/skills/`](.agents/skills/) holds runnable verification and formal state-machine checking skills.
-- [`tests/`](tests/) contains 30 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, Feishu approval cards, fault scenarios, verification skills, and security hardening.
+- [`tests/`](tests/) contains 31 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, Feishu approval cards, container and Kubernetes release contracts, fault scenarios, verification skills, and security hardening.
