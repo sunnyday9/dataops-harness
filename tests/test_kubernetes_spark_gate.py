@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import csv
+import hashlib
 import importlib.util
 import json
 import sys
@@ -109,6 +110,44 @@ def test_validate_rbac_manifest_enforces_namespace_least_privilege(
     controller_sa["automountServiceAccountToken"] = True
     with pytest.raises(AssertionError, match="must not automount"):
         gate.validate_rbac_manifest(_write_manifest(tmp_path, automounted))
+
+
+def test_apply_source_configmap_preserves_exact_crlf_bytes(
+    gate: ModuleType,
+    tmp_path: Path,
+) -> None:
+    fixture_dir = tmp_path / "fixture"
+    fixture_dir.mkdir()
+    files = {
+        "sales.csv": b"region,amount_cents\r\nnorth,100\r\n",
+        "spark_smoke.py": b"print('crlf')\r\n",
+    }
+    for name, raw in files.items():
+        (fixture_dir / name).write_bytes(raw)
+
+    class _CapturingKubectl:
+        def __init__(self) -> None:
+            self.input_text: str | None = None
+
+        def run(
+            self,
+            *args: str,
+            input_text: str | None = None,
+            timeout: float = 60.0,
+            check: bool = True,
+        ) -> Any:
+            del args, timeout, check
+            self.input_text = input_text
+            return _command(gate, returncode=0)
+
+    kubectl = _CapturingKubectl()
+    summary = gate.apply_source_configmap(kubectl, fixture_dir)
+
+    assert kubectl.input_text is not None
+    manifest = json.loads(kubectl.input_text)
+    for name, raw in files.items():
+        assert manifest["data"][name].encode("utf-8") == raw
+        assert summary["sha256"][name] == hashlib.sha256(raw).hexdigest()
 
 
 def test_verify_image_preloaded_on_nodes_requires_exact_image_on_every_node(
@@ -246,11 +285,7 @@ def _fake_rbac_auth_exec(gate: ModuleType, *, flip: str | None = None):
             if flip == f"{account}:{verb}:{resource}:{namespace}":
                 result = not result
         else:
-            result = (
-                verb == "create"
-                and resource == "jobs"
-                and namespace == gate.DEFAULT_NAMESPACE
-            )
+            result = verb == "create" and resource == "jobs" and namespace == gate.DEFAULT_NAMESPACE
             if flip == "controller-create-jobs":
                 result = not result
         return _command(gate, stdout="yes\n" if result else "no\n")
@@ -284,10 +319,13 @@ def test_rbac_authorization_and_effective_controller_permissions(gate: ModuleTyp
         context="kind-test",
         exec_fn=_fake_rbac_auth_exec(gate),
     )
-    assert gate.verify_effective_controller_permissions(
-        passing_controller,
-        namespace=gate.DEFAULT_NAMESPACE,
-    )["ok"] is True
+    assert (
+        gate.verify_effective_controller_permissions(
+            passing_controller,
+            namespace=gate.DEFAULT_NAMESPACE,
+        )["ok"]
+        is True
+    )
 
     denied = gate.KubectlClient(
         context="kind-test",
@@ -437,11 +475,7 @@ def _valid_evidence(gate: ModuleType) -> dict[str, Any]:
                 "pod_running_observed": "2026-12-18T00:00:05.000Z",
                 "cleanup_requested": "2026-12-18T00:00:10.000Z",
                 "cleanup_confirmed_absent": "2026-12-18T00:00:18.000Z",
-                **(
-                    {"cancel_requested": "2026-12-18T00:00:10.000Z"}
-                    if cancelled
-                    else {}
-                ),
+                **({"cancel_requested": "2026-12-18T00:00:10.000Z"} if cancelled else {}),
             },
             "pre_cancel": (
                 None

@@ -188,9 +188,7 @@ def execute(
     except FileNotFoundError as exc:
         raise RuntimeError(f"Required executable not found: {command[0]}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"Command timed out after {timeout:.1f}s: {command[0]}"
-        ) from exc
+        raise RuntimeError(f"Command timed out after {timeout:.1f}s: {command[0]}") from exc
     return CommandResult(
         returncode=int(completed.returncode),
         stdout=completed.stdout or "",
@@ -337,9 +335,7 @@ def verify_image_preloaded_on_nodes(
     missing = [node for node, item in details.items() if not item["preloaded"]]
     summary = {"ok": not missing, "image": image, "nodes": details}
     if missing:
-        raise RuntimeError(
-            f"Image {image!r} is not preloaded on kind nodes: {', '.join(missing)}"
-        )
+        raise RuntimeError(f"Image {image!r} is not preloaded on kind nodes: {', '.join(missing)}")
     return summary
 
 
@@ -397,7 +393,9 @@ def validate_rbac_manifest(
                 api_groups = rule.get("apiGroups")
                 resources = rule.get("resources")
                 verbs = rule.get("verbs")
-                if not all(isinstance(item, list) and item for item in (api_groups, resources, verbs)):
+                if not all(
+                    isinstance(item, list) and item for item in (api_groups, resources, verbs)
+                ):
                     raise AssertionError(f"Role {name!r} has an invalid RBAC rule")
                 for group in api_groups:
                     for resource in resources:
@@ -443,7 +441,10 @@ def validate_rbac_manifest(
             raise AssertionError(f"RoleBinding {account_name!r} has unexpected subjects")
     if set(service_accounts) != set(EXPECTED_ROLE_RULES):
         raise AssertionError("RBAC manifest defines unexpected ServiceAccounts")
-    if service_accounts[CONTROLLER_SERVICE_ACCOUNT].get("automountServiceAccountToken") is not False:
+    if (
+        service_accounts[CONTROLLER_SERVICE_ACCOUNT].get("automountServiceAccountToken")
+        is not False
+    ):
         raise AssertionError("Controller ServiceAccount must not automount a token")
     if service_accounts[RUNNER_SERVICE_ACCOUNT].get("automountServiceAccountToken") is not True:
         raise AssertionError("Runner ServiceAccount must automount its token in Job pods")
@@ -556,9 +557,7 @@ def verify_rbac_auth(
         if not passed:
             failures.append(f"{account} {verb} {resource} in {target_namespace}")
     if failures:
-        raise AssertionError(
-            "RBAC authorization checks failed: " + "; ".join(failures)
-        )
+        raise AssertionError("RBAC authorization checks failed: " + "; ".join(failures))
     return {"ok": True, "checks": records}
 
 
@@ -637,7 +636,12 @@ def build_controller_kubeconfig(
         raise RuntimeError("kubectl config view did not return JSON") from exc
     clusters = config.get("clusters") if isinstance(config, Mapping) else None
     contexts = config.get("contexts") if isinstance(config, Mapping) else None
-    if not isinstance(clusters, list) or not clusters or not isinstance(contexts, list) or not contexts:
+    if (
+        not isinstance(clusters, list)
+        or not clusters
+        or not isinstance(contexts, list)
+        or not contexts
+    ):
         raise RuntimeError("kubectl config view is missing cluster or context entries")
     requested_context = admin_kubectl.context or str(config.get("current-context") or "")
     context_entry = next(
@@ -648,7 +652,9 @@ def build_controller_kubeconfig(
         ),
         contexts[0],
     )
-    if not isinstance(context_entry, Mapping) or not isinstance(context_entry.get("context"), Mapping):
+    if not isinstance(context_entry, Mapping) or not isinstance(
+        context_entry.get("context"), Mapping
+    ):
         raise TypeError("kubectl config view has an invalid context entry")
     context_name = str(context_entry.get("name") or requested_context)
     context_data = context_entry["context"]
@@ -661,7 +667,9 @@ def build_controller_kubeconfig(
         ),
         clusters[0],
     )
-    if not isinstance(cluster_entry, Mapping) or not isinstance(cluster_entry.get("cluster"), Mapping):
+    if not isinstance(cluster_entry, Mapping) or not isinstance(
+        cluster_entry.get("cluster"), Mapping
+    ):
         raise TypeError("kubectl config view has an invalid cluster entry")
     cluster_name = str(cluster_entry.get("name") or cluster_name)
     allowed_cluster_fields = (
@@ -726,7 +734,7 @@ def apply_source_configmap(
         path = fixture_dir / name
         if not path.is_file():
             raise FileNotFoundError(f"Kind Spark fixture file is missing: {path}")
-        data[name] = path.read_text(encoding="utf-8")
+        data[name] = path.read_bytes().decode("utf-8")
     manifest = {
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -891,9 +899,7 @@ def validate_spark_metrics(metrics: Mapping[str, Any], *, mode: str) -> None:
         raise TypeError("Spark metrics must be a JSON object")
     expected = expected_spark_metrics(mode)
     if set(metrics) != set(expected) | {"spark_version"}:
-        raise AssertionError(
-            f"Spark metrics keys {sorted(metrics)} do not match expected schema"
-        )
+        raise AssertionError(f"Spark metrics keys {sorted(metrics)} do not match expected schema")
     for key, expected_value in expected.items():
         if metrics.get(key) != expected_value:
             raise AssertionError(
@@ -1049,10 +1055,7 @@ def validate_live_gate_evidence(evidence: Mapping[str, Any]) -> None:
         checks = rbac.get(section)
         if not isinstance(checks, list) or not checks:
             raise AssertionError(f"RBAC {section} checks are missing")
-        if any(
-            not isinstance(item, Mapping) or item.get("passed") is not True
-            for item in checks
-        ):
+        if any(not isinstance(item, Mapping) or item.get("passed") is not True for item in checks):
             raise AssertionError(f"RBAC {section} has a failed check")
 
     namespace_clean = evidence.get("namespace_clean")
@@ -1130,9 +1133,7 @@ def validate_live_gate_evidence(evidence: Mapping[str, Any]) -> None:
             f"{scenario_name}.cleanup_confirmed_absent",
             timestamps.get("cleanup_confirmed_absent"),
         )
-        if not (
-            submit_started <= running_observed <= cleanup_requested <= cleanup_absent
-        ):
+        if not (submit_started <= running_observed <= cleanup_requested <= cleanup_absent):
             raise AssertionError(
                 f"Scenario {scenario_name!r} lifecycle timestamps are out of order"
             )
@@ -1141,9 +1142,7 @@ def validate_live_gate_evidence(evidence: Mapping[str, Any]) -> None:
                 f"{scenario_name}.cancel_requested", timestamps.get("cancel_requested")
             )
             if not running_observed <= cancel_requested <= cleanup_requested:
-                raise AssertionError(
-                    f"Scenario {scenario_name!r} cancel timestamp is out of order"
-                )
+                raise AssertionError(f"Scenario {scenario_name!r} cancel timestamp is out of order")
         cleanup = scenario.get("cleanup_verified")
         if not isinstance(cleanup, Mapping):
             raise TypeError(f"Scenario {scenario_name!r} cleanup proof is missing")
@@ -2132,9 +2131,7 @@ def collect_diagnostics(
                 check=False,
                 timeout=30.0,
             )
-            pods_payload = (
-                json.loads(pods_result.stdout) if pods_result.stdout.strip() else {}
-            )
+            pods_payload = json.loads(pods_result.stdout) if pods_result.stdout.strip() else {}
             items = pods_payload.get("items") if isinstance(pods_payload, Mapping) else []
             for item in (items if isinstance(items, list) else [])[:8]:
                 metadata = item.get("metadata") if isinstance(item, Mapping) else None
@@ -2153,9 +2150,7 @@ def collect_diagnostics(
                     timeout=30.0,
                 )
                 sections.append(f"=== pod_logs {pod_name} rc={logs_result.returncode} ===")
-                output = sanitize_text(
-                    (logs_result.stdout or "") + (logs_result.stderr or "")
-                )
+                output = sanitize_text((logs_result.stdout or "") + (logs_result.stderr or ""))
                 sections.append(output[:30_000])
         except Exception as exc:  # noqa: BLE001
             sections.append(f"=== residual_pod_logs ERROR ===\n{sanitize_text(str(exc))}")
@@ -2344,9 +2339,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         }
         evidence["status"] = "passed"
         evidence["finished_at"] = _utc_now()
-        evidence["duration_seconds"] = round(
-            max(0.0, time.monotonic() - gate_started), 3
-        )
+        evidence["duration_seconds"] = round(max(0.0, time.monotonic() - gate_started), 3)
         validate_live_gate_evidence(evidence)
     except Exception as exc:  # noqa: BLE001
         failure = exc

@@ -48,11 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     spark.sparkContext.setLogLevel("WARN")
     try:
-        sales = (
-            spark.read.option("header", "true")
-            .option("inferSchema", "true")
-            .csv(args.input)
-        )
+        sales = spark.read.option("header", "true").option("inferSchema", "true").csv(args.input)
         input_rows = int(sales.count())
         sales.createOrReplaceTempView("sales")
         grouped = spark.sql(
@@ -70,9 +66,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         output_path = f"{args.output_dir.rstrip('/')}/region_sales"
         grouped.write.mode("overwrite").parquet(output_path)
-        total_amount_cents = sum(
-            int(item["total_amount_cents"]) for item in regions.values()
-        )
+        total_amount_cents = sum(int(item["total_amount_cents"]) for item in regions.values())
         metrics = {
             "schema": "dataops.kubernetes-spark.kind-metrics.v1",
             "mode": args.mode,
@@ -96,8 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         print(
-            f"KIND_SPARK_METRICS_READY path={metrics_path} "
-            f"bytes={metrics_path.stat().st_size}",
+            f"KIND_SPARK_METRICS_READY path={metrics_path} bytes={metrics_path.stat().st_size}",
             flush=True,
         )
     finally:
