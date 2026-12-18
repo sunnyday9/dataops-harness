@@ -188,3 +188,80 @@ jobs:
           name: kind-approval-evidence
           path: ${{ runner.temp }}/kind-approval-evidence.json
           if-no-files-found: ignore
+
+  kind-kubernetes-spark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up OpenJDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Cache Spark/Delta Ivy artifacts
+        uses: actions/cache@v6
+        with:
+          path: ~/.ivy2
+          key: ${{ runner.os }}-ivy2-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ivy2-
+
+      - name: Sync dependencies
+        run: uv sync --locked --python 3.12
+
+      - name: Build Kubernetes Spark runtime image
+        run: docker build --tag dataops-harness:0.3.0 .
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1.15.2
+        with:
+          version: v0.33.0
+          cluster_name: dataops-kubernetes-spark
+          wait: 120s
+
+      - name: Load Kubernetes Spark runtime image into kind
+        run: kind load docker-image dataops-harness:0.3.0 --name dataops-kubernetes-spark
+
+      - name: Run Kubernetes Spark kind live gate
+        run: |
+          uv run python tests/kind_kubernetes_spark_e2e.py \
+            --cluster dataops-kubernetes-spark \
+            --image dataops-harness:0.3.0 \
+            --rbac-manifest deploy/k8s/spark-rbac.yaml \
+            --fixture-dir deploy/k8s/kind/kubernetes-spark-fixture \
+            --artifact-dir "$RUNNER_TEMP/dataops-kind-kubernetes-spark" \
+            --evidence-file "$RUNNER_TEMP/kind-kubernetes-spark-evidence.json"
+
+      - name: Collect kind Kubernetes Spark diagnostics
+        if: failure()
+        run: |
+          kubectl get namespaces || true
+          kubectl -n dataops-spark get jobs,pods,configmaps -o wide || true
+          kubectl -n dataops-spark get events --sort-by=.metadata.creationTimestamp | tail -n 80 || true
+          kubectl -n dataops-spark describe jobs,pods || true
+          kubectl -n dataops-spark logs -l app.kubernetes.io/component=remote-spark --all-containers=true --tail=400 --prefix=true || true
+          kubectl get --raw='/readyz?verbose' || true
+
+      - name: Upload kind Kubernetes Spark evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kind-kubernetes-spark-evidence
+          path: |
+            ${{ runner.temp }}/kind-kubernetes-spark-evidence.json
+            ${{ runner.temp }}/dataops-kind-kubernetes-spark
+          if-no-files-found: ignore
