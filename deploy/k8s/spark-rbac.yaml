@@ -1,0 +1,96 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dataops-spark
+  labels:
+    app.kubernetes.io/name: dataops-harness
+    app.kubernetes.io/component: remote-spark
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dataops-harness-spark-controller
+  namespace: dataops-spark
+  labels:
+    app.kubernetes.io/name: dataops-harness
+    app.kubernetes.io/component: remote-spark
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dataops-harness-spark-runner
+  namespace: dataops-spark
+  labels:
+    app.kubernetes.io/name: dataops-harness
+    app.kubernetes.io/component: remote-spark
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dataops-harness-spark-controller
+  namespace: dataops-spark
+  labels:
+    app.kubernetes.io/name: dataops-harness
+    app.kubernetes.io/component: remote-spark
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dataops-harness-spark-runner
+  namespace: dataops-spark
+  labels:
+    app.kubernetes.io/name: dataops-harness
+    app.kubernetes.io/component: remote-spark
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dataops-harness-spark-controller
+  namespace: dataops-spark
+  labels:
+    app.kubernetes.io/name: dataops-harness
+    app.kubernetes.io/component: remote-spark
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: dataops-harness-spark-controller
+subjects:
+  - kind: ServiceAccount
+    name: dataops-harness-spark-controller
+    namespace: dataops-spark
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dataops-harness-spark-runner
+  namespace: dataops-spark
+  labels:
+    app.kubernetes.io/name: dataops-harness
+    app.kubernetes.io/component: remote-spark
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: dataops-harness-spark-runner
+subjects:
+  - kind: ServiceAccount
+    name: dataops-harness-spark-runner
+    namespace: dataops-spark

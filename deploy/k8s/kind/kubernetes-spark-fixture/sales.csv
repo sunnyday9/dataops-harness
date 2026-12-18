@@ -1,0 +1,9 @@
+sale_id,region,amount_cents
+1,US,1050
+2,US,2000
+3,DE,1500
+4,DE,550
+5,JP,10000
+6,US,450
+7,DE,250
+8,JP,50
