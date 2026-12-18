@@ -735,17 +735,31 @@ class RemoteSparkShadowBackend:
         for handle in handles:
             status: RemoteSparkJobStatus | None = None
             cancel_error: str | None = None
+            logs: str | None = None
+            metrics: dict[str, Any] | None = None
+            logs_error: str | None = None
+            metrics_error: str | None = None
             teardown_error: str | None = None
             try:
                 status = self.transport.cancel(handle, reason=reason)
             except Exception as exc:  # noqa: BLE001
                 cancel_error = str(exc)
             try:
+                fetched_logs = self.transport.fetch_logs(handle)
+                logs = fetched_logs if fetched_logs else None
+            except Exception as exc:  # noqa: BLE001
+                logs_error = str(exc)
+            try:
+                metrics = dict(self.transport.fetch_metrics(handle) or {})
+            except Exception as exc:  # noqa: BLE001
+                metrics_error = str(exc)
+            try:
                 self.transport.teardown(handle)
             except Exception as exc:  # noqa: BLE001
                 teardown_error = str(exc)
             else:
                 self._mark_torn_down(ctx, handle.job_name)
+            artifact_paths = self._write_cancel_artifacts(ctx, handle, logs, metrics)
             if status is not None:
                 statuses.append(status)
             records.append(
@@ -755,12 +769,40 @@ class RemoteSparkShadowBackend:
                     "reason": reason,
                     "status": status.model_dump(mode="json") if status is not None else None,
                     "cancel_error": cancel_error,
+                    "logs_error": logs_error,
+                    "metrics_error": metrics_error,
                     "teardown_error": teardown_error,
+                    **artifact_paths,
                 }
             )
         if records:
             self._append_cancellation_evidence(ctx, records)
         return statuses
+
+    def _write_cancel_artifacts(
+        self,
+        ctx: ShadowContext,
+        handle: RemoteSparkJobHandle,
+        logs: str | None,
+        metrics: dict[str, Any] | None,
+    ) -> dict[str, str]:
+        artifacts: dict[str, str] = {}
+        if logs is None and metrics is None:
+            return artifacts
+        evidence_dir = self._evidence_dir(ctx)
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        if logs is not None:
+            log_path = evidence_dir / f"{handle.job_name}.log"
+            log_path.write_text(logs, encoding="utf-8")
+            artifacts["logs_path"] = str(log_path)
+        if metrics is not None:
+            metrics_path = evidence_dir / f"{handle.job_name}.metrics.json"
+            metrics_path.write_text(
+                json.dumps(metrics, indent=2, sort_keys=True, default=str),
+                encoding="utf-8",
+            )
+            artifacts["metrics_path"] = str(metrics_path)
+        return artifacts
 
     def _append_cancellation_evidence(
         self,

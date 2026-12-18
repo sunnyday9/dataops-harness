@@ -612,6 +612,8 @@ def test_shadow_verifier_maps_remote_failures_and_transport_errors(tmp_path: Pat
         "fetch_metrics",
         "teardown",
         "cancel",
+        "fetch_logs",
+        "fetch_metrics",
         "teardown",
     ]
 
@@ -741,6 +743,8 @@ def test_remote_spark_cancel_run_leaves_no_active_jobs_and_records_evidence(
         "submit",
         "submit_duplicate",
         "cancel",
+        "fetch_logs",
+        "fetch_metrics",
         "teardown",
     ]
     evidence_dir = Path(str(ctx.metadata["remote_spark_evidence_dir"]))
@@ -750,6 +754,12 @@ def test_remote_spark_cancel_run_leaves_no_active_jobs_and_records_evidence(
     assert cancellations[0]["job_name"] == handle.job_name
     assert cancellations[0]["reason"] == "operator_cancel"
     assert cancellations[0]["status"]["state"] == "cancelled"
+    assert Path(cancellations[0]["logs_path"]).read_text(encoding="utf-8") == (
+        "fake remote spark job completed\n"
+    )
+    assert json.loads(
+        Path(cancellations[0]["metrics_path"]).read_text(encoding="utf-8")
+    ) == {"num_tasks": 1, "failed_tasks": 0, "duration_ms": 1.0}
     backend.teardown(ctx)
     assert not ctx.shadow_root.exists()
     assert cancellations_path.is_file()
