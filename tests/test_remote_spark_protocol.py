@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from benchmarks.remote_spark_probe import run_probe
-from src.adapters.base import LineageNode
+from src.adapters.base import AffectedSubgraph, LineageNode
 from src.adapters.remote_spark import (
     FakeRemoteSparkBackend,
     FakeRemoteSparkScenario,
@@ -18,6 +18,7 @@ from src.adapters.remote_spark import (
     RemoteSparkJobHandle,
     RemoteSparkJobRequest,
     RemoteSparkJobState,
+    RemoteSparkJobStatus,
     RemoteSparkShadowBackend,
     RemoteSparkTransportError,
     remote_spark_job_name,
@@ -33,8 +34,12 @@ _SAFE_JOB_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 def _init_git_repo(repo_dir: Path, message: str = "baseline") -> str:
     subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "test"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "test"], cwd=repo_dir, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "t@e.com"], cwd=repo_dir, check=True, capture_output=True
+    )
     subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", message], cwd=repo_dir, check=True, capture_output=True)
     return subprocess.run(
@@ -94,11 +99,7 @@ def _worktree_with_patch(
 
 
 def _events_for(fake: FakeRemoteSparkBackend, job_name: str) -> list[str]:
-    return [
-        event.split(":", 1)[0]
-        for event in fake.events
-        if event.endswith(f":{job_name}")
-    ]
+    return [event.split(":", 1)[0] for event in fake.events if event.endswith(f":{job_name}")]
 
 
 class _FakeClock:
@@ -389,6 +390,39 @@ def test_remote_spark_request_building_honors_lineage_silver_reads(tmp_path: Pat
     users_request = backend.build_request(ctx, "spark_jobs/build_silver_users.py")
     assert "--silver-read-dir" not in users_request.args
 
+    class WritingTransport(FakeRemoteSparkBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.requests: list[RemoteSparkJobRequest] = []
+
+        def submit(self, request: RemoteSparkJobRequest) -> RemoteSparkJobHandle:
+            handle = super().submit(request)
+            self.requests.append(request)
+            table = Path(request.job_path).stem.removeprefix("build_")
+            (Path(request.silver_output_dir) / table).mkdir()
+            return handle
+
+    transport = WritingTransport()
+    backend = RemoteSparkShadowBackend(
+        project, transport=transport, lineage_adapter=lineage, poll_interval_seconds=0.0
+    )
+    ctx = backend.prepare_shadow("run-remote-ordered", wt, runs_dir)
+    jobs = ["spark_jobs/build_silver_users.py", "spark_jobs/build_silver_orders.py"]
+    result = backend.execute_subset(
+        ctx,
+        changed_files=jobs,
+        affected=AffectedSubgraph(
+            changed_paths=jobs, spark_jobs=jobs, dbt_models=[], affected_assets=[]
+        ),
+    )
+    assert result.passed
+    assert set(result.silver_overrides) == {"silver_users", "silver_orders"}
+    users_request, orders_request = transport.requests
+    assert users_request.silver_read_dir == str(backend.prod_paths.prod_silver_dir)
+    assert orders_request.silver_read_dir == str(ctx.shadow_silver_dir)
+    assert transport.outstanding_jobs == []
+    backend.teardown(ctx)
+
 
 def test_shadow_verifier_remote_spark_success_logs_metrics_oracle_and_teardown(
     tmp_path: Path,
@@ -535,7 +569,9 @@ def test_shadow_verifier_maps_remote_failures_and_transport_errors(tmp_path: Pat
         ),
     )
     assert poll_res.passed is False
-    assert any("poll failed: poll connection reset" in reason for reason in poll_res.failure_reasons)
+    assert any(
+        "poll failed: poll connection reset" in reason for reason in poll_res.failure_reasons
+    )
     assert _events_for(poll_fake, str(poll_run["job_name"])) == [
         "submit",
         "poll",
@@ -552,8 +588,7 @@ def test_shadow_verifier_maps_remote_failures_and_transport_errors(tmp_path: Pat
     )
     assert logs_res.passed is False
     assert any(
-        "log fetch failed: log store unavailable" in reason
-        for reason in logs_res.failure_reasons
+        "log fetch failed: log store unavailable" in reason for reason in logs_res.failure_reasons
     )
     assert logs_run["state"] == "succeeded"
     assert _events_for(logs_fake, str(logs_run["job_name"])) == [
@@ -641,6 +676,39 @@ def test_shadow_verifier_remote_timeout_cancels_tears_down_and_keeps_evidence(
     assert evidence["artifacts"]["logs"] == "partial timeout log\n"
 
 
+def test_shadow_verifier_marks_poll_returning_after_deadline_as_timeout(tmp_path: Path) -> None:
+    repo = _create_remote_spark_repo(tmp_path)
+    project = discover_project(repo)
+    clock = _FakeClock()
+
+    class SlowPollTransport(FakeRemoteSparkBackend):
+        def poll(self, handle: RemoteSparkJobHandle) -> RemoteSparkJobStatus:
+            clock.sleep(0.04)
+            return super().poll(handle)
+
+    transport = SlowPollTransport()
+    backend = RemoteSparkShadowBackend(
+        project,
+        transport=transport,
+        job_timeout_seconds=0.03,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    runs_dir = tmp_path / "runs"
+    run_id = "run-remote-late-poll"
+    wt = _worktree_with_patch(repo, runs_dir, run_id)
+    result = ShadowOverlayVerifier(repo, runs_dir, project=project, backend=backend).verify(
+        run_id, wt
+    )
+
+    assert not result.passed
+    assert result.spark_runs[0]["state"] == "timed_out"
+    assert result.spark_runs[0]["returncode"] != 0
+    assert not result.spark_runs[0]["cancelled"]
+    assert result.oracle_verdict is None
+    assert transport.outstanding_jobs == []
+
+
 def test_remote_spark_cancel_run_leaves_no_active_jobs_and_records_evidence(
     tmp_path: Path,
 ) -> None:
@@ -716,9 +784,7 @@ def test_shadow_verifier_maps_default_integrity_oracle_failure_with_remote_succe
     assert res.passed is False
     assert res.oracle_verdict is not None
     assert res.oracle_verdict.passed is False
-    assert any(
-        "Singular dbt test deleted or emptied" in reason for reason in res.failure_reasons
-    )
+    assert any("Singular dbt test deleted or emptied" in reason for reason in res.failure_reasons)
     assert res.spark_runs[0]["state"] == "succeeded"
     assert res.spark_runs[0]["logs"] == "oracle-fail run log\n"
     assert fake.active_jobs == []

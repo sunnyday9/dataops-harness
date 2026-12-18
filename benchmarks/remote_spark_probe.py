@@ -24,9 +24,7 @@ def run_probe(
     """Time `cycles` fake submit+poll cycles, excluding setup and teardown cleanup."""
     if cycles < 1:
         raise ValueError("cycles must be >= 1.")
-    fake = FakeRemoteSparkBackend(
-        default_scenario=FakeRemoteSparkScenario(polls_until_terminal=1)
-    )
+    fake = FakeRemoteSparkBackend(default_scenario=FakeRemoteSparkScenario(polls_until_terminal=1))
     requests = [
         RemoteSparkJobRequest(
             run_id=f"probe-run-{idx:03d}",
@@ -53,11 +51,7 @@ def run_probe(
     for handle in handles:
         fake.teardown(handle)
     outstanding_jobs = len(fake.outstanding_jobs)
-    passed = (
-        successes == cycles
-        and elapsed_seconds < threshold_seconds
-        and outstanding_jobs == 0
-    )
+    passed = successes == cycles and elapsed_seconds < threshold_seconds and outstanding_jobs == 0
     return {
         "probe": "fake_remote_spark_submit_poll",
         "cycles": cycles,
@@ -66,8 +60,7 @@ def run_probe(
         "threshold_seconds": threshold_seconds,
         "passed": passed,
         "timed_scope": (
-            f"{cycles} submit+poll cycles only; "
-            "request construction and teardown cleanup excluded"
+            f"{cycles} submit+poll cycles only; request construction and teardown cleanup excluded"
         ),
         "outstanding_jobs_after_cleanup": outstanding_jobs,
     }

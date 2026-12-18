@@ -151,9 +151,8 @@ class RemoteSparkJobHandle(BaseModel):
     @field_validator("job_name")
     @classmethod
     def _validate_job_name(cls, value: str) -> str:
-        if (
-            len(value) > REMOTE_SPARK_MAX_JOB_NAME_LEN
-            or not _PROVIDER_SAFE_JOB_NAME_RE.fullmatch(value)
+        if len(value) > REMOTE_SPARK_MAX_JOB_NAME_LEN or not _PROVIDER_SAFE_JOB_NAME_RE.fullmatch(
+            value
         ):
             raise ValueError(
                 "job_name must be a lowercase DNS-label-safe identifier of at most 63 characters."
@@ -214,11 +213,7 @@ class RemoteSparkTerminalResult(BaseModel):
     def to_spark_run(self) -> dict[str, Any]:
         """Return a `ShadowExecutionResult.spark_runs` compatible evidence record."""
         state = self.status
-        returncode = (
-            state.exit_code
-            if state.exit_code is not None
-            else (0 if self.succeeded else 1)
-        )
+        returncode = 0 if self.succeeded else (state.exit_code or 1)
         return {
             "job_name": self.handle.job_name,
             "job_id": self.handle.job_id,
@@ -567,13 +562,15 @@ class RemoteSparkShadowBackend:
         self._handles_by_run: dict[str, dict[str, RemoteSparkJobHandle]] = {}
 
     def prepare_shadow(self, run_id: str, worktree_dir: Path, runs_dir: Path) -> ShadowContext:
-        resolved_runs = runs_dir.resolve()
-        shadow_root = resolved_runs / run_id / "shadow"
+        if not run_id or run_id in {".", ".."} or any(char in run_id for char in "/\\:"):
+            raise ValueError("Run ID must be a single directory name.")
+        run_root = runs_dir.resolve() / run_id
+        shadow_root = run_root / "shadow"
+        evidence_dir = run_root / "remote_spark"
+        if any(path.is_symlink() for path in (run_root, shadow_root, evidence_dir)):
+            raise ValueError("Remote Spark shadow and evidence paths must not be symlinks.")
         if shadow_root.exists():
             shutil.rmtree(shadow_root)
-        evidence_dir = resolved_runs / run_id / "remote_spark"
-        if evidence_dir.exists():
-            shutil.rmtree(evidence_dir)
         shadow_silver_dir = shadow_root / "silver"
         shadow_events_dir = shadow_root / "spark_events"
         shadow_silver_dir.mkdir(parents=True, exist_ok=True)
@@ -635,9 +632,7 @@ class RemoteSparkShadowBackend:
         if not upstream_spark_tables or ctx.shadow_silver_dir is None:
             return upstream_spark_tables, prod_silver
         overrides_lower = {k.lower(): v for k, v in ctx.silver_overrides.items()}
-        has_shadow_upstream = any(
-            up.lower() in overrides_lower for up in upstream_spark_tables
-        )
+        has_shadow_upstream = any(up.lower() in overrides_lower for up in upstream_spark_tables)
         if not has_shadow_upstream:
             return upstream_spark_tables, prod_silver
         from src.adapters.shadow_backend import _find_dir_ci
@@ -666,14 +661,10 @@ class RemoteSparkShadowBackend:
         normalized_job = job_path.replace("\\", "/").lstrip("./")
         script_path = ctx.worktree_dir / normalized_job
         script_sha256 = (
-            hashlib.sha256(script_path.read_bytes()).hexdigest()
-            if script_path.is_file()
-            else ""
+            hashlib.sha256(script_path.read_bytes()).hexdigest() if script_path.is_file() else ""
         )
         raw_dir = str(self.prod_paths.raw_dir)
-        upstream_spark_tables, silver_read_path = self._prepare_silver_read_dir(
-            ctx, normalized_job
-        )
+        upstream_spark_tables, silver_read_path = self._prepare_silver_read_dir(ctx, normalized_job)
         silver_read_dir = str(silver_read_path)
         silver_output_dir = str(ctx.shadow_silver_dir or (ctx.shadow_root / "silver"))
         if args is None:
@@ -695,7 +686,9 @@ class RemoteSparkShadowBackend:
             name_prefix=self.name_prefix,
         )
 
-    def submit_job(self, ctx: ShadowContext, request: RemoteSparkJobRequest) -> RemoteSparkJobHandle:
+    def submit_job(
+        self, ctx: ShadowContext, request: RemoteSparkJobRequest
+    ) -> RemoteSparkJobHandle:
         handle = self.transport.submit(request)
         if handle.job_name != request.job_name:
             cleanup_note = ""
@@ -858,7 +851,7 @@ class RemoteSparkShadowBackend:
             )
             return self._write_result_evidence(ctx, result)
 
-        deadline = self._clock() + request.timeout_seconds
+        deadline = started_at + request.timeout_seconds
         polls = 0
         timed_out = False
         cancelled = False
@@ -866,6 +859,9 @@ class RemoteSparkShadowBackend:
         poll_error: str | None = None
         poll_limit_exceeded = False
         while True:
+            if self._clock() >= deadline:
+                timed_out = True
+                break
             polls += 1
             try:
                 last_status = self.transport.poll(handle)
@@ -877,23 +873,22 @@ class RemoteSparkShadowBackend:
                     error=poll_error,
                 )
                 break
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                timed_out = True
+                break
             if last_status.is_terminal:
                 break
             if polls >= self.max_polls:
                 poll_limit_exceeded = True
                 break
-            if self._clock() >= deadline:
-                timed_out = True
-                break
             if self.poll_interval_seconds > 0:
-                self._sleep(self.poll_interval_seconds)
+                self._sleep(min(self.poll_interval_seconds, remaining))
 
         abort_reason: str | None = None
         if poll_error is not None:
             abort_reason = "poll_error"
-            failure_reasons.append(
-                f"Remote Spark job {handle.job_name} poll failed: {poll_error}"
-            )
+            failure_reasons.append(f"Remote Spark job {handle.job_name} poll failed: {poll_error}")
         elif poll_limit_exceeded:
             timed_out = True
             abort_reason = "max_polls"
@@ -918,7 +913,7 @@ class RemoteSparkShadowBackend:
                     f"Remote Spark job {handle.job_name} cancel failed: {cancel_error}"
                 )
             else:
-                cancelled = True
+                cancelled = cancel_status.state is RemoteSparkJobState.CANCELLED
                 if poll_error is None:
                     last_status = cancel_status
             if timed_out:
@@ -953,8 +948,7 @@ class RemoteSparkShadowBackend:
                 detail = status.error or status.message or "failed"
                 exit_code = status.exit_code if status.exit_code is not None else 1
                 failure_reasons.append(
-                    f"Remote Spark job {handle.job_name} failed "
-                    f"(rc={exit_code}): {detail}"
+                    f"Remote Spark job {handle.job_name} failed (rc={exit_code}): {detail}"
                 )
             elif status.state is not RemoteSparkJobState.SUCCEEDED:
                 failure_reasons.append(
@@ -967,9 +961,7 @@ class RemoteSparkShadowBackend:
         try:
             logs = self.transport.fetch_logs(handle) or ""
         except Exception as exc:  # noqa: BLE001
-            failure_reasons.append(
-                f"Remote Spark job {handle.job_name} log fetch failed: {exc}"
-            )
+            failure_reasons.append(f"Remote Spark job {handle.job_name} log fetch failed: {exc}")
         try:
             metrics = dict(self.transport.fetch_metrics(handle) or {})
         except Exception as exc:  # noqa: BLE001
@@ -980,9 +972,7 @@ class RemoteSparkShadowBackend:
         try:
             self.transport.teardown(handle)
         except Exception as exc:  # noqa: BLE001
-            failure_reasons.append(
-                f"Remote Spark job {handle.job_name} teardown failed: {exc}"
-            )
+            failure_reasons.append(f"Remote Spark job {handle.job_name} teardown failed: {exc}")
         else:
             self._mark_torn_down(ctx, handle.job_name)
 
@@ -1036,11 +1026,7 @@ class RemoteSparkShadowBackend:
             return
         skip_dirs = pre_existing_dirs or set()
         for entry in sorted(ctx.shadow_silver_dir.iterdir()):
-            if (
-                entry.is_dir()
-                and not entry.is_symlink()
-                and entry.name not in skip_dirs
-            ):
+            if entry.is_dir() and not entry.is_symlink() and entry.name not in skip_dirs:
                 silver_overrides[entry.name] = entry.resolve()
 
     @staticmethod
@@ -1074,9 +1060,7 @@ class RemoteSparkShadowBackend:
         del full_refresh
         if ctx.shadow_silver_dir is None:
             return ShadowExecutionResult(
-                failure_reasons=[
-                    "RemoteSparkShadowBackend context is missing shadow_silver_dir."
-                ]
+                failure_reasons=["RemoteSparkShadowBackend context is missing shadow_silver_dir."]
             )
         spark_jobs = self._spark_contract._resolve_spark_jobs(
             changed_files=changed_files,
@@ -1111,7 +1095,7 @@ class RemoteSparkShadowBackend:
                 produced_tables=produced_tables,
                 pre_existing_dirs=pre_existing_dirs,
             )
-        ctx.silver_overrides = dict(silver_overrides)
+            ctx.silver_overrides.update(silver_overrides)
         ctx.metadata["remote_spark_evidence_dir"] = str(self._evidence_dir(ctx))
         ctx.metadata["remote_spark_jobs"] = job_summaries
         return ShadowExecutionResult(
