@@ -439,6 +439,27 @@ def test_expected_spark_workload_and_metrics_match_fixture(gate: ModuleType) -> 
         gate.assert_log_markers(cancel_logs + "KUBERNETES_SPARK_OK job=x\n", mode="cancel")
 
 
+def test_lifecycle_metrics_exact_requires_original_bytes(
+    gate: ModuleType,
+    tmp_path: Path,
+) -> None:
+    raw = '{"rows_written": 1}\r\n'
+    metrics_path = tmp_path / "job.metrics.json"
+    metrics_path.write_bytes(raw.encode("utf-8"))
+    gate.assert_lifecycle_metrics_exact(metrics_path, raw, scenario="success")
+
+    metrics_path.write_bytes(json.dumps(json.loads(raw), indent=2).encode("utf-8"))
+    with pytest.raises(AssertionError, match="not the exact Spark metrics bytes"):
+        gate.assert_lifecycle_metrics_exact(metrics_path, raw, scenario="success")
+
+    with pytest.raises(AssertionError, match="is missing"):
+        gate.assert_lifecycle_metrics_exact(
+            tmp_path / "missing.metrics.json",
+            raw,
+            scenario="timeout",
+        )
+
+
 def _valid_measurement(gate: ModuleType, seconds: float) -> dict[str, Any]:
     return gate.validate_latency_measurement("test", seconds)
 

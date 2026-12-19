@@ -926,6 +926,20 @@ def validate_exact_raw_metrics(raw: str, structured: Mapping[str, Any], *, mode:
         raise AssertionError("Exact Spark metrics payload text is not the Spark-produced JSON")
 
 
+def assert_lifecycle_metrics_exact(path: str | Path, raw: str, *, scenario: str) -> None:
+    metrics_path = Path(path)
+    if not metrics_path.is_file():
+        raise AssertionError(
+            f"{scenario} lifecycle metrics artifact is missing: {metrics_path}"
+        )
+    actual = metrics_path.read_bytes()
+    expected = raw.encode("utf-8")
+    if actual != expected:
+        raise AssertionError(
+            f"{scenario} lifecycle metrics artifact is not the exact Spark metrics bytes"
+        )
+
+
 def expected_log_markers(mode: str) -> list[str]:
     markers = [
         f"KIND_SPARK_SCRIPT_START mode={mode}",
@@ -1845,6 +1859,11 @@ def run_success_scenario(
         raise AssertionError(
             f"Exact Spark metrics ConfigMap payload was not captured for {job_name!r}"
         )
+    assert_lifecycle_metrics_exact(
+        result.artifacts.files["metrics"],
+        raw_metrics,
+        scenario="success",
+    )
     lifecycle_evidence = Path(result.artifacts.files["evidence"])
     records = _write_scenario_artifacts(
         artifact_root,
@@ -1960,6 +1979,11 @@ def run_explicit_cancel_scenario(
             raw_path = cancellation.get(key)
             if not isinstance(raw_path, str) or not Path(raw_path).is_file():
                 raise AssertionError(f"Explicit cancellation missing {key}: {cancellation!r}")
+        assert_lifecycle_metrics_exact(
+            cancellation["metrics_path"],
+            raw_metrics,
+            scenario="explicit_cancel",
+        )
         records = _write_scenario_artifacts(
             artifact_root,
             scenario_name="explicit_cancel",
@@ -2051,6 +2075,11 @@ def run_timeout_scenario(
         raise AssertionError(
             f"Exact Spark metrics ConfigMap payload was not captured for timeout Job {job_name!r}"
         )
+    assert_lifecycle_metrics_exact(
+        result.artifacts.files["metrics"],
+        raw_metrics,
+        scenario="timeout",
+    )
     records = _write_scenario_artifacts(
         artifact_root,
         scenario_name="timeout",

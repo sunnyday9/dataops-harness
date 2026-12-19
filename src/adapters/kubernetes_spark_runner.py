@@ -41,6 +41,18 @@ class KubernetesArtifactUploadError(RuntimeError):
     """Raised when a Spark metrics artifact cannot be uploaded or validated."""
 
 
+def _read_metrics_text(path: Path) -> str:
+    """Read exact UTF-8 metrics text without universal-newline translation."""
+
+    raw_bytes = path.read_bytes()
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise KubernetesArtifactUploadError(
+            f"spark_metrics.json is not valid UTF-8: {exc}"
+        ) from exc
+
+
 class _MetricsArtifactMonitor:
     """Upload valid Spark metrics files while the job script is still running."""
 
@@ -80,12 +92,9 @@ class _MetricsArtifactMonitor:
 
     def _read_validated(self) -> str | None:
         try:
-            raw = self._metrics_path.read_text(encoding="utf-8")
-        except OSError:
-            return None
-        try:
+            raw = _read_metrics_text(self._metrics_path)
             return validate_metrics_json_text(raw)
-        except KubernetesArtifactUploadError:
+        except (OSError, KubernetesArtifactUploadError):
             return None
 
     def _upload_validated(self, raw: str, *, raise_on_error: bool) -> bool:
@@ -128,7 +137,7 @@ class _MetricsArtifactMonitor:
             raise KubernetesArtifactUploadError(
                 f"Spark job script did not produce {self._metrics_path}."
             )
-        raw = validate_metrics_json_text(self._metrics_path.read_text(encoding="utf-8"))
+        raw = validate_metrics_json_text(_read_metrics_text(self._metrics_path))
         self._upload_validated(raw, raise_on_error=True)
         return raw
 
@@ -350,7 +359,7 @@ def upload_metrics_from_env(
     path = Path(metrics_path) if metrics_path is not None else Path(configured_path)
     if not path.is_file():
         raise KubernetesArtifactUploadError(f"Spark metrics file was not produced: {path}")
-    raw = validate_metrics_json_text(path.read_text(encoding="utf-8"))
+    raw = validate_metrics_json_text(_read_metrics_text(path))
     upload_metrics_artifact(
         raw,
         namespace=namespace,
@@ -424,15 +433,26 @@ def run_kubernetes_spark_job(
     try:
         try:
             try:
-                runpy.run_path(str(script), run_name="__main__")
-            except SystemExit as exc:
-                if exc.code not in (None, 0):
-                    raise RuntimeError(f"Spark job script exited with code {exc.code}") from exc
-        finally:
-            os.environ.clear()
-            os.environ.update(old_environment)
-            sys.argv = old_argv
-            sys.path[:] = old_path
+                try:
+                    runpy.run_path(str(script), run_name="__main__")
+                except SystemExit as exc:
+                    if exc.code not in (None, 0):
+                        raise RuntimeError(f"Spark job script exited with code {exc.code}") from exc
+            finally:
+                os.environ.clear()
+                os.environ.update(old_environment)
+                sys.argv = old_argv
+                sys.path[:] = old_path
+        except BaseException:
+            try:
+                monitor.finalize()
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"KUBERNETES_SPARK_METRICS_FINALIZE_SKIPPED job={job_name}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            raise
         raw = monitor.finalize()
     finally:
         monitor.stop()

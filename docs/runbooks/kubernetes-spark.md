@@ -21,6 +21,11 @@ version, or production replay code changes are part of B2.
   (`remote_spark_job_name`). Submitting the same payload again returns the same handle without
   creating a second Job. An existing Job with the same name but a different payload hash, run ID,
   script hash, or management annotation fails closed as a collision instead of being overwritten.
+- If `kubectl create` returns a non-zero status, times out, or returns an unparseable response
+  after the API server may already have accepted the Job, `submit` reads the deterministic Job
+  name back, verifies the managed, payload, run, and script annotations, and adopts that handle.
+  If no matching Job exists, the original create failure is raised; foreign Jobs are never
+  adopted or deleted.
 - All Kubernetes I/O goes through the narrow `KubectlTransport.run(argv, input_text, timeout)`
   boundary. `SubprocessKubectlTransport` bounds every `kubectl` invocation with a hard timeout;
   every command includes `--namespace <namespace>`. There is no cluster-wide call, no `pods/exec`,
@@ -82,17 +87,23 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
   path stays inside the container working directory, and optionally verifies `script_sha256`.
   After the script finishes, it requires the metrics file at `REMOTE_SPARK_METRICS_PATH`
   (default `/tmp/remote-spark/spark_metrics.json`), validates that it is a JSON object under
-  900,000 bytes, and preserves the exact raw file text.
+  900,000 bytes, and preserves the exact raw UTF-8 bytes, including CRLF line endings, without
+  universal-newline normalization.
 - **Upload**: an in-flight monitor uploads valid metrics while the script is still running, so
-  cancel and timeout paths still have evidence. The runner POSTs a per-Job ConfigMap
-  `<job_name>-metrics` through the Kubernetes REST API (`/api/v1/namespaces/<ns>/configmaps`)
-  using its ServiceAccount token and CA. On `409 Conflict` it GETs the existing ConfigMap,
-  verifies the `dataops-harness/remote-spark-job` label, payload hash, and owning Job UID, and PUTs
-  with the current `resourceVersion`. The ConfigMap stores the exact raw JSON text under
-  `data: {spark_metrics.json: "..."}` and is validated again on fetch.
+  cancel and timeout paths still have evidence. If the script raises after writing valid
+  metrics, the runner performs a best-effort finalize/upload before re-raising the original
+  script error; missing or invalid metrics never mask that error. The runner POSTs a per-Job
+  ConfigMap `<job_name>-metrics` through the Kubernetes REST API
+  (`/api/v1/namespaces/<ns>/configmaps`) using its ServiceAccount token and CA. On `409 Conflict`
+  it GETs the existing ConfigMap, verifies the `dataops-harness/remote-spark-job` label, payload
+  hash, and owning Job UID, and PUTs with the current `resourceVersion`. The ConfigMap stores the
+  exact raw JSON text under `data: {spark_metrics.json: "..."}` and is validated again on fetch.
 - **Lifecycle files**: terminal runs write `runs/<run_id>/remote_spark/<job_name>.log`,
-  `<job_name>.metrics.json`, and `<job_name>.json` evidence. Cancellation through
-  `cancel_run` writes the same log/metrics paths plus `runs/<run_id>/remote_spark/cancellations.json`.
+  `<job_name>.metrics.json`, and `<job_name>.json` evidence. The `.metrics.json` file receives
+  the exact raw bytes from the metrics ConfigMap when the transport exposes raw metrics (the
+  Kubernetes backend does), rather than a re-serialized dictionary; transports without raw
+  metrics fall back to canonical JSON. Cancellation through `cancel_run` writes the same
+  log/metrics paths plus `runs/<run_id>/remote_spark/cancellations.json`.
 
 Metrics larger than the ConfigMap headroom (1 MiB total, capped at 900,000 bytes for the JSON
 value) fail closed; use small summaries in `spark_metrics.json` and keep large data in tables.
@@ -106,10 +117,15 @@ value) fail closed; use small summaries in `spark_metrics.json` and keep large d
   `KubernetesSparkBackend.cancel` deletes only the Job (background cascade, non-blocking) so the
   metrics ConfigMap remains readable until teardown; logs are cached from before deletion.
 - `teardown` requests foreground deletion of the Job and polls until it disappears. It deletes
-  leftover Pods whose owner UID matches the Job, then deletes the matching metrics ConfigMap.
-  Every deletion carries the resource UID as a precondition. The backend verifies all three
-  resources are absent. Any remaining resource raises `RemoteSparkTransportError`, and the
-  kind gate retries/asserts cleanup independently as the admin user.
+  leftover Pods whose owner UID matches the Job and the matching metrics ConfigMap. If a
+  same-name Job was replaced (different UID), the replacement Job and its configmaps are left
+  untouched, while the stale run's own Pods and ConfigMap are still deleted. Every deletion
+  carries the resource UID as a precondition. Cleanup steps run independently so one failure
+  does not skip the others, and all failures are aggregated. The backend verifies all three
+  resources are absent and raises `RemoteSparkTransportError` on leftovers. Cancel logs, raw
+  metrics, and the cancelled marker are cleared only after teardown succeeds, so a failed
+  teardown can be retried without losing the captured evidence. The kind gate retries/asserts
+  cleanup independently as the admin user.
 
 ## Build and load the image
 
@@ -146,7 +162,9 @@ What the gate independently exercises:
   (CSV read, SQL `GROUP BY region`, parquet write): `success`, `explicit_cancel`, and `timeout`.
   Expected workload output is validated from raw Pod logs and exact `spark_metrics.json`
   content: 8 input rows, 3 regions, and total `15850` amount cents, with markers for the Spark
-  action, parquet write, metrics readiness, and holding state.
+  action, parquet write, metrics readiness, and holding state. The gate also asserts that each
+  lifecycle `<job_name>.metrics.json` (or cancellation `metrics_path`) contains those exact
+  ConfigMap bytes rather than re-serialized JSON.
 - Verifies same-payload idempotent resubmission, cancel/timeout ordering
   (`cancel -> fetch_logs -> fetch_metrics -> teardown`), that a running Pod with the holding
   marker and uploaded metrics existed before cancel or timeout, and that the Job, owned Pods,
@@ -195,6 +213,7 @@ The job does not weaken or replace any existing `verify`, `ablation`, or `kind-a
 | `KubernetesArtifactUploadError` in Pod logs | Runner ServiceAccount lacks `configmaps` `create/get/update`, `REMOTE_SPARK_*` env missing, or metrics JSON invalid/oversized. | Check runner RoleBinding and namespace, confirm the script writes `REMOTE_SPARK_METRICS_PATH` as a JSON object, and keep it under 900,000 bytes. |
 | Gate fails `Spark metrics ConfigMap ... was not produced` | Script did not finish the Spark action before cancel/timeout, or upload failed. | Inspect the captured Pod logs and diagnostic ConfigMap dump; increase `--hold-seconds` only if the action legitimately needs longer, and keep `--cancel-ready-timeout-seconds` above Spark startup + action time. |
 | Gate fails `belongs to a different Job payload` | Stale ConfigMap from another payload with the same name, or an external editor changed labels/annotations. | Delete the stale `<job_name>-metrics` ConfigMap in `dataops-spark` and rerun; do not reuse a Job name for a different payload. |
+| Submit reports `recovery identity check failed` or a create timeout | The API server accepted a Job but the client lost the response, or a same-name Job has conflicting annotations. | Inspect `kubectl -n dataops-spark get job <job_name> -o yaml`; a matching Job is adopted safely, while a conflicting Job must be investigated before retrying. |
 | Cancel/timeout reports `Pods ... remain after teardown` or `Job ... still present` | Pod termination stuck on node, foreground delete timed out, or `pods delete` denied. | Verify controller RBAC `jobs delete` and `pods delete`, check `kubectl -n dataops-spark get pod -l dataops-harness/remote-spark-job`, and confirm kind nodes are healthy. Teardown intentionally fails closed. |
 | Latency exceeds 30s target or 60s hard limit | Cold image/node, Spark startup contention, or slow cleanup. | Re-run on a healthy runner, check node CPU/memory and events. Above 60s is a hard gate failure; investigate rather than relaxing thresholds. |
 | `fcntl` tests skipped on Windows | B1 lifecycle tests that use POSIX file locking are skipped on Windows. | Run the Linux suite in WSL, Docker, or GitHub Actions; local Windows unit runs still cover the fake Kubernetes API and gate helpers. |

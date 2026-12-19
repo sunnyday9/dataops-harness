@@ -372,6 +372,7 @@ class KubernetesSparkBackend:
         self._sleep = sleep
         self._poll_interval = float(poll_interval_seconds)
         self._log_cache: dict[tuple[str, str], str] = {}
+        self._metrics_raw_cache: dict[tuple[str, str], str] = {}
         self._cancelled: set[tuple[str, str]] = set()
 
     @property
@@ -667,6 +668,26 @@ class KubernetesSparkBackend:
             provider=KUBERNETES_PROVIDER_NAME,
         )
 
+    def _recover_submitted_job(
+        self,
+        request: RemoteSparkJobRequest,
+        cause: RemoteSparkTransportError,
+    ) -> RemoteSparkJobHandle:
+        try:
+            job = self._get_job(request.job_name)
+        except RemoteSparkTransportError as recovery_error:
+            raise RemoteSparkTransportError(
+                f"{cause}; recovery lookup failed: {recovery_error}"
+            ) from cause
+        if job is None:
+            raise cause
+        try:
+            return self._handle_for_existing_job(request, job)
+        except RemoteSparkTransportError as identity_error:
+            raise RemoteSparkTransportError(
+                f"{cause}; recovery identity check failed: {identity_error}"
+            ) from cause
+
     def submit(self, request: RemoteSparkJobRequest) -> RemoteSparkJobHandle:
         job_name = request.job_name
         existing = self._get_job(job_name)
@@ -682,29 +703,36 @@ class KubernetesSparkBackend:
                 f"Metrics ConfigMap {artifact_name!r} already exists without its Job."
             )
         manifest = self.build_job_manifest(request)
-        create_result = self._invoke(
-            "create",
-            "-f",
-            "-",
-            "-o",
-            "json",
-            input_text=json.dumps(manifest, sort_keys=True),
-        )
+        try:
+            create_result = self._invoke(
+                "create",
+                "-f",
+                "-",
+                "-o",
+                "json",
+                input_text=json.dumps(manifest, sort_keys=True),
+            )
+        except RemoteSparkTransportError as exc:
+            return self._recover_submitted_job(request, exc)
         if create_result.returncode != 0:
             detail = self._error_detail(create_result)
             if "already exists" in detail.lower():
                 raced = self._get_job(job_name)
                 if raced is not None:
                     return self._handle_for_existing_job(request, raced)
-            raise RemoteSparkTransportError(
+            cause = RemoteSparkTransportError(
                 f"kubectl create Job {job_name} failed (rc={create_result.returncode}): {detail}"
             )
-        created = self._parse_json(create_result.stdout, f"created Job {job_name}")
-        if not isinstance(created, dict):
-            raise RemoteSparkTransportError(
-                f"Kubernetes did not return the created Job object for {job_name}."
-            )
-        return self._handle_for_existing_job(request, created)
+            return self._recover_submitted_job(request, cause)
+        try:
+            created = self._parse_json(create_result.stdout, f"created Job {job_name}")
+            if not isinstance(created, dict):
+                raise RemoteSparkTransportError(
+                    f"Kubernetes did not return the created Job object for {job_name}."
+                )
+            return self._handle_for_existing_job(request, created)
+        except RemoteSparkTransportError as exc:
+            return self._recover_submitted_job(request, exc)
 
     @staticmethod
     def _parse_timestamp(value: Any) -> datetime | None:
@@ -887,28 +915,68 @@ class KubernetesSparkBackend:
             return cached
         return self._collect_pod_logs(handle)
 
-    def _get_owned_metrics(self, handle: RemoteSparkJobHandle) -> dict[str, Any] | None:
-        artifact_name = artifact_configmap_name(handle.job_name)
-        configmap = self._get_configmap(artifact_name)
-        if configmap is None:
-            return None
+    @staticmethod
+    def _metrics_configmap_matches(
+        handle: RemoteSparkJobHandle,
+        configmap: Mapping[str, Any],
+    ) -> bool:
         metadata = configmap.get("metadata") or {}
         labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
         labels = labels if isinstance(labels, Mapping) else {}
         annotations = metadata.get("annotations") if isinstance(metadata, Mapping) else None
         annotations = annotations if isinstance(annotations, Mapping) else {}
-        if (
-            labels.get(POD_JOB_LABEL) != handle.job_name
-            or annotations.get(MANAGED_ANNOTATION) != "true"
-            or annotations.get(PAYLOAD_HASH_ANNOTATION) != handle.payload_hash
-            or annotations.get(JOB_UID_ANNOTATION) != handle.job_id
-        ):
+        return (
+            labels.get(POD_JOB_LABEL) == handle.job_name
+            and annotations.get(MANAGED_ANNOTATION) == "true"
+            and annotations.get(PAYLOAD_HASH_ANNOTATION) == handle.payload_hash
+            and annotations.get(JOB_UID_ANNOTATION) == handle.job_id
+        )
+
+    def _get_owned_metrics(self, handle: RemoteSparkJobHandle) -> dict[str, Any] | None:
+        artifact_name = artifact_configmap_name(handle.job_name)
+        configmap = self._get_configmap(artifact_name)
+        if configmap is None:
+            return None
+        if not self._metrics_configmap_matches(handle, configmap):
             raise RemoteSparkTransportError(
                 f"Spark metrics ConfigMap {artifact_name!r} belongs to a different Job payload or UID."
             )
         return configmap
 
-    def fetch_metrics(self, handle: RemoteSparkJobHandle) -> dict[str, Any]:
+    def _metrics_configmap_uid_present(self, handle: RemoteSparkJobHandle) -> bool:
+        configmap = self._get_configmap(artifact_configmap_name(handle.job_name))
+        if configmap is None:
+            return False
+        metadata = configmap.get("metadata") or {}
+        annotations = metadata.get("annotations") if isinstance(metadata, Mapping) else None
+        annotations = annotations if isinstance(annotations, Mapping) else {}
+        return annotations.get(JOB_UID_ANNOTATION) == handle.job_id
+
+    def _delete_metrics_configmap_if_present(self, handle: RemoteSparkJobHandle) -> None:
+        artifact_name = artifact_configmap_name(handle.job_name)
+        configmap = self._get_configmap(artifact_name)
+        if configmap is None:
+            return
+        metadata = configmap.get("metadata") or {}
+        annotations = metadata.get("annotations") if isinstance(metadata, Mapping) else None
+        annotations = annotations if isinstance(annotations, Mapping) else {}
+        owner_uid = annotations.get(JOB_UID_ANNOTATION)
+        if isinstance(owner_uid, str) and owner_uid and owner_uid != handle.job_id:
+            return
+        if not self._metrics_configmap_matches(handle, configmap):
+            raise RemoteSparkTransportError(
+                f"Spark metrics ConfigMap {artifact_name!r} belongs to a different Job payload or UID."
+            )
+        self._delete_by_uid("configmaps", configmap)
+        if not self._wait_for(lambda: not self._metrics_configmap_uid_present(handle)):
+            raise RemoteSparkTransportError(
+                f"Spark metrics ConfigMap {artifact_name!r} is still present after teardown."
+            )
+
+    def _load_metrics_artifact(
+        self,
+        handle: RemoteSparkJobHandle,
+    ) -> tuple[dict[str, Any], str]:
         artifact_name = artifact_configmap_name(handle.job_name)
         configmap = self._get_owned_metrics(handle)
         if configmap is None:
@@ -932,6 +1000,29 @@ class KubernetesSparkBackend:
             raise RemoteSparkTransportError(
                 f"Spark metrics ConfigMap {artifact_name!r} must contain a JSON object."
             )
+        return loaded, raw
+
+    def fetch_metrics_raw(self, handle: RemoteSparkJobHandle) -> str:
+        key = (handle.job_name, handle.job_id)
+        cached = self._metrics_raw_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            _, raw = self._load_metrics_artifact(handle)
+        except RemoteSparkTransportError:
+            self._metrics_raw_cache.pop(key, None)
+            raise
+        self._metrics_raw_cache[key] = raw
+        return raw
+
+    def fetch_metrics(self, handle: RemoteSparkJobHandle) -> dict[str, Any]:
+        key = (handle.job_name, handle.job_id)
+        try:
+            loaded, raw = self._load_metrics_artifact(handle)
+        except RemoteSparkTransportError:
+            self._metrics_raw_cache.pop(key, None)
+            raise
+        self._metrics_raw_cache[key] = raw
         return loaded
 
     def cancel(self, handle: RemoteSparkJobHandle, *, reason: str = "") -> RemoteSparkJobStatus:
@@ -995,12 +1086,22 @@ class KubernetesSparkBackend:
         job = self._get_job(handle.job_name)
         if job is None:
             return
+        metadata = job.get("metadata") or {}
+        if metadata.get("uid") != handle.job_id:
+            return
         self._assert_job_identity(handle, job)
         self._delete_by_uid("jobs", job, propagation="Foreground")
-        if not self._wait_for(lambda: self._get_job(handle.job_name) is None):
+        if not self._wait_for(lambda: not self._job_uid_present(handle)):
             raise RemoteSparkTransportError(
                 f"Kubernetes Job {handle.job_name!r} is still present after teardown."
             )
+
+    def _job_uid_present(self, handle: RemoteSparkJobHandle) -> bool:
+        job = self._get_job(handle.job_name)
+        if job is None:
+            return False
+        metadata = job.get("metadata") or {}
+        return metadata.get("uid") == handle.job_id
 
     def _wait_for(self, predicate: Callable[[], bool]) -> bool:
         deadline = self._clock() + max(1.0, self._delete_timeout)
@@ -1014,9 +1115,12 @@ class KubernetesSparkBackend:
 
     def teardown(self, handle: RemoteSparkJobHandle) -> None:
         key = (handle.job_name, handle.job_id)
-        artifact_name = artifact_configmap_name(handle.job_name)
+        errors: list[str] = []
         try:
             self._delete_job_if_present(handle)
+        except RemoteSparkTransportError as exc:
+            errors.append(str(exc))
+        try:
             pods = self._owned_pods(handle)
             if len(pods) > self._max_pods:
                 raise RemoteSparkTransportError(
@@ -1033,17 +1137,17 @@ class KubernetesSparkBackend:
                         f"Kubernetes Pods for Job {handle.job_name!r} remain after "
                         f"teardown: {names}"
                     )
-            configmap = self._get_owned_metrics(handle)
-            if configmap is None:
-                return
-            self._delete_by_uid("configmaps", configmap)
-            if not self._wait_for(lambda: self._get_owned_metrics(handle) is None):
-                raise RemoteSparkTransportError(
-                    f"Spark metrics ConfigMap {artifact_name!r} is still present after teardown."
-                )
-        finally:
-            self._log_cache.pop(key, None)
-            self._cancelled.discard(key)
+        except RemoteSparkTransportError as exc:
+            errors.append(str(exc))
+        try:
+            self._delete_metrics_configmap_if_present(handle)
+        except RemoteSparkTransportError as exc:
+            errors.append(str(exc))
+        if errors:
+            raise RemoteSparkTransportError("; ".join(errors))
+        self._log_cache.pop(key, None)
+        self._metrics_raw_cache.pop(key, None)
+        self._cancelled.discard(key)
 
 
 __all__ = [

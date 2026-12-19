@@ -4,7 +4,7 @@ import copy
 import hashlib
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -465,6 +465,69 @@ def _backend(api: FakeKubernetesApi, **kwargs: Any) -> KubernetesSparkBackend:
     )
 
 
+class _CreateResponseFailureApi(FakeKubernetesApi):
+    """Apply the Job create, then fail the client response once."""
+
+    def __init__(self, *, corrupt_response: bool = False, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._corrupt_response = corrupt_response
+        self._fail_create_response = True
+
+    def run(
+        self,
+        args: Sequence[str],
+        *,
+        input_text: str | None = None,
+        timeout_seconds: float = 20.0,
+    ) -> KubectlResult:
+        result = super().run(
+            args,
+            input_text=input_text,
+            timeout_seconds=timeout_seconds,
+        )
+        argv = [str(item) for item in args]
+        if (
+            self._fail_create_response
+            and result.returncode == 0
+            and argv[2:4] == ["create", "-f"]
+        ):
+            self._fail_create_response = False
+            if self._corrupt_response:
+                return KubectlResult(0, "{not-json", "")
+            raise KubectlTransportError(
+                "kubectl timed out after 20.0s for command: kubectl create -f -"
+            )
+        return result
+
+
+class _RawMetricsApi(FakeKubernetesApi):
+    """Attach raw metrics before completion so lifecycle bytes can be asserted."""
+
+    def __init__(self, raw_metrics: str, *, complete: bool, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.raw_metrics = raw_metrics
+        self.complete_on_submit = complete
+
+    def _create(self, rest: list[str], input_text: str) -> KubectlResult:
+        result = super()._create(rest, input_text)
+        if result.returncode == 0:
+            manifest = json.loads(input_text)
+            if manifest.get("kind") == "Job":
+                name = str(manifest["metadata"]["name"])
+                annotations = manifest["metadata"].get("annotations") or {}
+                payload_hash = str(annotations[PAYLOAD_HASH_ANNOTATION])
+                self.make_running(name, logs="raw spark log\n")
+                self.set_metrics(
+                    name,
+                    payload_hash,
+                    json.loads(self.raw_metrics),
+                    raw=self.raw_metrics,
+                )
+                if self.complete_on_submit:
+                    self.complete_job(name)
+        return result
+
+
 def test_kubernetes_backend_conforms_to_remote_spark_protocol() -> None:
     assert isinstance(_backend(FakeKubernetesApi()), RemoteSparkBackend)
 
@@ -578,6 +641,30 @@ def test_submit_handles_create_race_idempotently_for_same_payload() -> None:
     assert api.created_jobs == 1
 
 
+def test_submit_recovers_job_after_create_transport_timeout() -> None:
+    api = _CreateResponseFailureApi()
+    backend = _backend(api)
+    request = _request("run-submit-timeout")
+
+    handle = backend.submit(request)
+
+    assert api.created_jobs == 1
+    assert handle.job_name == request.job_name
+    assert handle.job_id == api.jobs[request.job_name]["metadata"]["uid"]
+
+
+def test_submit_recovers_job_after_corrupt_create_response() -> None:
+    api = _CreateResponseFailureApi(corrupt_response=True)
+    backend = _backend(api)
+    request = _request("run-submit-corrupt-response")
+
+    handle = backend.submit(request)
+
+    assert api.created_jobs == 1
+    assert handle.job_name == request.job_name
+    assert handle.job_id == api.jobs[request.job_name]["metadata"]["uid"]
+
+
 def test_poll_maps_pending_running_success_failure_and_missing_job() -> None:
     api = FakeKubernetesApi()
     backend = _backend(api)
@@ -625,8 +712,10 @@ def test_fetch_logs_and_metrics_before_teardown() -> None:
         backend.fetch_metrics(handle)
 
     metrics = {"scenario": "unit", "rows_written": 3, "nested": {"a": 1}}
-    api.set_metrics(request.job_name, request.payload_hash, metrics)
+    metrics_raw = '{ "scenario" : "unit", "rows_written": 3, "nested": {"a": 1} }'
+    api.set_metrics(request.job_name, request.payload_hash, metrics, raw=metrics_raw)
     assert backend.fetch_metrics(handle) == metrics
+    assert backend.fetch_metrics_raw(handle) == metrics_raw
 
     configmap = api.configmaps[artifact_configmap_name(request.job_name)]
     configmap["data"][METRICS_CONFIGMAP_KEY] = "{bad json"
@@ -639,6 +728,8 @@ def test_fetch_logs_and_metrics_before_teardown() -> None:
     configmap["data"][METRICS_CONFIGMAP_KEY] = json.dumps(metrics)
     with pytest.raises(RemoteSparkTransportError, match="different Job payload"):
         backend.fetch_metrics(handle)
+    with pytest.raises(RemoteSparkTransportError, match="different Job payload"):
+        backend.fetch_metrics_raw(handle)
 
 
 def test_cancel_captures_logs_before_deleting_and_preserves_metrics_until_teardown() -> None:
@@ -716,11 +807,59 @@ def test_stale_handle_cannot_cancel_or_delete_same_name_replacement() -> None:
     begin = len(api.calls)
     with pytest.raises(RemoteSparkTransportError, match="no longer matches handle UID"):
         backend.cancel(stale)
-    with pytest.raises(RemoteSparkTransportError, match="no longer matches handle UID"):
-        backend.teardown(stale)
+    backend.teardown(stale)
 
     assert not any(call[2] == "delete" for call in api.calls[begin:])
     assert backend.poll(replacement).state is RemoteSparkJobState.PENDING
+
+
+def test_teardown_cleans_stale_owned_resources_when_same_name_job_was_replaced() -> None:
+    api = FakeKubernetesApi(delete_job_removes_pods=False)
+    backend = _backend(api)
+    request = _request("run-stale-replacement")
+    stale = backend.submit(request)
+    api.set_metrics(request.job_name, request.payload_hash, {"rows_written": 1})
+    artifact_name = artifact_configmap_name(request.job_name)
+    stale_pod_name = f"{request.job_name}-pod"
+    assert stale_pod_name in api.pods
+
+    replacement = copy.deepcopy(api.jobs.pop(request.job_name))
+    replacement["metadata"]["uid"] = "uid-replacement-job"
+    api.jobs[request.job_name] = replacement
+    replacement_pod = copy.deepcopy(api.pods[stale_pod_name])
+    replacement_pod_name = f"{request.job_name}-replacement-pod"
+    replacement_pod["metadata"]["name"] = replacement_pod_name
+    replacement_pod["metadata"]["uid"] = "uid-replacement-pod"
+    replacement_pod["metadata"]["ownerReferences"][0]["uid"] = "uid-replacement-job"
+    api.pods[replacement_pod_name] = replacement_pod
+    begin = len(api.calls)
+
+    backend.teardown(stale)
+
+    delete_calls = [call for call in api.calls[begin:] if call[2] == "delete"]
+    assert api.jobs[request.job_name]["metadata"]["uid"] == "uid-replacement-job"
+    assert stale_pod_name not in api.pods
+    assert replacement_pod_name in api.pods
+    assert artifact_name not in api.configmaps
+    assert not any("/jobs/" in call[3] for call in delete_calls)
+
+
+def test_teardown_preserves_metrics_configmap_owned_by_replacement_job() -> None:
+    api = FakeKubernetesApi()
+    backend = _backend(api)
+    request = _request("run-replacement-configmap")
+    stale = backend.submit(request)
+    artifact_name = artifact_configmap_name(request.job_name)
+    api.set_metrics(request.job_name, request.payload_hash, {"rows": 1})
+    replacement_configmap = copy.deepcopy(api.configmaps[artifact_name])
+    replacement_configmap["metadata"]["annotations"][JOB_UID_ANNOTATION] = "uid-replacement-job"
+    api.configmaps[artifact_name] = replacement_configmap
+
+    backend.teardown(stale)
+
+    assert request.job_name not in api.jobs
+    assert api.pods == {}
+    assert api.configmaps == {artifact_name: replacement_configmap}
 
 
 def test_teardown_uses_bounded_polling_instead_of_blocking_delete_watches() -> None:
@@ -788,6 +927,38 @@ def test_teardown_fails_when_job_pods_or_configmap_remain() -> None:
     api.set_metrics(request.job_name, request.payload_hash, {"ok": True})
     with pytest.raises(RemoteSparkTransportError, match="ConfigMap.*still present"):
         backend.teardown(handle)
+
+
+def test_failed_teardown_preserves_cancel_log_cache_and_cancelled_state() -> None:
+    api = FakeKubernetesApi(ignore_configmap_deletes=True)
+    clock = _FakeClock()
+    backend = _backend(
+        api,
+        clock=clock,
+        sleep=clock.sleep,
+        delete_timeout_seconds=0.5,
+        poll_interval_seconds=0.1,
+    )
+    request = _request("run-cancel-log-cache")
+    handle = backend.submit(request)
+    api.make_running(request.job_name, logs="precious cancel logs\n")
+    api.set_metrics(request.job_name, request.payload_hash, {"ok": True})
+    backend.cancel(handle, reason="timeout")
+    assert backend.fetch_logs(handle) == "precious cancel logs\n"
+
+    with pytest.raises(RemoteSparkTransportError, match="ConfigMap.*still present"):
+        backend.teardown(handle)
+
+    assert backend.fetch_logs(handle) == "precious cancel logs\n"
+    assert backend.poll(handle).state is RemoteSparkJobState.CANCELLED
+
+    api.ignore_configmap_deletes = False
+    backend.teardown(handle)
+
+    with pytest.raises(RemoteSparkTransportError, match="No Kubernetes Pod found"):
+        backend.fetch_logs(handle)
+    with pytest.raises(RemoteSparkTransportError, match="was not found"):
+        backend.poll(handle)
 
 
 def test_transport_and_api_errors_map_to_remote_spark_transport_error() -> None:
@@ -915,6 +1086,93 @@ def test_kubernetes_transport_works_with_remote_spark_lifecycle_timeout(tmp_path
     assert Path(result.artifacts.files["metrics"]).is_file()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="RemoteSparkShadowBackend requires fcntl")
+def test_submit_timeout_recovery_allows_lifecycle_cleanup(tmp_path: Path) -> None:
+    api = _CreateResponseFailureApi()
+    backend = _backend(api)
+    lifecycle = RemoteSparkShadowBackend(
+        ResolvedProject(repo_root=tmp_path),
+        transport=backend,
+        poll_interval_seconds=0.0,
+        max_polls=1,
+    )
+    ctx = ShadowContext(
+        run_id="run-submit-timeout-cleanup",
+        backend_name="remote_spark",
+        worktree_dir=tmp_path,
+        shadow_root=tmp_path / "shadow",
+        metadata={"remote_spark_evidence_dir": str(tmp_path / "evidence")},
+    )
+    request = _request(run_id="run-submit-timeout-cleanup")
+
+    result = lifecycle._run_remote_job(ctx, request)
+
+    assert api.created_jobs == 1
+    assert result.handle.job_id
+    assert api.jobs == {}
+    assert api.pods == {}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RemoteSparkShadowBackend requires fcntl")
+def test_lifecycle_success_preserves_exact_raw_metrics_bytes(tmp_path: Path) -> None:
+    raw_metrics = (
+        '{\r\n  "z_total": 1.0,   "a_name": "caf\u00e9",'
+        ' "big": 9007199254740993\r\n}\r\n'
+    )
+    api = _RawMetricsApi(raw_metrics, complete=True)
+    backend = _backend(api)
+    lifecycle = RemoteSparkShadowBackend(
+        ResolvedProject(repo_root=tmp_path),
+        transport=backend,
+        poll_interval_seconds=0.0,
+    )
+    ctx = ShadowContext(
+        run_id="run-raw-metrics-success",
+        backend_name="remote_spark",
+        worktree_dir=tmp_path,
+        shadow_root=tmp_path / "shadow",
+        metadata={"remote_spark_evidence_dir": str(tmp_path / "evidence")},
+    )
+    request = _request(run_id="run-raw-metrics-success", timeout_seconds=5.0)
+
+    result = lifecycle._run_remote_job(ctx, request)
+
+    assert result.succeeded is True
+    assert result.artifacts.metrics == json.loads(raw_metrics)
+    assert Path(result.artifacts.files["metrics"]).read_bytes() == raw_metrics.encode("utf-8")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RemoteSparkShadowBackend requires fcntl")
+def test_lifecycle_timeout_preserves_exact_raw_metrics_bytes(tmp_path: Path) -> None:
+    raw_metrics = '{"rows_written":1,  "regions":["DE","US"]}'
+    api = _RawMetricsApi(raw_metrics, complete=False)
+    backend = _backend(api)
+    clock = _FakeClock()
+    lifecycle = RemoteSparkShadowBackend(
+        ResolvedProject(repo_root=tmp_path),
+        transport=backend,
+        poll_interval_seconds=0.01,
+        job_timeout_seconds=0.03,
+        max_polls=100,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    ctx = ShadowContext(
+        run_id="run-raw-metrics-timeout",
+        backend_name="remote_spark",
+        worktree_dir=tmp_path,
+        shadow_root=tmp_path / "shadow",
+        metadata={"remote_spark_evidence_dir": str(tmp_path / "evidence")},
+    )
+    request = _request(run_id="run-raw-metrics-timeout", timeout_seconds=0.03)
+
+    result = lifecycle._run_remote_job(ctx, request)
+
+    assert result.timed_out is True
+    assert result.cancelled is True
+    assert Path(result.artifacts.files["metrics"]).read_bytes() == raw_metrics.encode("utf-8")
+
+
 def test_runner_verifies_script_hash_runs_script_and_preserves_exact_metrics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1016,6 +1274,179 @@ def test_runner_uploads_exact_metrics_while_spark_script_is_still_running(
     assert run_kubernetes_spark_job([], env=env, root=root) == 0
     assert uploads == [(metrics_path, False, raw_metrics)]
     assert script_done.is_file()
+
+
+def test_runner_preserves_crlf_metrics_bytes_in_finalize_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.adapters.kubernetes_spark_runner as runner_module
+
+    root = tmp_path / "source"
+    root.mkdir()
+    metrics_path = tmp_path / "runtime" / "spark_metrics.json"
+    raw_bytes = b'{\r\n  "rows_written": 1\r\n}\r\n'
+    script = root / "crlf_job.py"
+    script.write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "path = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        f"path.write_bytes({raw_bytes!r})\n",
+        encoding="utf-8",
+    )
+    env = {
+        "REMOTE_SPARK_JOB_PATH": "crlf_job.py",
+        "REMOTE_SPARK_SCRIPT_SHA256": hashlib.sha256(script.read_bytes()).hexdigest(),
+        "REMOTE_SPARK_METRICS_PATH": str(metrics_path),
+        "REMOTE_SPARK_NAMESPACE": NAMESPACE,
+        "REMOTE_SPARK_ARTIFACT_CONFIGMAP": "job-metrics",
+        "REMOTE_SPARK_JOB_NAME": "job-k8s",
+        "REMOTE_SPARK_JOB_UID": "job-test-uid",
+        "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
+    }
+    uploaded: list[str] = []
+
+    def fake_upload_metrics_artifact(metrics_json: str, **kwargs: Any) -> None:
+        del kwargs
+        uploaded.append(metrics_json)
+
+    monkeypatch.setattr(runner_module, "upload_metrics_artifact", fake_upload_metrics_artifact)
+
+    assert run_kubernetes_spark_job([], env=env, root=root) == 0
+    assert uploaded == [raw_bytes.decode("utf-8")]
+
+
+def test_runner_preserves_crlf_metrics_bytes_in_inflight_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.adapters.kubernetes_spark_runner as runner_module
+
+    root = tmp_path / "source"
+    root.mkdir()
+    metrics_path = tmp_path / "runtime" / "spark_metrics.json"
+    uploaded_marker = tmp_path / "uploaded"
+    raw_bytes = b'{\r\n  "rows_written": 1\r\n}\r\n'
+    script = root / "slow_crlf_job.py"
+    script.write_text(
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "path = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        f"path.write_bytes({raw_bytes!r})\n"
+        "deadline = time.monotonic() + 2.0\n"
+        "while not Path(os.environ['TEST_UPLOADED']).exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n",
+        encoding="utf-8",
+    )
+    env = {
+        "REMOTE_SPARK_JOB_PATH": "slow_crlf_job.py",
+        "REMOTE_SPARK_SCRIPT_SHA256": hashlib.sha256(script.read_bytes()).hexdigest(),
+        "REMOTE_SPARK_METRICS_PATH": str(metrics_path),
+        "REMOTE_SPARK_NAMESPACE": NAMESPACE,
+        "REMOTE_SPARK_ARTIFACT_CONFIGMAP": "job-metrics",
+        "REMOTE_SPARK_JOB_NAME": "job-k8s",
+        "REMOTE_SPARK_JOB_UID": "job-test-uid",
+        "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
+        "TEST_UPLOADED": str(uploaded_marker),
+    }
+    uploaded: list[str] = []
+
+    def fake_upload_metrics_artifact(metrics_json: str, **kwargs: Any) -> None:
+        del kwargs
+        uploaded.append(metrics_json)
+        uploaded_marker.write_text("uploaded", encoding="utf-8")
+
+    monkeypatch.setattr(runner_module, "upload_metrics_artifact", fake_upload_metrics_artifact)
+
+    assert run_kubernetes_spark_job([], env=env, root=root) == 0
+    assert uploaded == [raw_bytes.decode("utf-8")]
+
+
+def test_metrics_monitor_preserves_crlf_bytes_in_poll_and_finalize(tmp_path: Path) -> None:
+    import src.adapters.kubernetes_spark_runner as runner_module
+
+    metrics_path = tmp_path / "spark_metrics.json"
+    raw_text = '{\r\n  "rows_written": 1\r\n}\r\n'
+    metrics_path.write_bytes(raw_text.encode("utf-8"))
+    uploads: list[str] = []
+
+    def fake_uploader(path: Path, env: Mapping[str, str]) -> None:
+        del env
+        uploads.append(path.read_bytes().decode("utf-8"))
+
+    monitor = runner_module._MetricsArtifactMonitor(
+        metrics_path,
+        {},
+        poll_interval_seconds=0.01,
+        uploader=fake_uploader,
+    )
+    assert monitor._read_validated() == raw_text
+    assert monitor.finalize() == raw_text
+    assert uploads == [raw_text]
+
+
+def test_runner_uploads_valid_metrics_when_script_fails_immediately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.adapters.kubernetes_spark_runner as runner_module
+
+    root = tmp_path / "source"
+    root.mkdir()
+    metrics_path = tmp_path / "runtime" / "spark_metrics.json"
+    raw_metrics = '{"rows_written": 3}'
+    script = root / "failing_job.py"
+    script.write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "path = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        f"path.write_text({raw_metrics!r}, encoding='utf-8')\n"
+        "raise RuntimeError('spark exploded after writing metrics')\n",
+        encoding="utf-8",
+    )
+    env = {
+        "REMOTE_SPARK_JOB_PATH": "failing_job.py",
+        "REMOTE_SPARK_SCRIPT_SHA256": hashlib.sha256(script.read_bytes()).hexdigest(),
+        "REMOTE_SPARK_METRICS_PATH": str(metrics_path),
+        "REMOTE_SPARK_NAMESPACE": NAMESPACE,
+        "REMOTE_SPARK_ARTIFACT_CONFIGMAP": "job-metrics",
+        "REMOTE_SPARK_JOB_NAME": "job-k8s",
+        "REMOTE_SPARK_JOB_UID": "job-test-uid",
+        "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
+    }
+    uploaded: list[str] = []
+
+    def fake_upload_metrics_artifact(metrics_json: str, **kwargs: Any) -> None:
+        del kwargs
+        uploaded.append(metrics_json)
+
+    monkeypatch.setattr(runner_module, "upload_metrics_artifact", fake_upload_metrics_artifact)
+
+    with pytest.raises(RuntimeError, match="spark exploded after writing metrics"):
+        run_kubernetes_spark_job([], env=env, root=root)
+    assert uploaded == [raw_metrics]
+
+    bad_script = root / "bad_metrics_job.py"
+    bad_script.write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "path = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "path.write_text('{bad json', encoding='utf-8')\n"
+        "raise KeyError('original script failure')\n",
+        encoding="utf-8",
+    )
+    bad_env = dict(env)
+    bad_env["REMOTE_SPARK_JOB_PATH"] = "bad_metrics_job.py"
+    bad_env["REMOTE_SPARK_SCRIPT_SHA256"] = hashlib.sha256(bad_script.read_bytes()).hexdigest()
+    uploaded.clear()
+
+    with pytest.raises(KeyError, match="original script failure"):
+        run_kubernetes_spark_job([], env=bad_env, root=root)
+    assert uploaded == []
 
 
 def test_verify_job_script_and_metrics_validation_fail_closed(tmp_path: Path) -> None:
@@ -1222,4 +1653,5 @@ def test_kubernetes_cancel_run_fetches_logs_metrics_then_tears_down(tmp_path: Pa
     assert record["teardown_error"] is None
     assert Path(record["logs_path"]).read_text(encoding="utf-8") == running_logs
     assert json.loads(Path(record["metrics_path"]).read_text(encoding="utf-8")) == metrics
+    assert Path(record["metrics_path"]).read_bytes() == raw_metrics.encode("utf-8")
     assert all(call[:2] == ["--namespace", NAMESPACE] for call in api.calls)
