@@ -50,7 +50,7 @@ from src.adapters.remote_spark import (
 from src.core.project import ResolvedProject
 
 NAMESPACE = "spark-test"
-IMAGE = "dataops-harness:0.3.0"
+IMAGE = "dataops-harness:0.3.1"
 
 
 def _spec() -> KubernetesSparkPodConfig:
