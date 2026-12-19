@@ -18,39 +18,171 @@ gates.
 
 ## Setup
 
-Prerequisites: Linux/WSL or a GitHub Actions runner with Python 3.12, `uv`, Docker,
-`kubectl`, and `kind` (tested with v0.33.0). Run commands from the repository root.
+Run the commands from the repository root in Linux or WSL with Python 3.12, `uv`, and `kubectl`.
+Run `uv sync --locked --python 3.12` to install the harness.
 
-1. Sync dependencies: `uv sync --locked --python 3.12`.
-2. Build the runtime image: `docker build --tag dataops-harness:0.3.1 .`.
-3. Apply the namespace-scoped RBAC manifest: `kubectl apply -f deploy/k8s/spark-rbac.yaml`.
-4. Configure trusted pod settings with `KubernetesSparkPodConfig`. Supply the operator-owned
-   image, runner ServiceAccount, working directory, read-only source mounts, and writable
-   emptyDir mounts required by the target repository; the kind fixture under
-   `deploy/k8s/kind/kubernetes-spark-fixture` is a complete example.
-5. Wire `KubernetesSparkBackend` into `RemoteSparkShadowBackend` and pass it to
-   `ShadowOverlayVerifier`:
+### Connect to an existing cluster
 
-   ```python
-   from src.adapters.kubernetes_spark import (
-       KubernetesSparkBackend,
-       KubernetesSparkPodConfig,
-   )
-   from src.adapters.remote_spark import RemoteSparkShadowBackend
-   from src.core.shadow_verifier import ShadowOverlayVerifier
+Set `SPARK_CONTEXT` to the target context in your operator kubeconfig. Check the API server
+before applying the namespace and RBAC. Set `SPARK_IMAGE` to the trusted runtime image
+available to the cluster. Use a registry image if the nodes need to pull it.
 
-   transport = KubernetesSparkBackend(
-       namespace="dataops-spark",
-       spec=KubernetesSparkPodConfig(image="dataops-harness:0.3.1"),
-   )
-   backend = RemoteSparkShadowBackend(project, transport=transport)
-   verifier = ShadowOverlayVerifier(
-       project.repo_root,
-       runs_dir,
-       project=project,
-       backend=backend,
-   )
-   ```
+```bash
+export SPARK_CONTEXT="your-cluster-context"
+export SPARK_IMAGE="registry.example.com/dataops-harness:0.3.1"
+kubectl --context "$SPARK_CONTEXT" config view --minify -o jsonpath='{.clusters[0].cluster.server}{"\n"}'
+kubectl --context "$SPARK_CONTEXT" apply -f deploy/k8s/spark-rbac.yaml
+```
+
+### Run the fixture with controller credentials
+
+For an existing cluster, use the context and image above. For a new kind cluster, follow
+[Build and load the image](#build-and-load-the-image) first, then run the RBAC apply command
+against that kind context. The example creates the `dataops-runbook-spark-source` ConfigMap in `dataops-spark`.
+
+```bash
+kubectl --context "$SPARK_CONTEXT" --namespace dataops-spark create configmap dataops-runbook-spark-source \
+  --from-file=deploy/k8s/kind/kubernetes-spark-fixture/spark_smoke.py \
+  --from-file=deploy/k8s/kind/kubernetes-spark-fixture/sales.csv
+```
+
+The example requests a short-lived token for the controller ServiceAccount in `dataops-spark`.
+It writes a temporary kubeconfig with the selected cluster's API endpoint and CA and the
+controller token. `SubprocessKubectlTransport` uses that kubeconfig to submit and observe the Job.
+The Pod uses the runner ServiceAccount to upload metrics.
+
+```bash
+uv run python - <<'PY'
+import hashlib
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from src.adapters.kubernetes_spark import (
+    KubernetesSparkBackend,
+    KubernetesSparkPodConfig,
+    KubernetesVolumeMountConfig,
+    SubprocessKubectlTransport,
+)
+from src.adapters.remote_spark import RemoteSparkJobRequest, RemoteSparkJobState
+
+namespace = "dataops-spark"
+admin_context = os.environ["SPARK_CONTEXT"]
+
+
+def admin(*args):
+    return subprocess.check_output(
+        ["kubectl", "--context", admin_context, *args], encoding="utf-8"
+    )
+
+
+selected_config = admin("config", "view", "--minify", "--flatten", "--raw", "-o", "json")
+cluster = json.loads(selected_config)["clusters"][0]
+token = admin(
+    "create", "token", "dataops-harness-spark-controller",
+    "--namespace", namespace, "--duration=15m",
+).strip()
+
+with TemporaryDirectory(prefix="spark-controller-") as private_dir:
+    controller_config = Path(private_dir) / "kubeconfig.json"
+    controller_config.write_text(
+        json.dumps({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [cluster],
+            "contexts": [{
+                "name": "controller",
+                "context": {"cluster": cluster["name"], "user": "controller", "namespace": namespace},
+            }],
+            "current-context": "controller",
+            "users": [{"name": "controller", "user": {"token": token}}],
+        }),
+        encoding="utf-8",
+    )
+    controller_config.chmod(0o600)
+    backend = KubernetesSparkBackend(
+        namespace=namespace,
+        kubectl=SubprocessKubectlTransport(kubeconfig=controller_config, context="controller"),
+        spec=KubernetesSparkPodConfig(
+            image=os.environ["SPARK_IMAGE"],
+            service_account_name="dataops-harness-spark-runner",
+            working_dir="/work/source",
+            env={"HOME": "/tmp", "SPARK_LOCAL_IP": "127.0.0.1", "SPARK_LOCAL_DIRS": "/tmp/spark-local"},
+            volumes=(
+                KubernetesVolumeMountConfig(
+                    name="source",
+                    mount_path="/work/source",
+                    config_map_name="dataops-runbook-spark-source",
+                ),
+                KubernetesVolumeMountConfig(
+                    name="output", mount_path="/work/output", empty_dir=True, read_only=False,
+                ),
+            ),
+            cpu_request="500m",
+            memory_request="512Mi",
+            cpu_limit="2",
+            memory_limit="3Gi",
+        ),
+    )
+    fixture = Path("deploy/k8s/kind/kubernetes-spark-fixture/spark_smoke.py")
+    request = RemoteSparkJobRequest(
+        run_id=f"runbook-{uuid4().hex[:8]}",
+        job_path=fixture.name,
+        script_sha256=hashlib.sha256(fixture.read_bytes()).hexdigest(),
+        args=[
+            "--input", "/work/source/sales.csv",
+            "--output-dir", "/work/output",
+            "--mode", "success",
+        ],
+        timeout_seconds=120,
+    )
+    handle = backend.submit(request)
+    try:
+        job = json.loads(admin("--namespace", namespace, "get", "job", handle.job_name, "-o", "json"))
+        pod = job["spec"]["template"]["spec"]
+        container = pod["containers"][0]
+        print(json.dumps({
+            "job": handle.job_name,
+            "serviceAccountName": pod["serviceAccountName"],
+            "workingDir": container["workingDir"],
+            "volumeMounts": container["volumeMounts"],
+            "volumes": pod["volumes"],
+        }))
+        deadline = time.monotonic() + request.timeout_seconds
+        status = backend.poll(handle)
+        while not status.state.is_terminal:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Spark Job {handle.job_name} did not finish")
+            time.sleep(1)
+            status = backend.poll(handle)
+        print(backend.fetch_logs(handle))
+        if status.state is not RemoteSparkJobState.SUCCEEDED:
+            raise RuntimeError(f"Spark Job {handle.job_name} ended in {status.state.value}")
+        print(json.dumps({"state": status.state.value, "metrics": backend.fetch_metrics(handle)}))
+    finally:
+        backend.teardown(handle)
+PY
+```
+
+Expect a Job with `/work/source` as its working directory, a read-only ConfigMap mount for the script and CSV,
+and a writable `/work/output` `emptyDir` mount. The logs include `KIND_SPARK_ACTION_DONE` and
+`KIND_SPARK_PARQUET_WRITTEN`. The final result reports `succeeded`, 8 input rows, 3 regions,
+and 15850 amount cents. The example deletes the Job, Pods, and metrics ConfigMap in `teardown`.
+Delete the fixture ConfigMap after the run.
+
+```bash
+kubectl --context "$SPARK_CONTEXT" --namespace dataops-spark delete configmap dataops-runbook-spark-source
+```
+
+For a project integration, pass the configured `KubernetesSparkBackend` as the `transport`
+of `RemoteSparkShadowBackend`, then pass the shadow backend to `ShadowOverlayVerifier`.
+Make the worktree script and input paths available to the Pod. The verifier reads project
+output from the shadow output path carried in the request. Use storage that makes that output
+visible to the verifier. The fixture's `emptyDir` lasts for the lifetime of its Pod.
 
 ## What the backend does
 
@@ -91,7 +223,7 @@ two ServiceAccounts, and only namespace-scoped `Role`/`RoleBinding` resources:
 | `dataops-harness-spark-runner` | core `configmaps`: `create`, `get`, `update` |
 
 The controller ServiceAccount sets `automountServiceAccountToken: false`; local operators mint a
-short-lived token per session (`kubectl create token dataops-harness-spark-controller`). The
+short-lived token in `dataops-spark` and pass the restricted kubeconfig to the transport. The
 runner ServiceAccount mounts its token so the runner can upload the metrics ConfigMap through the
 Kubernetes REST API. There are no `ClusterRole`, `ClusterRoleBinding`, `pods/exec`, Secrets, or
 cross-namespace permissions. The kind gate asserts the manifest shape and verifies both positive
@@ -184,8 +316,10 @@ The v0.3.1 image tag is `dataops-harness:0.3.1`.
 
 ```bash
 docker build --tag dataops-harness:0.3.1 .
-kind create cluster --name dataops-kubernetes-spark
+kind create cluster --name dataops-kubernetes-spark --wait 120s
 kind load docker-image dataops-harness:0.3.1 --name dataops-kubernetes-spark
+export SPARK_CONTEXT=kind-dataops-kubernetes-spark
+export SPARK_IMAGE=dataops-harness:0.3.1
 ```
 
 The gate requires `kind` (tested with v0.33.0), `kubectl`, `docker`, and `uv` on `PATH`. It
@@ -193,6 +327,9 @@ fails if the exact runtime image is not preloaded on every kind node (checked wi
 `crictl images` and a `ctr -n k8s.io images ls` fallback).
 
 ## Run the kind live gate
+
+Run the gate after the kind cluster is ready and has the image. The gate selects the named
+cluster, applies RBAC, and creates its own fixture ConfigMap and controller kubeconfig.
 
 ```bash
 uv run python tests/kind_kubernetes_spark_e2e.py \
@@ -225,7 +362,7 @@ What the gate independently exercises:
   under 30 seconds; each hard-fails above 60 seconds. The measured baseline is written into the
   evidence JSON and validated against the scenario measurements.
 - Sanitizes all evidence and diagnostics (Bearer tokens, authorization lines, secret-like
-  key/value pairs), checks that the runtime ServiceAccount token never appears on disk, and
+  key/value pairs), checks that the controller token stays out of evidence files, and
   writes scenario log/metrics/evidence artifacts under `--artifact-dir`.
 
 Useful flags: `--timeout-seconds` (default `75`, the timeout-scenario lifecycle deadline),
