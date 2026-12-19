@@ -62,13 +62,17 @@ class _MetricsArtifactMonitor:
         env: Mapping[str, str],
         *,
         poll_interval_seconds: float = METRICS_POLL_INTERVAL_SECONDS,
-        uploader: Callable[[Path, Mapping[str, str]], None] | None = None,
+        uploader: Callable[[Path, Mapping[str, str], str], None] | None = None,
     ) -> None:
         self._metrics_path = metrics_path
         self._env = dict(env)
         self._poll_interval = poll_interval_seconds
         self._uploader = uploader or (
-            lambda path, resolved_env: upload_metrics_from_env(path, env=resolved_env)
+            lambda path, resolved_env, raw_text: upload_metrics_from_env(
+                path,
+                env=resolved_env,
+                raw_text=raw_text,
+            )
         )
         self._job_name = self._env.get("REMOTE_SPARK_JOB_NAME", "")
         self._stop = threading.Event()
@@ -103,7 +107,7 @@ class _MetricsArtifactMonitor:
                 if raw == self._last_uploaded:
                     return True
             try:
-                self._uploader(self._metrics_path, self._env)
+                self._uploader(self._metrics_path, self._env, raw)
             except Exception as exc:
                 if raise_on_error:
                     raise
@@ -346,8 +350,9 @@ def upload_metrics_from_env(
     metrics_path: str | Path | None = None,
     *,
     env: Mapping[str, str] | None = None,
+    raw_text: str | None = None,
 ) -> None:
-    """Read `spark_metrics.json` and upload its exact text to the per-Job ConfigMap."""
+    """Upload exact `spark_metrics.json` text to the per-Job ConfigMap."""
 
     resolved_env = os.environ if env is None else env
     namespace = _required_env(resolved_env, "REMOTE_SPARK_NAMESPACE")
@@ -355,11 +360,14 @@ def upload_metrics_from_env(
     job_name = _required_env(resolved_env, "REMOTE_SPARK_JOB_NAME")
     payload_hash = _required_env(resolved_env, "REMOTE_SPARK_PAYLOAD_HASH")
     job_uid = _required_env(resolved_env, "REMOTE_SPARK_JOB_UID")
-    configured_path = resolved_env.get("REMOTE_SPARK_METRICS_PATH") or METRICS_MOUNT_PATH
-    path = Path(metrics_path) if metrics_path is not None else Path(configured_path)
-    if not path.is_file():
-        raise KubernetesArtifactUploadError(f"Spark metrics file was not produced: {path}")
-    raw = validate_metrics_json_text(_read_metrics_text(path))
+    if raw_text is None:
+        configured_path = resolved_env.get("REMOTE_SPARK_METRICS_PATH") or METRICS_MOUNT_PATH
+        path = Path(metrics_path) if metrics_path is not None else Path(configured_path)
+        if not path.is_file():
+            raise KubernetesArtifactUploadError(f"Spark metrics file was not produced: {path}")
+        raw = validate_metrics_json_text(_read_metrics_text(path))
+    else:
+        raw = validate_metrics_json_text(raw_text)
     upload_metrics_artifact(
         raw,
         namespace=namespace,

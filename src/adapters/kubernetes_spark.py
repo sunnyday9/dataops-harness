@@ -1024,49 +1024,32 @@ class KubernetesSparkBackend:
             )
         return self._parse_metrics_artifact(artifact_name, raw), raw
 
-    def fetch_metrics_raw(self, handle: RemoteSparkJobHandle) -> str:
+    def _resolve_metrics_artifact(
+        self,
+        handle: RemoteSparkJobHandle,
+    ) -> tuple[dict[str, Any], str]:
         key = (handle.job_name, handle.job_id)
+        loaded = self._load_metrics_artifact(handle)
+        if loaded is not None:
+            parsed, raw = loaded
+            self._metrics_raw_cache[key] = raw
+            return parsed, raw
+        artifact_name = artifact_configmap_name(handle.job_name)
         cached = self._metrics_raw_cache.get(key)
-        if cached is not None:
-            return cached
-        try:
-            loaded = self._load_metrics_artifact(handle)
-        except RemoteSparkTransportError:
-            self._metrics_raw_cache.pop(key, None)
-            raise
-        if loaded is None:
-            artifact_name = artifact_configmap_name(handle.job_name)
+        if cached is None:
             raise RemoteSparkTransportError(
                 f"Spark metrics ConfigMap {artifact_name!r} was not produced for "
                 f"Job {handle.job_name!r}."
             )
-        _, raw = loaded
-        self._metrics_raw_cache[key] = raw
+        return self._parse_metrics_artifact(artifact_name, cached), cached
+
+    def fetch_metrics_raw(self, handle: RemoteSparkJobHandle) -> str:
+        _, raw = self._resolve_metrics_artifact(handle)
         return raw
 
     def fetch_metrics(self, handle: RemoteSparkJobHandle) -> dict[str, Any]:
-        key = (handle.job_name, handle.job_id)
-        try:
-            loaded = self._load_metrics_artifact(handle)
-        except RemoteSparkTransportError:
-            self._metrics_raw_cache.pop(key, None)
-            raise
-        if loaded is not None:
-            parsed, raw = loaded
-            self._metrics_raw_cache[key] = raw
-            return parsed
-        artifact_name = artifact_configmap_name(handle.job_name)
-        cached = self._metrics_raw_cache.get(key)
-        if cached is not None:
-            try:
-                return self._parse_metrics_artifact(artifact_name, cached)
-            except RemoteSparkTransportError:
-                self._metrics_raw_cache.pop(key, None)
-                raise
-        raise RemoteSparkTransportError(
-            f"Spark metrics ConfigMap {artifact_name!r} was not produced for "
-            f"Job {handle.job_name!r}."
-        )
+        parsed, _ = self._resolve_metrics_artifact(handle)
+        return parsed
 
     def cancel(self, handle: RemoteSparkJobHandle, *, reason: str = "") -> RemoteSparkJobStatus:
         key = (handle.job_name, handle.job_id)

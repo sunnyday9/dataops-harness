@@ -760,6 +760,50 @@ def test_fetch_logs_and_metrics_before_teardown() -> None:
         backend.fetch_metrics_raw(handle)
 
 
+def test_fetch_metrics_cache_survives_transient_lookup_error() -> None:
+    api = FakeKubernetesApi()
+    backend = _backend(api)
+    request = _request("run-cache-transient")
+    handle = backend.submit(request)
+    metrics = {"rows_written": 3}
+    raw_metrics = '{ "rows_written" : 3 }'
+    api.set_metrics(request.job_name, request.payload_hash, metrics, raw=raw_metrics)
+    assert backend.fetch_metrics(handle) == metrics
+
+    api.next_get_error = "temporary apiserver timeout"
+    with pytest.raises(RemoteSparkTransportError, match="temporary apiserver timeout"):
+        backend.fetch_metrics(handle)
+
+    api.configmaps.clear()
+    assert backend.fetch_metrics(handle) == metrics
+    assert backend.fetch_metrics_raw(handle) == raw_metrics
+
+
+def test_fetch_metrics_cache_survives_foreign_configmap_but_stays_fail_closed() -> None:
+    api = FakeKubernetesApi()
+    backend = _backend(api)
+    request = _request("run-cache-foreign")
+    handle = backend.submit(request)
+    metrics = {"rows_written": 4}
+    raw_metrics = '{"rows_written": 4}'
+    api.set_metrics(request.job_name, request.payload_hash, metrics, raw=raw_metrics)
+    assert backend.fetch_metrics(handle) == metrics
+
+    artifact_name = artifact_configmap_name(request.job_name)
+    foreign = copy.deepcopy(api.configmaps[artifact_name])
+    foreign["metadata"]["annotations"][JOB_UID_ANNOTATION] = "uid-foreign-job"
+    api.configmaps[artifact_name] = foreign
+
+    with pytest.raises(RemoteSparkTransportError, match="different Job payload"):
+        backend.fetch_metrics(handle)
+    with pytest.raises(RemoteSparkTransportError, match="different Job payload"):
+        backend.fetch_metrics_raw(handle)
+
+    api.configmaps.clear()
+    assert backend.fetch_metrics(handle) == metrics
+    assert backend.fetch_metrics_raw(handle) == raw_metrics
+
+
 def test_cancel_captures_logs_before_deleting_and_preserves_metrics_until_teardown() -> None:
     api = FakeKubernetesApi(delete_job_removes_pods=True)
     backend = _backend(api)
@@ -1234,7 +1278,8 @@ def test_runner_verifies_script_hash_runs_script_and_preserves_exact_metrics(
 
     import src.adapters.kubernetes_spark_runner as runner_module
 
-    def fake_upload(path: str | Path | None = None, *, env=None) -> None:  # type: ignore[no-untyped-def]
+    def fake_upload(path: str | Path | None = None, *, env=None, raw_text=None) -> None:  # type: ignore[no-untyped-def]
+        del raw_text
         uploads.append((Path(str(path)), dict(env or {})))
 
     monkeypatch.setattr(runner_module, "upload_metrics_from_env", fake_upload)
@@ -1291,8 +1336,8 @@ def test_runner_uploads_exact_metrics_while_spark_script_is_still_running(
 
     import src.adapters.kubernetes_spark_runner as runner_module
 
-    def fake_upload(path: str | Path | None = None, *, env=None) -> None:  # type: ignore[no-untyped-def]
-        del env
+    def fake_upload(path: str | Path | None = None, *, env=None, raw_text=None) -> None:  # type: ignore[no-untyped-def]
+        del env, raw_text
         resolved = Path(str(path))
         uploads.append((resolved, script_done.exists(), resolved.read_text(encoding="utf-8")))
         uploaded_marker.write_text("uploaded", encoding="utf-8")
@@ -1400,9 +1445,10 @@ def test_metrics_monitor_preserves_crlf_bytes_in_poll_and_finalize(tmp_path: Pat
     metrics_path.write_bytes(raw_text.encode("utf-8"))
     uploads: list[str] = []
 
-    def fake_uploader(path: Path, env: Mapping[str, str]) -> None:
+    def fake_uploader(path: Path, env: Mapping[str, str], raw_text: str) -> None:
+        del path
         del env
-        uploads.append(path.read_bytes().decode("utf-8"))
+        uploads.append(raw_text)
 
     monitor = runner_module._MetricsArtifactMonitor(
         metrics_path,
@@ -1466,9 +1512,13 @@ def test_runner_reuploads_final_metrics_after_content_cycles_back(
     }
     uploads: list[str] = []
 
-    def fake_upload(path: str | Path | None = None, *, env=None) -> None:  # type: ignore[no-untyped-def]
+    def fake_upload(path: str | Path | None = None, *, env=None, raw_text=None) -> None:  # type: ignore[no-untyped-def]
         del env
-        raw = Path(str(path)).read_bytes().decode("utf-8")
+        raw = (
+            raw_text
+            if raw_text is not None
+            else Path(str(path)).read_bytes().decode("utf-8")
+        )
         uploads.append(raw)
         if raw == raw_a:
             (state_dir / "uploaded_a").write_text("uploaded", encoding="utf-8")
@@ -1481,6 +1531,49 @@ def test_runner_reuploads_final_metrics_after_content_cycles_back(
 
     assert uploads == [raw_a, raw_b, raw_a]
     assert metrics_path.read_bytes() == raw_a.encode("utf-8")
+
+
+def test_metrics_monitor_uploads_validated_content_when_file_changes_during_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.adapters.kubernetes_spark_runner as runner_module
+
+    metrics_path = tmp_path / "spark_metrics.json"
+    raw_a = '{"state": "A"}'
+    raw_b = '{"state": "B"}'
+    metrics_path.write_text(raw_a, encoding="utf-8")
+    uploads: list[str] = []
+
+    def fake_upload(
+        path: str | Path | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+        raw_text: str | None = None,
+    ) -> None:
+        del env
+        resolved = Path(str(path))
+        if raw_text is None:
+            resolved.write_text(raw_b, encoding="utf-8")
+            content = resolved.read_bytes().decode("utf-8")
+        else:
+            content = raw_text
+        uploads.append(content)
+
+    monkeypatch.setattr(runner_module, "upload_metrics_from_env", fake_upload)
+    monitor = runner_module._MetricsArtifactMonitor(
+        metrics_path,
+        {},
+        poll_interval_seconds=0.01,
+    )
+    raw = monitor._read_validated()
+    assert raw == raw_a
+    assert monitor._upload_validated(raw, raise_on_error=True)
+
+    metrics_path.write_text(raw_a, encoding="utf-8")
+    assert monitor.finalize() == raw_a
+
+    assert uploads == [raw_a]
 
 
 def test_runner_uploads_valid_metrics_when_script_fails_immediately(

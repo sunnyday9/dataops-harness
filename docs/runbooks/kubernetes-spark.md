@@ -90,9 +90,10 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
   900,000 bytes, and preserves the exact raw UTF-8 bytes, including CRLF line endings, without
   universal-newline normalization.
 - **Upload**: an in-flight monitor uploads valid metrics while the script is still running, so
-  cancel and timeout paths still have evidence. The monitor deduplicates only against the last
-  successfully uploaded content, so `finalize()` re-uploads whenever the script's final file
-  differs from the current remote value, including when metrics cycle `A -> B -> A`. If the
+  cancel and timeout paths still have evidence. The monitor passes the exact validated content
+  directly to the uploader rather than re-reading the file, and deduplicates only against the
+  last successfully uploaded content, so `finalize()` re-uploads whenever the script's final
+  file differs from the current remote value, including when metrics cycle `A -> B -> A`. If the
   script raises after writing valid metrics, the runner performs a best-effort finalize/upload
   before re-raising the original script error; missing or invalid metrics never mask that error.
   The runner POSTs a per-Job ConfigMap `<job_name>-metrics` through the Kubernetes REST API
@@ -128,7 +129,8 @@ value) fail closed; use small summaries in `spark_metrics.json` and keep large d
   metrics, and the cancelled marker are cleared only after teardown succeeds, so a failed
   teardown can be retried without losing the captured evidence. If a partial teardown already
   removed the metrics ConfigMap, `fetch_metrics` parses the cached exact raw metrics for the
-  same Job UID; a present but missing, corrupt, or foreign ConfigMap still fails closed. The
+  same Job UID. A present but missing, corrupt, or foreign ConfigMap still fails closed, and a
+  transient lookup error preserves the cached raw metrics for a later retry. The
   kind gate retries/asserts cleanup independently as the admin user.
 
 ## Build and load the image
