@@ -21,6 +21,11 @@ APPROVAL_PLANE_WATCHED_PATHS = (
     "src/core/approval_tokens.py",
     "src/core/approval_store.py",
 )
+REMOTE_SPARK_WATCHED_PATHS = (
+    "src/adapters/remote_spark.py",
+    "src/adapters/kubernetes_spark.py",
+    "src/adapters/kubernetes_spark_runner.py",
+)
 FORMAL_WATCHED_PATHS = (
     "src/core/context.py",
     "src/core/loop.py",
@@ -33,6 +38,7 @@ FORMAL_WATCHED_PATHS = (
     "src/adapters/github_pr.py",
     "src/adapters/shadow_backend.py",
     *APPROVAL_PLANE_WATCHED_PATHS,
+    *REMOTE_SPARK_WATCHED_PATHS,
     "configs/policies.yaml",
 )
 
@@ -74,6 +80,9 @@ def test_project_skills_frontmatter_zero_placeholders_and_runtime_playbooks_inta
     for approval_path in APPROVAL_PLANE_WATCHED_PATHS:
         assert approval_path in FORMAL_WATCHED_PATHS
         assert approval_path in formal_md
+    for remote_path in REMOTE_SPARK_WATCHED_PATHS:
+        assert remote_path in FORMAL_WATCHED_PATHS
+        assert remote_path in formal_md
 
 
 def _assert_formal_verification_sync_commit(repo_root: Path) -> str:
@@ -123,7 +132,7 @@ def _assert_formal_verification_sync_commit(repo_root: Path) -> str:
 def test_formal_verification_sync_commit_not_stale() -> None:
     """Formal verification baseline commit must cover all recent state-machine and approval edits."""
     sync_sha = _assert_formal_verification_sync_commit(REPO_ROOT)
-    assert sync_sha == "6dfadb7"
+    assert sync_sha == "dfd8d03"
 
 
 def test_formal_verification_sync_commit_fails_on_break_link_drift(tmp_path: Path) -> None:
