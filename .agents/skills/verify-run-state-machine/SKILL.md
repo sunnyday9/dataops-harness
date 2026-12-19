@@ -1,13 +1,13 @@
 ---
 name: verify-run-state-machine
-description: Formally verify the DataOps-Harness Run lifecycle state machine, crash/resume checkpoints, bounded HiTL rejections, closed-loop rejection resume, signed approval callback semantics (duplicate, late, and expired callbacks), and Promotion safety invariants (local replay and GitHub PR) using exhaustive BFS model checking and live Python conformance checks. Use whenever modifying src/core/context.py, src/core/loop.py, src/core/promotion.py, src/core/runner.py, src/core/shadow_verifier.py, src/hooks/stop_gate.py, src/hooks/compactor.py, src/hooks/anti_thrash.py, src/adapters/github_pr.py, src/adapters/shadow_backend.py, src/adapters/approval_http.py, src/adapters/feishu_approval.py, src/core/approval_decisions.py, src/core/approval_tokens.py, src/core/approval_store.py, or configs/policies.yaml - and audit/update the spec and conformance checks when transition, rollback, guard, or callback rules change (never rely solely on rerunning an un-updated script).
+description: Formally verify the DataOps-Harness Run lifecycle state machine, crash/resume checkpoints, bounded HiTL rejections, closed-loop rejection resume, signed approval callback semantics (duplicate, late, and expired callbacks), and Promotion safety invariants (local replay and GitHub PR) using exhaustive BFS model checking and live Python conformance checks. Use whenever modifying src/core/context.py, src/core/loop.py, src/core/promotion.py, src/core/runner.py, src/core/shadow_verifier.py, src/hooks/stop_gate.py, src/hooks/compactor.py, src/hooks/anti_thrash.py, src/adapters/github_pr.py, src/adapters/shadow_backend.py, src/adapters/remote_spark.py, src/adapters/kubernetes_spark.py, src/adapters/kubernetes_spark_runner.py, src/adapters/approval_http.py, src/adapters/feishu_approval.py, src/core/approval_decisions.py, src/core/approval_tokens.py, src/core/approval_store.py, or configs/policies.yaml - and audit/update the spec and conformance checks when transition, rollback, guard, or callback rules change (never rely solely on rerunning an un-updated script).
 ---
 
 # Verify Run State Machine & Promotion Invariants
 
 Formally verify that no `Run` can mutate production git/lakehouse storage without green `ShadowOverlayVerifier` verification and explicit HiTL approval, that `github_pr` Promotion never touches the local production checkout, that crash/resume preserves budget and turn counters, that HiTL rejections remain strictly bounded and force re-verification before any Promotion, and that duplicate, late, or expired signed approval callbacks are idempotent or rejected without changing Run state.
 
-**Last Verified Sync Commit**: `6dfadb7`
+**Last Verified Sync Commit**: `dfd8d03`
 
 ## What This Skill Covers
 
@@ -32,6 +32,28 @@ Read [specs/RunLifecycle.tla](specs/RunLifecycle.tla) and [specs/RunLifecycle.cf
 The finite model checker explores all reachable states exhaustively via BFS over scaled bounds (`InitMaxTurns = 2`, `MaxRejections = 2`, `ExtTurns = 2`, `MaxStrikes = 2`), across 4 initial roots (both `fix` and `diagnosis_only` modes crossed with both `local_replay` and `github_pr` Promotion strategies), up to maximum depth 10. The live Python conformance suite validates exact production policy limits (`max_turns=20`, `max_rejections=2`, `rejection_turn_extension=8`, `strikes_before_abort=2`) and the real signed approval callback path.
 
 Current observed model-check totals: **554 reachable states**, **1468 explored transitions**, **maximum depth 10**, **13 invariants checked** (`TypeOK` plus 12 safety properties), **9 seeded mutation negative controls**, and **12 live Python conformance checks**.
+
+## Remote Spark verification
+
+The drift watch checks for commits that touch the three Remote Spark modules listed in the skill
+description. `test_formal_verification_sync_commit_not_stale` resolves the sync marker and checks
+Git history from that commit to `HEAD`. The negative control commits a change to a watched file
+in a temporary repository and checks that the sync check fails.
+
+Use the dedicated tests for Remote Spark behavior.
+
+- [Kubernetes adapter and runner tests](../../../tests/test_kubernetes_spark.py) check UID-bound
+  deletion and preserve same-name replacements. They also check exact `spark_metrics.json` bytes,
+  including CRLF, through runner uploads, lifecycle capture, and cleanup retries.
+- [Remote Spark protocol tests](../../../tests/test_remote_spark_protocol.py) check lifecycle
+  ordering and evidence collection through the shadow verifier with a fake backend.
+- The [`kind-kubernetes-spark` gate](../../../tests/kind_kubernetes_spark_e2e.py) runs real PySpark
+  Jobs for success, explicit cancel, and timeout. It compares captured ConfigMap bytes with
+  lifecycle evidence and checks that Jobs, Pods, and metrics ConfigMaps are gone after cleanup.
+
+```bash
+uv run pytest tests/test_remote_spark_protocol.py tests/test_kubernetes_spark.py tests/test_kubernetes_spark_gate.py
+```
 
 ## Run Verification
 

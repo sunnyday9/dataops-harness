@@ -164,19 +164,19 @@ def test_verify_image_preloaded_on_nodes_requires_exact_image_on_every_node(
             return _command(
                 gate,
                 stdout=json.dumps(
-                    {"images": [{"repoTags": ["docker.io/library/dataops-harness:0.3.0"]}]}
+                    {"images": [{"repoTags": ["docker.io/library/dataops-harness:0.3.1"]}]}
                 ),
             )
         if argv == ["docker", "exec", "node-b", "crictl", "images", "-o", "json"]:
             return _command(gate, returncode=1, stderr="crictl unavailable")
         if argv == ["docker", "exec", "node-b", "ctr", "-n", "k8s.io", "images", "ls", "-q"]:
-            return _command(gate, stdout="docker.io/library/dataops-harness:0.3.0\n")
+            return _command(gate, stdout="docker.io/library/dataops-harness:0.3.1\n")
         raise AssertionError(f"Unexpected command: {argv!r}")
 
     nodes = gate.resolve_kind_nodes("gate-cluster", exec_fn=fake_exec)
     summary = gate.verify_image_preloaded_on_nodes(
         nodes,
-        "dataops-harness:0.3.0",
+        "dataops-harness:0.3.1",
         exec_fn=fake_exec,
     )
 
@@ -194,14 +194,14 @@ def test_verify_image_preloaded_on_nodes_requires_exact_image_on_every_node(
     with pytest.raises(RuntimeError, match="not preloaded"):
         gate.verify_image_preloaded_on_nodes(
             ["node-a"],
-            "dataops-harness:0.3.0",
+            "dataops-harness:0.3.1",
             exec_fn=missing_exec,
         )
-    assert gate.normalize_image_reference("dataops-harness:0.3.0") == (
-        "docker.io/library/dataops-harness:0.3.0"
+    assert gate.normalize_image_reference("dataops-harness:0.3.1") == (
+        "docker.io/library/dataops-harness:0.3.1"
     )
-    assert gate.normalize_image_reference("docker.io/library/dataops-harness:0.3.0") == (
-        "docker.io/library/dataops-harness:0.3.0"
+    assert gate.normalize_image_reference("docker.io/library/dataops-harness:0.3.1") == (
+        "docker.io/library/dataops-harness:0.3.1"
     )
     assert calls
 

@@ -275,7 +275,7 @@ def test_daemon_kubernetes_manifest_contract() -> None:
     containers = pod_spec["containers"]
     assert len(containers) == 1
     container = containers[0]
-    assert container["image"] == "dataops-harness:0.3.0"
+    assert container["image"] == "dataops-harness:0.3.1"
     assert container["imagePullPolicy"] == "IfNotPresent"
     assert container["args"] == [
         "serve",
@@ -369,7 +369,7 @@ def test_kind_emulator_manifest_and_configmap_match_script() -> None:
     assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
 
     container = pod_spec["containers"][0]
-    assert container["image"] == "dataops-harness:0.3.0"
+    assert container["image"] == "dataops-harness:0.3.1"
     assert container["command"] == [
         "/app/.venv/bin/python",
         "/opt/emulator/feishu_emulator.py",
@@ -426,8 +426,8 @@ def test_kind_approval_ci_job_contract() -> None:
         "uv python install 3.12",
         "uv sync --locked --python 3.12",
         "uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000",
-        "docker build --tag dataops-harness:0.3.0 .",
-        "kind load docker-image dataops-harness:0.3.0 --name dataops-approval",
+        "docker build --tag dataops-harness:0.3.1 .",
+        "kind load docker-image dataops-harness:0.3.1 --name dataops-approval",
     ):
         assert command in run_script
 
@@ -442,7 +442,7 @@ def test_kind_approval_ci_job_contract() -> None:
     e2e_command = e2e_step["run"]
     for argument in (
         "--cluster dataops-approval",
-        "--image dataops-harness:0.3.0",
+        "--image dataops-harness:0.3.1",
         "--manifest deploy/k8s/daemon.yaml",
         "--emulator-manifest deploy/k8s/kind/feishu-emulator.yaml",
         '--fixture-dir "$RUNNER_TEMP/dataops-kind-e2e"',
@@ -582,7 +582,7 @@ def test_e2e_helpers_build_signed_card_action_and_validate_health_budget() -> No
 
     args = _E2E.build_parser().parse_args([])
     assert args.cluster == "dataops-approval"
-    assert args.image == "dataops-harness:0.3.0"
+    assert args.image == "dataops-harness:0.3.1"
     assert args.manifest == Path("deploy/k8s/daemon.yaml")
     assert args.emulator_manifest == Path("deploy/k8s/kind/feishu-emulator.yaml")
     assert args.emulator_script == Path("deploy/k8s/kind/feishu_emulator.py")
@@ -731,6 +731,7 @@ def test_approval_plane_adr_and_container_runbook_contract() -> None:
         "docker build",
         "docker run",
         "kubectl apply -f deploy/k8s/daemon.yaml",
+        "dataops-harness:0.3.1",
         "kind",
         "healthz",
         "dataops-harness-approval-secrets",
@@ -752,15 +753,20 @@ def test_readme_release_notes_and_version_metadata() -> None:
         "Dockerfile",
         "deploy/k8s/daemon.yaml",
         "docs/adr/0007-approval-plane.md",
+        "docs/adr/0008-remote-spark-backends.md",
         "docs/runbooks/feishu-approval.md",
+        "docs/runbooks/kubernetes-spark.md",
         "docs/releases/v0.3.0.md",
-        "docker build --tag dataops-harness:0.3.0 .",
+        "docs/releases/v0.3.1.md",
+        "docker build --tag dataops-harness:0.3.1 .",
         "kubectl apply -f deploy/k8s/daemon.yaml",
+        "deploy/k8s/spark-rbac.yaml",
+        "kind-kubernetes-spark",
         "/healthz",
-        "31 pytest modules",
+        "34 pytest modules",
     ):
         assert term in readme, f"README is missing required content: {term}"
-    assert "30 pytest modules" not in readme
+    assert "33 pytest modules" not in readme
 
     release_path = REPO_ROOT / "docs/releases/v0.3.0.md"
     assert release_path.is_file()
@@ -801,10 +807,130 @@ def test_readme_release_notes_and_version_metadata() -> None:
             assert f"resolves #{issue_number}" not in normalized
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.3.0"
+    assert pyproject["project"]["version"] == "0.3.1"
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     project_packages = [
         package for package in lock["package"] if package.get("name") == "dataops-harness"
     ]
     assert len(project_packages) == 1
-    assert project_packages[0]["version"] == "0.3.0"
+    assert project_packages[0]["version"] == "0.3.1"
+
+
+def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
+    adr_path = REPO_ROOT / "docs/adr/0008-remote-spark-backends.md"
+    assert adr_path.is_file()
+    adr_text = adr_path.read_text(encoding="utf-8")
+    assert _frontmatter(adr_text).get("status") == "accepted"
+    lower_adr = adr_text.lower()
+    for term in (
+        "remote spark boundary",
+        "deterministic identity",
+        "kubernetes job lifecycle",
+        "cleanup semantics",
+        "uid ownership",
+        "preconditions.uid",
+        "ownerreference",
+        "same-name",
+        "cancel and timeout ordering",
+        "fetch_logs",
+        "fetch_metrics",
+        "teardown",
+        "namespace-scoped",
+        "role",
+        "rolebinding",
+        "no `clusterrole`",
+        "pods/exec",
+        "spark_metrics.json",
+        "exact raw utf-8 bytes",
+        "kind live gate",
+        "30-second target",
+        "60 seconds",
+        "alternatives considered",
+    ):
+        assert term in lower_adr, f"ADR-0008 is missing required coverage: {term}"
+
+    runbook_path = REPO_ROOT / "docs/runbooks/kubernetes-spark.md"
+    assert runbook_path.is_file()
+    runbook_text = runbook_path.read_text(encoding="utf-8")
+    lower_runbook = runbook_text.lower()
+    for term in (
+        "kubernetes remote spark backend runbook",
+        "## setup",
+        "docker build --tag dataops-harness:0.3.1 .",
+        "deploy/k8s/spark-rbac.yaml",
+        "namespace-scoped rbac",
+        "dataops-harness-spark-controller",
+        "dataops-harness-spark-runner",
+        "no `clusterrole`",
+        "pods/exec",
+        "kind create cluster --name dataops-kubernetes-spark",
+        "kind load docker-image dataops-harness:0.3.1 --name dataops-kubernetes-spark",
+        "tests/kind_kubernetes_spark_e2e.py",
+        "kind-kubernetes-spark",
+        "kubectl auth can-i",
+        "submit -> pod running",
+        "60 seconds",
+        "troubleshooting",
+    ):
+        assert term in lower_runbook, f"Kubernetes Remote Spark runbook missing: {term}"
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8").lower()
+    for term in (
+        "## remote spark backends",
+        "deploy/k8s/spark-rbac.yaml",
+        "dataops-harness-spark-controller",
+        "dataops-harness-spark-runner",
+        "tests/kind_kubernetes_spark_e2e.py",
+        "kind-kubernetes-spark",
+        "docs/adr/0008-remote-spark-backends.md",
+        "docs/runbooks/kubernetes-spark.md",
+        "docs/releases/v0.3.1.md",
+    ):
+        assert term in readme, f"README Remote Spark coverage missing: {term}"
+
+    release_path = REPO_ROOT / "docs/releases/v0.3.1.md"
+    assert release_path.is_file()
+    release_text = release_path.read_text(encoding="utf-8")
+    lower_release = release_text.lower()
+    for term in (
+        "v0.3.1",
+        "remote spark",
+        "remotesparkbackend",
+        "namespace-scoped",
+        "pods/exec",
+        "spark_metrics.json",
+        "crlf",
+        "cleanup",
+        "kind-kubernetes-spark",
+        "30s target",
+        "60s hard limit",
+        "554",
+        "1468",
+        "13",
+        "9",
+        "12",
+        "kind-kubernetes-spark-evidence",
+        "annotated tag",
+        "#49",
+        "#39",
+    ):
+        assert term in lower_release, f"v0.3.1 release notes missing: {term}"
+
+    for document in (adr_text, runbook_text, readme, release_text):
+        normalized = document.lower()
+        for issue_number in ("48", "49"):
+            assert f"closes #{issue_number}" not in normalized
+            assert f"fixes #{issue_number}" not in normalized
+            assert f"resolves #{issue_number}" not in normalized
+
+    formal_md = (
+        REPO_ROOT / ".agents/skills/verify-run-state-machine/SKILL.md"
+    ).read_text(encoding="utf-8")
+    for watched_path in (
+        "src/adapters/remote_spark.py",
+        "src/adapters/kubernetes_spark.py",
+        "src/adapters/kubernetes_spark_runner.py",
+    ):
+        assert watched_path in formal_md
+        assert (REPO_ROOT / watched_path).is_file()
+    assert "**Last Verified Sync Commit**: `dfd8d03`" in formal_md
