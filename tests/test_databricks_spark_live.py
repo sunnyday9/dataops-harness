@@ -1,0 +1,98 @@
+"""Run an opt-in Spark workload on a Databricks workspace supplied through the environment."""
+
+from __future__ import annotations
+
+import base64
+import os
+import time
+from uuid import uuid4
+
+import pytest
+
+from src.adapters.databricks_spark import DatabricksJobsClient, DatabricksSparkBackend
+from src.adapters.remote_spark import RemoteSparkJobRequest, RemoteSparkJobState
+
+_CREDENTIALS = ("DATABRICKS_HOST", "DATABRICKS_TOKEN")
+_EXPECTED = {"rows": 8, "total": 28}
+_SOURCE = """\
+import json
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.getOrCreate()
+row = spark.sql("SELECT count(*) AS rows, sum(id) AS total FROM range(8)").first()
+print("dataops smoke query completed", flush=True)
+print("DATAOPS_SPARK_METRICS=" + json.dumps(row.asDict()), flush=True)
+"""
+
+
+def _credentials_available() -> bool:
+    return all(os.environ.get(key, "").strip() for key in _CREDENTIALS)
+
+
+def _run_smoke() -> dict[str, int]:
+    if not _credentials_available():
+        raise SystemExit("Set DATABRICKS_HOST and DATABRICKS_TOKEN to run the live smoke.")
+
+    client = DatabricksJobsClient(os.environ["DATABRICKS_HOST"], os.environ["DATABRICKS_TOKEN"])
+    workspace_root = "/Shared"
+    backend = DatabricksSparkBackend(client, workspace_root=workspace_root, cancel_timeout=60)
+    nonce = uuid4().hex
+    script_name = f"dataops_harness_smoke_{nonce}.py"
+    script_path = f"{workspace_root}/{script_name}"
+    try:
+        client.request(
+            "POST",
+            "/api/2.0/workspace/import",
+            body={
+                "path": script_path,
+                "format": "AUTO",
+                "content": base64.b64encode(_SOURCE.encode()).decode(),
+                "overwrite": False,
+            },
+        )
+        script = client.request("GET", "/api/2.0/workspace/get-status", query={"path": script_path})
+        if not script or script.get("object_type") != "FILE":
+            raise RuntimeError("Databricks smoke requires the staged Python source to be a FILE.")
+
+        handle = backend.submit(
+            RemoteSparkJobRequest(
+                run_id=f"smoke-{nonce}", job_path=script_name, timeout_seconds=300
+            )
+        )
+        try:
+            deadline = time.monotonic() + 360
+            while True:
+                status = backend.poll(handle)
+                if status.is_terminal:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Databricks smoke did not reach terminal state in 360 s.")
+                time.sleep(2)
+            logs = backend.fetch_logs(handle)
+            if status.state is not RemoteSparkJobState.SUCCEEDED:
+                raise RuntimeError(
+                    f"Databricks smoke ended in {status.state.value}: {status.message}"
+                )
+            if "dataops smoke query completed" not in logs:
+                raise RuntimeError("Databricks smoke query log marker is missing.")
+            metrics = backend.fetch_metrics(handle)
+            if metrics != _EXPECTED:
+                raise RuntimeError("Databricks smoke query returned unexpected metrics.")
+        finally:
+            backend.teardown(handle)
+    finally:
+        client.request(
+            "POST",
+            "/api/2.0/workspace/delete",
+            body={"path": script_path, "recursive": False},
+            allow_missing=True,
+        )
+
+    return metrics
+
+
+@pytest.mark.skipif(
+    not _credentials_available(), reason="DATABRICKS_HOST and DATABRICKS_TOKEN are required"
+)
+def test_live_databricks_serverless_smoke() -> None:
+    assert _run_smoke() == {"rows": 8, "total": 28}
