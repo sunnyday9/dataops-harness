@@ -23,9 +23,9 @@ version, or production replay code changes are part of B2.
   script hash, or management annotation fails closed as a collision instead of being overwritten.
 - If `kubectl create` returns a non-zero status, times out, or returns an unparseable response
   after the API server may already have accepted the Job, `submit` reads the deterministic Job
-  name back, verifies the managed, payload, run, and script annotations, and adopts that handle.
-  If no matching Job exists, the original create failure is raised; foreign Jobs are never
-  adopted or deleted.
+  name back with a short bounded retry, verifies the managed, payload, run, and script
+  annotations, and adopts that handle. If no matching Job exists, the original create failure is
+  raised; foreign Jobs are never adopted or deleted.
 - All Kubernetes I/O goes through the narrow `KubectlTransport.run(argv, input_text, timeout)`
   boundary. `SubprocessKubectlTransport` bounds every `kubectl` invocation with a hard timeout;
   every command includes `--namespace <namespace>`. There is no cluster-wide call, no `pods/exec`,
@@ -90,10 +90,12 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
   900,000 bytes, and preserves the exact raw UTF-8 bytes, including CRLF line endings, without
   universal-newline normalization.
 - **Upload**: an in-flight monitor uploads valid metrics while the script is still running, so
-  cancel and timeout paths still have evidence. If the script raises after writing valid
-  metrics, the runner performs a best-effort finalize/upload before re-raising the original
-  script error; missing or invalid metrics never mask that error. The runner POSTs a per-Job
-  ConfigMap `<job_name>-metrics` through the Kubernetes REST API
+  cancel and timeout paths still have evidence. The monitor deduplicates only against the last
+  successfully uploaded content, so `finalize()` re-uploads whenever the script's final file
+  differs from the current remote value, including when metrics cycle `A -> B -> A`. If the
+  script raises after writing valid metrics, the runner performs a best-effort finalize/upload
+  before re-raising the original script error; missing or invalid metrics never mask that error.
+  The runner POSTs a per-Job ConfigMap `<job_name>-metrics` through the Kubernetes REST API
   (`/api/v1/namespaces/<ns>/configmaps`) using its ServiceAccount token and CA. On `409 Conflict`
   it GETs the existing ConfigMap, verifies the `dataops-harness/remote-spark-job` label, payload
   hash, and owning Job UID, and PUTs with the current `resourceVersion`. The ConfigMap stores the
@@ -124,8 +126,10 @@ value) fail closed; use small summaries in `spark_metrics.json` and keep large d
   does not skip the others, and all failures are aggregated. The backend verifies all three
   resources are absent and raises `RemoteSparkTransportError` on leftovers. Cancel logs, raw
   metrics, and the cancelled marker are cleared only after teardown succeeds, so a failed
-  teardown can be retried without losing the captured evidence. The kind gate retries/asserts
-  cleanup independently as the admin user.
+  teardown can be retried without losing the captured evidence. If a partial teardown already
+  removed the metrics ConfigMap, `fetch_metrics` parses the cached exact raw metrics for the
+  same Job UID; a present but missing, corrupt, or foreign ConfigMap still fails closed. The
+  kind gate retries/asserts cleanup independently as the admin user.
 
 ## Build and load the image
 

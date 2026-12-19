@@ -74,7 +74,7 @@ class _MetricsArtifactMonitor:
         self._stop = threading.Event()
         self._upload_lock = threading.Lock()
         self._state_lock = threading.Lock()
-        self._uploaded: set[str] = set()
+        self._last_uploaded: str | None = None
         self._last_retry_error: str | None = None
         self._thread = threading.Thread(
             target=self._run,
@@ -100,7 +100,7 @@ class _MetricsArtifactMonitor:
     def _upload_validated(self, raw: str, *, raise_on_error: bool) -> bool:
         with self._upload_lock:
             with self._state_lock:
-                if raw in self._uploaded:
+                if raw == self._last_uploaded:
                     return True
             try:
                 self._uploader(self._metrics_path, self._env)
@@ -116,7 +116,7 @@ class _MetricsArtifactMonitor:
                     )
                 return False
             with self._state_lock:
-                self._uploaded.add(raw)
+                self._last_uploaded = raw
             self._last_retry_error = None
             print(
                 f"KUBERNETES_SPARK_METRICS_UPLOADED job={self._job_name} "
