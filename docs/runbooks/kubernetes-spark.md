@@ -81,8 +81,9 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
 ## Artifact mechanism (no `pods/exec`)
 
 - **Raw Pod logs**: `fetch_logs` calls `kubectl logs <pod> -c <container>` for each owned Pod
-  (label `dataops-harness/remote-spark-job=<job_name>`). `cancel` captures logs before issuing
-  the Job delete and caches them for the subsequent `fetch_logs`.
+  (label `dataops-harness/remote-spark-job=<job_name>`). The subprocess transport disables
+  universal-newline translation so CRLF line endings remain intact. `cancel` captures logs
+  before issuing the Job delete and caches them for the subsequent `fetch_logs`.
 - **`spark_metrics.json`**: the runner executes the configured Spark script, verifies the job
   path stays inside the container working directory, and optionally verifies `script_sha256`.
   After the script finishes, it requires the metrics file at `REMOTE_SPARK_METRICS_PATH`
@@ -93,7 +94,9 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
   cancel and timeout paths still have evidence. The monitor passes the exact validated content
   directly to the uploader rather than re-reading the file, and deduplicates only against the
   last successfully uploaded content, so `finalize()` re-uploads whenever the script's final
-  file differs from the current remote value, including when metrics cycle `A -> B -> A`. If the
+  file differs from the current remote value, including when metrics cycle `A -> B -> A`. Any
+  upload failure invalidates the last-uploaded marker so retries and `finalize()` resend the
+  authoritative content even when a response was lost after server-side apply. If the
   script raises after writing valid metrics, the runner performs a best-effort finalize/upload
   before re-raising the original script error; missing or invalid metrics never mask that error.
   The runner POSTs a per-Job ConfigMap `<job_name>-metrics` through the Kubernetes REST API

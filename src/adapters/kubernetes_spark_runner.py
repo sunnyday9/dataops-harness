@@ -109,6 +109,8 @@ class _MetricsArtifactMonitor:
             try:
                 self._uploader(self._metrics_path, self._env, raw)
             except Exception as exc:
+                with self._state_lock:
+                    self._last_uploaded = None
                 if raise_on_error:
                     raise
                 detail = str(exc)

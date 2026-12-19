@@ -138,11 +138,8 @@ class SubprocessKubectlTransport:
         try:
             completed = subprocess.run(
                 argv,
-                input=input_text,
+                input=input_text.encode("utf-8") if input_text is not None else None,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=timeout_seconds,
                 check=False,
                 env=self.env,
@@ -153,10 +150,12 @@ class SubprocessKubectlTransport:
             ) from exc
         except OSError as exc:
             raise KubectlTransportError(f"Unable to execute kubectl: {exc}") from exc
+        stdout = (completed.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (completed.stderr or b"").decode("utf-8", errors="replace")
         return KubectlResult(
             returncode=completed.returncode,
-            stdout=completed.stdout or "",
-            stderr=completed.stderr or "",
+            stdout=stdout,
+            stderr=stderr,
         )
 
 

@@ -1059,6 +1059,23 @@ def test_subprocess_kubectl_transport_maps_missing_binary_and_timeout(tmp_path: 
         sleeper.run(["-c", "import time; time.sleep(2)"], timeout_seconds=0.05)
 
 
+def test_subprocess_kubectl_transport_preserves_crlf_output() -> None:
+    transport = SubprocessKubectlTransport(executable=sys.executable)
+    result = transport.run(
+        [
+            "-c",
+            (
+                "import sys; sys.stdout.buffer.write(b'line1\\r\\nline2\\r\\n'); "
+                "sys.stderr.buffer.write(b'warn\\r\\n')"
+            ),
+        ]
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "line1\r\nline2\r\n"
+    assert result.stderr == "warn\r\n"
+
+
 class _FakeClock:
     def __init__(self) -> None:
         self.now = 0.0
@@ -1574,6 +1591,82 @@ def test_metrics_monitor_uploads_validated_content_when_file_changes_during_uplo
     assert monitor.finalize() == raw_a
 
     assert uploads == [raw_a]
+
+
+def test_runner_retries_final_metrics_after_ambiguous_upload_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.adapters.kubernetes_spark_runner as runner_module
+
+    root = tmp_path / "source"
+    root.mkdir()
+    state_dir = tmp_path / "upload-state"
+    state_dir.mkdir()
+    metrics_path = tmp_path / "runtime" / "spark_metrics.json"
+    raw_a = '{"state": "A"}'
+    raw_b = '{"state": "B"}'
+    script = root / "ambiguous_upload_job.py"
+    script.write_text(
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "metrics = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
+        "state = Path(os.environ['TEST_UPLOAD_STATE'])\n"
+        "raw_a = '{\"state\": \"A\"}'\n"
+        "raw_b = '{\"state\": \"B\"}'\n"
+        "def publish(raw):\n"
+        "    tmp = metrics.with_name(metrics.name + '.tmp')\n"
+        "    tmp.write_text(raw, encoding='utf-8')\n"
+        "    tmp.replace(metrics)\n"
+        "def wait_for(name):\n"
+        "    deadline = time.monotonic() + 5.0\n"
+        "    while not (state / name).exists():\n"
+        "        if time.monotonic() >= deadline:\n"
+        "            raise TimeoutError(name)\n"
+        "        time.sleep(0.01)\n"
+        "publish(raw_a)\n"
+        "wait_for('uploaded_a')\n"
+        "publish(raw_b)\n"
+        "wait_for('attempted_b')\n"
+        "publish(raw_a)\n",
+        encoding="utf-8",
+    )
+    env = {
+        "REMOTE_SPARK_JOB_PATH": "ambiguous_upload_job.py",
+        "REMOTE_SPARK_SCRIPT_SHA256": hashlib.sha256(script.read_bytes()).hexdigest(),
+        "REMOTE_SPARK_METRICS_PATH": str(metrics_path),
+        "REMOTE_SPARK_NAMESPACE": NAMESPACE,
+        "REMOTE_SPARK_ARTIFACT_CONFIGMAP": "job-metrics",
+        "REMOTE_SPARK_JOB_NAME": "job-k8s",
+        "REMOTE_SPARK_JOB_UID": "job-test-uid",
+        "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
+        "TEST_UPLOAD_STATE": str(state_dir),
+    }
+    uploads: list[str] = []
+    remote = {"value": ""}
+
+    def fake_upload_metrics_artifact(metrics_json: str, **kwargs: Any) -> None:
+        del kwargs
+        uploads.append(metrics_json)
+        remote["value"] = metrics_json
+        if metrics_json == raw_a:
+            if len(uploads) == 1:
+                (state_dir / "uploaded_a").write_text("uploaded", encoding="utf-8")
+            return
+        if metrics_json == raw_b:
+            (state_dir / "attempted_b").write_text("attempted", encoding="utf-8")
+            raise runner_module.KubernetesArtifactUploadError(
+                "simulated lost response after server applied B"
+            )
+        raise AssertionError(f"unexpected metrics upload: {metrics_json!r}")
+
+    monkeypatch.setattr(runner_module, "upload_metrics_artifact", fake_upload_metrics_artifact)
+
+    assert run_kubernetes_spark_job([], env=env, root=root) == 0
+
+    assert uploads == [raw_a, raw_b, raw_a]
+    assert remote["value"] == raw_a
+    assert metrics_path.read_bytes() == raw_a.encode("utf-8")
 
 
 def test_runner_uploads_valid_metrics_when_script_fails_immediately(
