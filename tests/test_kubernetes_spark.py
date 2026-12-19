@@ -37,10 +37,14 @@ from src.adapters.kubernetes_spark_runner import (
     verify_job_script,
 )
 from src.adapters.remote_spark import (
+    RemoteSparkArtifacts,
     RemoteSparkBackend,
+    RemoteSparkJobHandle,
     RemoteSparkJobRequest,
     RemoteSparkJobState,
+    RemoteSparkJobStatus,
     RemoteSparkShadowBackend,
+    RemoteSparkTerminalResult,
     RemoteSparkTransportError,
 )
 from src.core.project import ResolvedProject
@@ -535,6 +539,71 @@ class _RawMetricsApi(FakeKubernetesApi):
                 if self.complete_on_submit:
                     self.complete_job(name)
         return result
+
+
+class _FailSecondMetricsReadApi(FakeKubernetesApi):
+    """Seed raw metrics on create, then fail the second pre-teardown ConfigMap GET."""
+
+    def __init__(self, raw_metrics: str, *, complete: bool, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.raw_metrics = raw_metrics
+        self.complete_on_submit = complete
+        self.metrics_reads_before_teardown = 0
+        self.fail_metrics_reads = False
+
+    def arm_metrics_read_failure(self) -> None:
+        self.metrics_reads_before_teardown = 0
+        self.fail_metrics_reads = True
+
+    def _create(self, rest: list[str], input_text: str) -> KubectlResult:
+        result = super()._create(rest, input_text)
+        if result.returncode == 0:
+            manifest = json.loads(input_text)
+            if manifest.get("kind") == "Job":
+                name = str(manifest["metadata"]["name"])
+                annotations = manifest["metadata"].get("annotations") or {}
+                payload_hash = str(annotations[PAYLOAD_HASH_ANNOTATION])
+                self.make_running(name, logs="raw spark log\n")
+                self.set_metrics(
+                    name,
+                    payload_hash,
+                    json.loads(self.raw_metrics),
+                    raw=self.raw_metrics,
+                )
+                if self.complete_on_submit:
+                    self.complete_job(name)
+        return result
+
+    def _get(self, rest: list[str]) -> KubectlResult:
+        if self.fail_metrics_reads and rest[:2] == ["get", "configmap"]:
+            self.metrics_reads_before_teardown += 1
+            if self.metrics_reads_before_teardown == 2:
+                return KubectlResult(1, "", "transient Forbidden on metrics fetch")
+        return super()._get(rest)
+
+
+class _FailSecondMetricsReadBackend(KubernetesSparkBackend):
+    def __init__(self, api: _FailSecondMetricsReadApi) -> None:
+        super().__init__(namespace=NAMESPACE, spec=_spec(), kubectl=api)
+        self._api = api
+
+    def submit(self, request: RemoteSparkJobRequest) -> RemoteSparkJobHandle:
+        handle = super().submit(request)
+        self._api.arm_metrics_read_failure()
+        return handle
+
+    def teardown(self, handle: RemoteSparkJobHandle) -> None:
+        self._api.fail_metrics_reads = False
+        super().teardown(handle)
+
+
+class _EvidenceWriter(RemoteSparkShadowBackend):
+    def __init__(self, evidence_dir: Path) -> None:
+        self.evidence_dir = evidence_dir
+
+    def _evidence_dir(self, ctx: ShadowContext) -> Path:
+        del ctx
+        return self.evidence_dir
 
 
 def test_kubernetes_backend_conforms_to_remote_spark_protocol() -> None:
@@ -1260,6 +1329,129 @@ def test_lifecycle_timeout_preserves_exact_raw_metrics_bytes(tmp_path: Path) -> 
     assert result.timed_out is True
     assert result.cancelled is True
     assert Path(result.artifacts.files["metrics"]).read_bytes() == raw_metrics.encode("utf-8")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RemoteSparkShadowBackend requires fcntl")
+def test_lifecycle_timeout_uses_single_metrics_read_and_preserves_raw_evidence(
+    tmp_path: Path,
+) -> None:
+    raw_metrics = '{\r\n  "rows_written": 3,\r\n  "z": 1\r\n}\r\n'
+    api = _FailSecondMetricsReadApi(
+        raw_metrics,
+        complete=False,
+        delete_job_removes_pods=True,
+    )
+    backend = _FailSecondMetricsReadBackend(api)
+    clock = _FakeClock()
+    lifecycle = RemoteSparkShadowBackend(
+        ResolvedProject(repo_root=tmp_path),
+        transport=backend,
+        poll_interval_seconds=0.01,
+        job_timeout_seconds=0.03,
+        max_polls=100,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    ctx = ShadowContext(
+        run_id="run-single-metrics-read-timeout",
+        backend_name="remote_spark",
+        worktree_dir=tmp_path,
+        shadow_root=tmp_path / "shadow",
+        metadata={"remote_spark_evidence_dir": str(tmp_path / "evidence")},
+    )
+    request = _request(run_id="run-single-metrics-read-timeout", timeout_seconds=0.03)
+
+    result = lifecycle._run_remote_job(ctx, request)
+
+    assert result.timed_out is True
+    assert result.artifacts.metrics == json.loads(raw_metrics)
+    assert result.artifacts.metrics_raw == raw_metrics
+    assert Path(result.artifacts.files["metrics"]).read_bytes() == raw_metrics.encode("utf-8")
+    assert api.metrics_reads_before_teardown == 1
+    assert not any("metrics fetch failed" in reason for reason in result.failure_reasons)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RemoteSparkShadowBackend requires fcntl")
+def test_cancel_run_uses_single_metrics_read_and_preserves_raw_evidence(tmp_path: Path) -> None:
+    raw_metrics = '{\r\n  "rows_written": 3,\r\n  "z": 1\r\n}\r\n'
+    api = _FailSecondMetricsReadApi(raw_metrics, complete=False)
+    backend = _FailSecondMetricsReadBackend(api)
+    lifecycle = RemoteSparkShadowBackend(
+        ResolvedProject(repo_root=tmp_path),
+        transport=backend,
+        poll_interval_seconds=0.0,
+    )
+    evidence_dir = tmp_path / "evidence"
+    ctx = ShadowContext(
+        run_id="run-single-metrics-read-cancel",
+        backend_name="remote_spark",
+        worktree_dir=tmp_path,
+        shadow_root=tmp_path / "shadow",
+        metadata={"remote_spark_evidence_dir": str(evidence_dir)},
+    )
+    request = _request(run_id="run-single-metrics-read-cancel")
+    lifecycle.submit_job(ctx, request)
+
+    statuses = lifecycle.cancel_run(ctx, reason="operator_cancel")
+
+    assert len(statuses) == 1
+    assert statuses[0].state is RemoteSparkJobState.CANCELLED
+    records = json.loads((evidence_dir / "cancellations.json").read_text(encoding="utf-8"))
+    assert len(records) == 1
+    assert records[0]["metrics_error"] is None
+    assert records[0]["teardown_error"] is None
+    assert Path(records[0]["metrics_path"]).read_bytes() == raw_metrics.encode("utf-8")
+    assert api.metrics_reads_before_teardown == 1
+
+
+def test_result_evidence_preserves_log_bytes_without_newline_translation(tmp_path: Path) -> None:
+    logs = "first line\r\nsecond line\nthird line\r\n"
+    writer = _EvidenceWriter(tmp_path / "evidence")
+    request = _request("run-log-bytes")
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id="uid-log-bytes",
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+    )
+    result = RemoteSparkTerminalResult(
+        request=request,
+        handle=handle,
+        status=RemoteSparkJobStatus(state=RemoteSparkJobState.SUCCEEDED),
+        artifacts=RemoteSparkArtifacts(logs=logs, metrics={"rows_written": 1}),
+    )
+    ctx = ShadowContext(
+        run_id=request.run_id,
+        backend_name="remote_spark",
+        worktree_dir=tmp_path,
+        shadow_root=tmp_path / "shadow",
+    )
+
+    written = writer._write_result_evidence(ctx, result)
+
+    assert Path(written.artifacts.files["logs"]).read_bytes() == logs.encode("utf-8")
+
+
+def test_cancel_artifacts_preserve_log_bytes_without_newline_translation(tmp_path: Path) -> None:
+    logs = "cancel line one\r\ncancel line two\n"
+    writer = _EvidenceWriter(tmp_path / "evidence")
+    request = _request("run-cancel-log-bytes")
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id="uid-cancel-log-bytes",
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+    )
+    ctx = ShadowContext(
+        run_id=request.run_id,
+        backend_name="remote_spark",
+        worktree_dir=tmp_path,
+        shadow_root=tmp_path / "shadow",
+    )
+
+    artifacts = writer._write_cancel_artifacts(ctx, handle, logs, {"rows_written": 1})
+
+    assert Path(artifacts["logs_path"]).read_bytes() == logs.encode("utf-8")
 
 
 def test_runner_verifies_script_hash_runs_script_and_preserves_exact_metrics(

@@ -1046,6 +1046,10 @@ class KubernetesSparkBackend:
         _, raw = self._resolve_metrics_artifact(handle)
         return raw
 
+    def metrics_raw_from_last_fetch(self, handle: RemoteSparkJobHandle) -> str | None:
+        """Return raw metrics captured by the immediately preceding successful fetch."""
+        return self._metrics_raw_cache.get((handle.job_name, handle.job_id))
+
     def fetch_metrics(self, handle: RemoteSparkJobHandle) -> dict[str, Any]:
         parsed, _ = self._resolve_metrics_artifact(handle)
         return parsed

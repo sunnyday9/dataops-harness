@@ -634,3 +634,17 @@ def test_validate_live_gate_evidence_accepts_complete_proof_and_fails_closed(
         mutate(candidate)
         with pytest.raises((AssertionError, TypeError)):
             gate.validate_live_gate_evidence(candidate)
+
+
+def test_gate_text_artifact_writer_preserves_exact_bytes(
+    gate: ModuleType,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "artifacts"
+    path = root / "logs" / "job.log"
+    text = "line one\r\nline two\n"
+
+    record = gate._write_text_artifact(root, path, text, exact=True)
+
+    assert path.read_bytes() == text.encode("utf-8")
+    assert record["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()

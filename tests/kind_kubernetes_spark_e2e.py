@@ -1538,7 +1538,7 @@ def _write_text_artifact(
     cleaned = sanitize_text(text)
     if exact and cleaned != text:
         raise AssertionError(f"Artifact {path.name} unexpectedly contained secret-like text")
-    path.write_text(cleaned, encoding="utf-8")
+    path.write_bytes(cleaned.encode("utf-8"))
     return {
         "path": path.relative_to(artifact_root).as_posix(),
         "sha256": hashlib.sha256(cleaned.encode("utf-8")).hexdigest(),
@@ -1556,7 +1556,7 @@ def _copy_artifact(
     return _write_text_artifact(
         artifact_root,
         destination,
-        source.read_text(encoding="utf-8"),
+        source.read_bytes().decode("utf-8"),
     )
 
 

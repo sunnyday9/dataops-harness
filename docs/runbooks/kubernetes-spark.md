@@ -108,8 +108,11 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
   `<job_name>.metrics.json`, and `<job_name>.json` evidence. The `.metrics.json` file receives
   the exact raw bytes from the metrics ConfigMap when the transport exposes raw metrics (the
   Kubernetes backend does), rather than a re-serialized dictionary; transports without raw
-  metrics fall back to canonical JSON. Cancellation through `cancel_run` writes the same
-  log/metrics paths plus `runs/<run_id>/remote_spark/cancellations.json`.
+  metrics fall back to canonical JSON. Lifecycle log artifacts are written as UTF-8 bytes so
+  line endings are preserved on every platform, and the Kubernetes backend captures parsed and
+  raw metrics from the same ConfigMap read so a transient second lookup cannot drop evidence.
+  Cancellation through `cancel_run` writes the same log/metrics paths plus
+  `runs/<run_id>/remote_spark/cancellations.json`.
 
 Metrics larger than the ConfigMap headroom (1 MiB total, capped at 900,000 bytes for the JSON
 value) fail closed; use small summaries in `spark_metrics.json` and keep large data in tables.

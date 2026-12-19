@@ -723,6 +723,16 @@ class RemoteSparkShadowBackend:
         return ctx.shadow_root.parent / "remote_spark"
 
     def _fetch_raw_metrics(self, handle: RemoteSparkJobHandle) -> str | None:
+        cached = getattr(self.transport, "metrics_raw_from_last_fetch", None)
+        if callable(cached):
+            raw = cached(handle)
+            if raw is not None:
+                if not isinstance(raw, str):
+                    raise RemoteSparkTransportError(
+                        f"Remote Spark transport returned non-text raw metrics for "
+                        f"{handle.job_name!r}."
+                    )
+                return raw
         fetcher = getattr(self.transport, "fetch_metrics_raw", None)
         if not callable(fetcher):
             return None
@@ -817,7 +827,7 @@ class RemoteSparkShadowBackend:
         evidence_dir.mkdir(parents=True, exist_ok=True)
         if logs is not None:
             log_path = evidence_dir / f"{handle.job_name}.log"
-            log_path.write_text(logs, encoding="utf-8")
+            log_path.write_bytes(logs.encode("utf-8"))
             artifacts["logs_path"] = str(log_path)
         if metrics is not None:
             metrics_path = evidence_dir / f"{handle.job_name}.metrics.json"
@@ -864,7 +874,7 @@ class RemoteSparkShadowBackend:
         log_path = evidence_dir / f"{job_name}.log"
         metrics_path = evidence_dir / f"{job_name}.metrics.json"
         evidence_path = evidence_dir / f"{job_name}.json"
-        log_path.write_text(result.artifacts.logs, encoding="utf-8")
+        log_path.write_bytes(result.artifacts.logs.encode("utf-8"))
         if result.artifacts.metrics_raw is not None:
             metrics_path.write_bytes(result.artifacts.metrics_raw.encode("utf-8"))
         else:
