@@ -183,6 +183,7 @@ class RemoteSparkArtifacts(BaseModel):
 
     logs: str = ""
     metrics: dict[str, Any] = Field(default_factory=dict)
+    metrics_raw: str | None = Field(default=None, exclude=True)
     files: dict[str, str] = Field(default_factory=dict)
 
 
@@ -721,6 +722,27 @@ class RemoteSparkShadowBackend:
             return Path(configured)
         return ctx.shadow_root.parent / "remote_spark"
 
+    def _fetch_raw_metrics(self, handle: RemoteSparkJobHandle) -> str | None:
+        cached = getattr(self.transport, "metrics_raw_from_last_fetch", None)
+        if callable(cached):
+            raw = cached(handle)
+            if raw is not None:
+                if not isinstance(raw, str):
+                    raise RemoteSparkTransportError(
+                        f"Remote Spark transport returned non-text raw metrics for "
+                        f"{handle.job_name!r}."
+                    )
+                return raw
+        fetcher = getattr(self.transport, "fetch_metrics_raw", None)
+        if not callable(fetcher):
+            return None
+        raw = fetcher(handle)
+        if not isinstance(raw, str):
+            raise RemoteSparkTransportError(
+                f"Remote Spark transport returned non-text raw metrics for {handle.job_name!r}."
+            )
+        return raw
+
     def cancel_run(
         self,
         ctx: ShadowContext,
@@ -735,17 +757,42 @@ class RemoteSparkShadowBackend:
         for handle in handles:
             status: RemoteSparkJobStatus | None = None
             cancel_error: str | None = None
+            logs: str | None = None
+            metrics: dict[str, Any] | None = None
+            metrics_raw: str | None = None
+            logs_error: str | None = None
+            metrics_error: str | None = None
             teardown_error: str | None = None
             try:
                 status = self.transport.cancel(handle, reason=reason)
             except Exception as exc:  # noqa: BLE001
                 cancel_error = str(exc)
             try:
+                fetched_logs = self.transport.fetch_logs(handle)
+                logs = fetched_logs if fetched_logs else None
+            except Exception as exc:  # noqa: BLE001
+                logs_error = str(exc)
+            try:
+                fetched_metrics = dict(self.transport.fetch_metrics(handle) or {})
+                fetched_metrics_raw = self._fetch_raw_metrics(handle)
+            except Exception as exc:  # noqa: BLE001
+                metrics_error = str(exc)
+            else:
+                metrics = fetched_metrics
+                metrics_raw = fetched_metrics_raw
+            try:
                 self.transport.teardown(handle)
             except Exception as exc:  # noqa: BLE001
                 teardown_error = str(exc)
             else:
                 self._mark_torn_down(ctx, handle.job_name)
+            artifact_paths = self._write_cancel_artifacts(
+                ctx,
+                handle,
+                logs,
+                metrics,
+                metrics_raw,
+            )
             if status is not None:
                 statuses.append(status)
             records.append(
@@ -755,12 +802,44 @@ class RemoteSparkShadowBackend:
                     "reason": reason,
                     "status": status.model_dump(mode="json") if status is not None else None,
                     "cancel_error": cancel_error,
+                    "logs_error": logs_error,
+                    "metrics_error": metrics_error,
                     "teardown_error": teardown_error,
+                    **artifact_paths,
                 }
             )
         if records:
             self._append_cancellation_evidence(ctx, records)
         return statuses
+
+    def _write_cancel_artifacts(
+        self,
+        ctx: ShadowContext,
+        handle: RemoteSparkJobHandle,
+        logs: str | None,
+        metrics: dict[str, Any] | None,
+        metrics_raw: str | None = None,
+    ) -> dict[str, str]:
+        artifacts: dict[str, str] = {}
+        if logs is None and metrics is None:
+            return artifacts
+        evidence_dir = self._evidence_dir(ctx)
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        if logs is not None:
+            log_path = evidence_dir / f"{handle.job_name}.log"
+            log_path.write_bytes(logs.encode("utf-8"))
+            artifacts["logs_path"] = str(log_path)
+        if metrics is not None:
+            metrics_path = evidence_dir / f"{handle.job_name}.metrics.json"
+            if metrics_raw is not None:
+                metrics_path.write_bytes(metrics_raw.encode("utf-8"))
+            else:
+                metrics_path.write_text(
+                    json.dumps(metrics, indent=2, sort_keys=True, default=str),
+                    encoding="utf-8",
+                )
+            artifacts["metrics_path"] = str(metrics_path)
+        return artifacts
 
     def _append_cancellation_evidence(
         self,
@@ -795,11 +874,14 @@ class RemoteSparkShadowBackend:
         log_path = evidence_dir / f"{job_name}.log"
         metrics_path = evidence_dir / f"{job_name}.metrics.json"
         evidence_path = evidence_dir / f"{job_name}.json"
-        log_path.write_text(result.artifacts.logs, encoding="utf-8")
-        metrics_path.write_text(
-            json.dumps(result.artifacts.metrics, indent=2, sort_keys=True, default=str),
-            encoding="utf-8",
-        )
+        log_path.write_bytes(result.artifacts.logs.encode("utf-8"))
+        if result.artifacts.metrics_raw is not None:
+            metrics_path.write_bytes(result.artifacts.metrics_raw.encode("utf-8"))
+        else:
+            metrics_path.write_text(
+                json.dumps(result.artifacts.metrics, indent=2, sort_keys=True, default=str),
+                encoding="utf-8",
+            )
         result.artifacts.files = {
             "logs": str(log_path),
             "metrics": str(metrics_path),
@@ -958,16 +1040,21 @@ class RemoteSparkShadowBackend:
 
         logs = ""
         metrics: dict[str, Any] = {}
+        metrics_raw: str | None = None
         try:
             logs = self.transport.fetch_logs(handle) or ""
         except Exception as exc:  # noqa: BLE001
             failure_reasons.append(f"Remote Spark job {handle.job_name} log fetch failed: {exc}")
         try:
-            metrics = dict(self.transport.fetch_metrics(handle) or {})
+            fetched_metrics = dict(self.transport.fetch_metrics(handle) or {})
+            fetched_metrics_raw = self._fetch_raw_metrics(handle)
         except Exception as exc:  # noqa: BLE001
             failure_reasons.append(
                 f"Remote Spark job {handle.job_name} metrics fetch failed: {exc}"
             )
+        else:
+            metrics = fetched_metrics
+            metrics_raw = fetched_metrics_raw
 
         try:
             self.transport.teardown(handle)
@@ -983,7 +1070,11 @@ class RemoteSparkShadowBackend:
             request=request,
             handle=handle,
             status=status,
-            artifacts=RemoteSparkArtifacts(logs=logs, metrics=metrics),
+            artifacts=RemoteSparkArtifacts(
+                logs=logs,
+                metrics=metrics,
+                metrics_raw=metrics_raw,
+            ),
             timed_out=timed_out,
             cancelled=cancelled,
             failure_reasons=failure_reasons,
