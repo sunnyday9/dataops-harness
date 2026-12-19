@@ -1,17 +1,56 @@
 # Kubernetes Remote Spark Backend Runbook
 
-This runbook covers the B2 Kubernetes `RemoteSparkBackend` and the namespace-scoped kind live
-gate: deploying the RBAC manifest, configuring trusted pod specs, driving the existing
-`RemoteSparkShadowBackend` lifecycle, collecting Spark artifacts without `pods/exec`, and
-running or troubleshooting the GitHub Actions kind job.
+This runbook covers the Kubernetes `RemoteSparkBackend` and the namespace-scoped kind live
+gate shipped in v0.3.1: building the runtime image, applying least-privilege RBAC,
+configuring trusted pod specs, driving the `RemoteSparkShadowBackend` lifecycle, collecting
+Spark artifacts without `pods/exec`, and running or troubleshooting the GitHub Actions kind
+job.
 
 The implementation lives in
 [kubernetes_spark.py](../../src/adapters/kubernetes_spark.py),
 [kubernetes_spark_runner.py](../../src/adapters/kubernetes_spark_runner.py), and the shared
 lifecycle in [remote_spark.py](../../src/adapters/remote_spark.py). The kind gate is
 [kind_kubernetes_spark_e2e.py](../../tests/kind_kubernetes_spark_e2e.py); fake Kubernetes API
-coverage is in [test_kubernetes_spark.py](../../tests/test_kubernetes_spark.py). No release,
-version, or production replay code changes are part of B2.
+coverage is in [test_kubernetes_spark.py](../../tests/test_kubernetes_spark.py). See
+[ADR-0008](../adr/0008-remote-spark-backends.md) for the remote Spark boundary, lifecycle,
+and cleanup semantics, and the [v0.3.1 release notes](../releases/v0.3.1.md) for release
+gates.
+
+## Setup
+
+Prerequisites: Linux/WSL or a GitHub Actions runner with Python 3.12, `uv`, Docker,
+`kubectl`, and `kind` (tested with v0.33.0). Run commands from the repository root.
+
+1. Sync dependencies: `uv sync --locked --python 3.12`.
+2. Build the runtime image: `docker build --tag dataops-harness:0.3.1 .`.
+3. Apply the namespace-scoped RBAC manifest: `kubectl apply -f deploy/k8s/spark-rbac.yaml`.
+4. Configure trusted pod settings with `KubernetesSparkPodConfig`. Supply the operator-owned
+   image, runner ServiceAccount, working directory, read-only source mounts, and writable
+   emptyDir mounts required by the target repository; the kind fixture under
+   `deploy/k8s/kind/kubernetes-spark-fixture` is a complete example.
+5. Wire `KubernetesSparkBackend` into `RemoteSparkShadowBackend` and pass it to
+   `ShadowOverlayVerifier`:
+
+   ```python
+   from src.adapters.kubernetes_spark import (
+       KubernetesSparkBackend,
+       KubernetesSparkPodConfig,
+   )
+   from src.adapters.remote_spark import RemoteSparkShadowBackend
+   from src.core.shadow_verifier import ShadowOverlayVerifier
+
+   transport = KubernetesSparkBackend(
+       namespace="dataops-spark",
+       spec=KubernetesSparkPodConfig(image="dataops-harness:0.3.1"),
+   )
+   backend = RemoteSparkShadowBackend(project, transport=transport)
+   verifier = ShadowOverlayVerifier(
+       project.repo_root,
+       runs_dir,
+       project=project,
+       backend=backend,
+   )
+   ```
 
 ## What the backend does
 
@@ -141,12 +180,12 @@ value) fail closed; use small summaries in `spark_metrics.json` and keep large d
 
 ## Build and load the image
 
-The B2 gate uses the existing `0.3.0` image tag; no version bump is made in B2.
+The v0.3.1 image tag is `dataops-harness:0.3.1`.
 
 ```bash
-docker build --tag dataops-harness:0.3.0 .
+docker build --tag dataops-harness:0.3.1 .
 kind create cluster --name dataops-kubernetes-spark
-kind load docker-image dataops-harness:0.3.0 --name dataops-kubernetes-spark
+kind load docker-image dataops-harness:0.3.1 --name dataops-kubernetes-spark
 ```
 
 The gate requires `kind` (tested with v0.33.0), `kubectl`, `docker`, and `uv` on `PATH`. It
@@ -158,7 +197,7 @@ fails if the exact runtime image is not preloaded on every kind node (checked wi
 ```bash
 uv run python tests/kind_kubernetes_spark_e2e.py \
   --cluster dataops-kubernetes-spark \
-  --image dataops-harness:0.3.0 \
+  --image dataops-harness:0.3.1 \
   --rbac-manifest deploy/k8s/spark-rbac.yaml \
   --fixture-dir deploy/k8s/kind/kubernetes-spark-fixture \
   --artifact-dir "$PWD/.kind-kubernetes-spark-evidence" \
@@ -203,7 +242,7 @@ deletes the source ConfigMap, and still writes evidence with `status: "failed"`.
 The `kind-kubernetes-spark` job in [.github/workflows/ci.yml](../../.github/workflows/ci.yml)
 follows the `kind-approval` conventions:
 
-1. Builds `dataops-harness:0.3.0`.
+1. Builds `dataops-harness:0.3.1`.
 2. Creates the `dataops-kubernetes-spark` kind cluster (`helm/kind-action@v1.15.2`, kind
    `v0.33.0`, 120s wait) and loads the image into kind.
 3. Runs `tests/kind_kubernetes_spark_e2e.py` with artifacts and evidence under `$RUNNER_TEMP`.
@@ -218,7 +257,7 @@ The job does not weaken or replace any existing `verify`, `ablation`, or `kind-a
 | Symptom | Likely cause | Action |
 | --- | --- | --- |
 | Gate fails with `kind cluster ... returned no nodes` or command not found | `kind` is not on `PATH` or the cluster name is wrong. | Install kind v0.33.0, confirm `kind get clusters`, and pass `--cluster`. |
-| Gate fails `not preloaded on kind nodes` | Image tag differs or `kind load docker-image` was skipped after a rebuild. | Rebuild `dataops-harness:0.3.0`, run `kind load docker-image dataops-harness:0.3.0 --name <cluster>`, and rerun. A `Never` pull policy fails closed. |
+| Gate fails `not preloaded on kind nodes` | Image tag differs or `kind load docker-image` was skipped after a rebuild. | Rebuild `dataops-harness:0.3.1`, run `kind load docker-image dataops-harness:0.3.1 --name <cluster>`, and rerun. A `Never` pull policy fails closed. |
 | `kubectl auth can-i` check fails | RBAC manifest was edited, applied to another namespace, or a ClusterRole was added. | Re-apply `deploy/k8s/spark-rbac.yaml`; keep rules equal to the least-privilege expectations in the table above and namespace `dataops-spark`. |
 | Pod stays `Pending` | Namespace/service account missing, resource requests exceed kind node capacity, or image tag not loaded. | Run `kubectl -n dataops-spark describe pod -l dataops-harness/remote-spark-job`; check ServiceAccount, events, and image preload. |
 | Pod exits before the action (`KUBERNETES_SPARK_ERROR`) | Script hash mismatch, job path escaped the working directory, Spark/JVM failure, or read-only path used for writes. | Read `kubectl -n dataops-spark logs <pod> -c spark`; keep script relative to the mounted ConfigMap, keep writes under `/tmp` or an emptyDir, and verify `script_sha256`. |

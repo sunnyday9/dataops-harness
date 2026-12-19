@@ -13,7 +13,7 @@ A single generic loop runs all diagnosis and remediation work while deterministi
 - **Alert convergence and budget control.** [AlertStormAggregator](src/core/aggregator.py) groups cascading downstream alerts into one root Incident by lowest common ancestor, [ContextCompactorHook](src/hooks/compactor.py) spills large outputs into workspace scratch storage and tracks active budgets excluding human review pauses, and [AntiThrashHook](src/hooks/anti_thrash.py) trips after repeated calls or error stagnation.
 - **Shadow Overlay verification and Promotion.** [RunWorktreeManager](src/core/worktree.py) isolates candidate patches in detached git worktrees, [StopGateHook](src/hooks/stop_gate.py) runs affected Spark jobs and dbt models through [ShadowOverlayVerifier](src/core/shadow_verifier.py) against the `ShadowBackend` the Project Manifest declares, and [PromotionService](src/core/promotion.py) either replays the fix into a sandbox or pushes an incident branch and opens a GitHub pull request.
 
-Read [domain glossary](GLOSSARY.md) and the architectural decision records starting at [single-loop architecture](docs/adr/0001-single-loop-harness-over-workflow-graph.md), [dual-engine isolation](docs/adr/0002-subprocess-spark-and-duckdb-dual-engine.md), [stateless local checkpoints](docs/adr/0003-local-stateless-checkpoint-across-llm-apis.md), [orthogonal tools with stop hooks](docs/adr/0004-six-orthogonal-tools-with-stop-hook-hitl.md), [open protocols behind the six-tool boundary](docs/adr/0005-open-protocols-behind-six-tool-boundary.md), [pluggable Shadow Backends with pull-request Promotion](docs/adr/0006-pluggable-shadow-backend-and-pr-promotion.md), and the [approval plane](docs/adr/0007-approval-plane.md) for rationale and constraints.
+Read [domain glossary](GLOSSARY.md) and the architectural decision records starting at [single-loop architecture](docs/adr/0001-single-loop-harness-over-workflow-graph.md), [dual-engine isolation](docs/adr/0002-subprocess-spark-and-duckdb-dual-engine.md), [stateless local checkpoints](docs/adr/0003-local-stateless-checkpoint-across-llm-apis.md), [orthogonal tools with stop hooks](docs/adr/0004-six-orthogonal-tools-with-stop-hook-hitl.md), [open protocols behind the six-tool boundary](docs/adr/0005-open-protocols-behind-six-tool-boundary.md), [pluggable Shadow Backends with pull-request Promotion](docs/adr/0006-pluggable-shadow-backend-and-pr-promotion.md), the [approval plane](docs/adr/0007-approval-plane.md), and [remote Spark backends](docs/adr/0008-remote-spark-backends.md) for rationale and constraints.
 
 ## External repository onboarding (`Project Manifest`)
 
@@ -185,7 +185,7 @@ The local signed emulator tests in [tests/test_feishu_adapter.py](tests/test_fei
 The approval daemon ships as a single image defined by [Dockerfile](Dockerfile) and a Kubernetes Deployment plus Service in [deploy/k8s/daemon.yaml](deploy/k8s/daemon.yaml). The image runs as non-root UID/GID `10001` and expects `/data/runs` and `/data/workspace` from PersistentVolumeClaims; the Kubernetes Deployment runs it with a read-only root filesystem and dropped capabilities, and probes both readiness and liveness through `GET /healthz`.
 
 ```bash
-docker build --tag dataops-harness:0.3.0 .
+docker build --tag dataops-harness:0.3.1 .
 docker run --rm -p 8787:8787 \
   -v "$PWD/runs:/data/runs" \
   -v "$PWD/workspace:/data/workspace" \
@@ -195,7 +195,7 @@ docker run --rm -p 8787:8787 \
   --env FEISHU_VERIFICATION_TOKEN \
   --env FEISHU_ENCRYPT_KEY \
   --env FEISHU_APPROVAL_CHAT_ID \
-  dataops-harness:0.3.0
+  dataops-harness:0.3.1
 ```
 
 For Kubernetes, create the Secret `dataops-harness-approval-secrets` and the PersistentVolumeClaims `dataops-harness-runs` and `dataops-harness-workspace`, optionally set `FEISHU_API_BASE_URL` through ConfigMap `dataops-harness-approval-config`, then deploy:
@@ -209,6 +209,50 @@ curl -fsS http://127.0.0.1:8787/healthz
 For the signed callback flow, while the daemon runs it posts a Card JSON 2.0 approval card when a Run enters `AWAITING_APPROVAL`; clicking **Approve** or **Reject** sends a signed and AES-encrypted `card.action.trigger` callback to `POST /feishu/card`, which verifies the signature, decrypts the payload, validates the signed button value and nonce, and applies exactly one decision or returns the prior replay outcome. `GET /healthz` returns `{"status": "ok"}`; readiness and liveness probes use the same endpoint.
 
 See [ADR-0007](docs/adr/0007-approval-plane.md) for the threat model and token lifecycle, the [Feishu approval runbook](docs/runbooks/feishu-approval.md) for Docker, Kubernetes, kind, and troubleshooting steps, and the [v0.3.0 release notes](docs/releases/v0.3.0.md) for the release checklist. The `kind-approval` CI job builds the image, deploys `deploy/k8s/daemon.yaml` unmodified into kind, and approves a real paused Run through the signed Feishu callback gate.
+
+## Remote Spark backends
+
+For Spark workloads that should run outside the local worktree, [remote_spark.py](src/adapters/remote_spark.py) defines the provider-neutral `RemoteSparkBackend` protocol (`submit`, `poll`, `fetch_logs`, `fetch_metrics`, `cancel`, `teardown`) and `RemoteSparkShadowBackend`, which plugs into `ShadowOverlayVerifier`. Job names are deterministic from `run_id` and the canonical payload hash (`dsh-<run>-<hash>`, at most 63 characters), so a retried submission adopts the same Job and a payload collision fails closed.
+
+[kubernetes_spark.py](src/adapters/kubernetes_spark.py) and [kubernetes_spark_runner.py](src/adapters/kubernetes_spark_runner.py) implement the contract with one namespace-scoped Kubernetes Job per Spark action. The Pod runs as non-root UID `10001` with a read-only root filesystem, no privilege escalation, dropped capabilities, and `RuntimeDefault` seccomp; the operator owns the image, ServiceAccount, command, and volume configuration while request metadata only contributes to the identity hash. Logs are collected with `kubectl logs` and metrics are uploaded to a per-Job `<job_name>-metrics` ConfigMap; there is no `pods/exec`.
+
+### Setup and RBAC
+
+Build the image and apply the namespace-scoped RBAC manifest:
+
+```bash
+docker build --tag dataops-harness:0.3.1 .
+kubectl apply -f deploy/k8s/spark-rbac.yaml
+```
+
+`deploy/k8s/spark-rbac.yaml` creates namespace `dataops-spark` and two least-privilege ServiceAccounts with `Role`/`RoleBinding` resources only (no `ClusterRole`, cluster-wide access, Secrets, or `pods/exec`):
+
+| ServiceAccount | Namespace-scoped permissions |
+| --- | --- |
+| `dataops-harness-spark-controller` | `batch/jobs` `create/get/delete`, `pods` `get/list/delete`, `pods/log` `get`, `configmaps` `get/delete` |
+| `dataops-harness-spark-runner` | `configmaps` `create/get/update` |
+
+Configure `KubernetesSparkPodConfig` with the trusted image, runner ServiceAccount, working directory, and read-only source/emptyDir mounts, then pass `KubernetesSparkBackend(namespace="dataops-spark", spec=...)` to `RemoteSparkShadowBackend`. Keep the metrics path under `/tmp` and keep `spark_metrics.json` as a compact JSON object (900,000-byte cap). Exact metrics bytes, including CRLF line endings, are preserved into lifecycle `.metrics.json` evidence.
+
+### Kind workflow
+
+Create a kind cluster, load the runtime image, and run the live gate (requires `kind` v0.33.0, `kubectl`, and Docker):
+
+```bash
+kind create cluster --name dataops-kubernetes-spark
+kind load docker-image dataops-harness:0.3.1 --name dataops-kubernetes-spark
+uv run python tests/kind_kubernetes_spark_e2e.py \
+  --cluster dataops-kubernetes-spark \
+  --image dataops-harness:0.3.1 \
+  --rbac-manifest deploy/k8s/spark-rbac.yaml \
+  --fixture-dir deploy/k8s/kind/kubernetes-spark-fixture \
+  --artifact-dir .kind-kubernetes-spark-evidence \
+  --evidence-file .kind-kubernetes-spark-evidence/evidence.json
+```
+
+The `kind-kubernetes-spark` CI job builds and loads the image, runs real `success`, `explicit_cancel`, and `timeout` Spark scenarios, verifies RBAC positive and negative checks with `kubectl auth can-i`, asserts exact raw metrics and cleanup, and uploads `kind-kubernetes-spark-evidence`. Each scenario measures `submit -> Pod Running` and cleanup to absent: the target is under 30s and values above 60s fail the gate.
+
+See [ADR-0008](docs/adr/0008-remote-spark-backends.md) for the remote Spark boundary and cleanup semantics, the [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md) for full setup and troubleshooting, and the [v0.3.1 release notes](docs/releases/v0.3.1.md) for the release checklist.
 
 ## Formal state-machine verification
 
@@ -319,7 +363,7 @@ uv run python -m benchmarks.ablation_runner \
 - [`benchmarks/`](benchmarks/) holds synthetic environment reset scripts ([reset script](benchmarks/reset_env.py)), Fault Scenarios, and the 3-arm ablation benchmark runner ([ablation runner](benchmarks/ablation_runner.py)).
 - [`configs/`](configs/) defines LLM provider settings ([models configuration](configs/models.yaml)) and governance bounds ([policies configuration](configs/policies.yaml)).
 - [`skills/`](skills/) holds read-only operational playbooks ([global playbook](skills/GLOBAL_PLAYBOOK.md), [Spark troubleshooting](skills/spark_troubleshooting.md), [dbt troubleshooting](skills/dbt_troubleshooting.md)).
-- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/), including [ADR-0007 approval plane](docs/adr/0007-approval-plane.md)), operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md)), and release notes ([v0.3.0 release notes](docs/releases/v0.3.0.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
-- [`Dockerfile`](Dockerfile) and [`.dockerignore`](.dockerignore) build the approval daemon image; [`deploy/k8s/`](deploy/k8s/) holds the Kubernetes Deployment and Service ([daemon manifest](deploy/k8s/daemon.yaml)), the kind Feishu emulator ([emulator manifest](deploy/k8s/kind/feishu-emulator.yaml)), and the [end-to-end kind gate](tests/kind_approval_e2e.py).
+- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/), including [ADR-0007 approval plane](docs/adr/0007-approval-plane.md) and [ADR-0008 remote Spark backends](docs/adr/0008-remote-spark-backends.md)), operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md) and [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md)), and release notes ([v0.3.1 release notes](docs/releases/v0.3.1.md) and [v0.3.0 release notes](docs/releases/v0.3.0.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
+- [`Dockerfile`](Dockerfile) and [`.dockerignore`](.dockerignore) build the runtime image; [`deploy/k8s/`](deploy/k8s/) holds the approval Deployment and Service ([daemon manifest](deploy/k8s/daemon.yaml)), the [namespace-scoped Spark RBAC manifest](deploy/k8s/spark-rbac.yaml), the kind Feishu emulator ([emulator manifest](deploy/k8s/kind/feishu-emulator.yaml)), and the [Spark kind fixture](deploy/k8s/kind/kubernetes-spark-fixture). The live gates are [kind_approval_e2e.py](tests/kind_approval_e2e.py) and [kind_kubernetes_spark_e2e.py](tests/kind_kubernetes_spark_e2e.py).
 - [`.agents/skills/`](.agents/skills/) holds runnable verification and formal state-machine checking skills.
-- [`tests/`](tests/) contains 31 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, Feishu approval cards, container and Kubernetes release contracts, fault scenarios, verification skills, and security hardening.
+- [`tests/`](tests/) contains 34 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, Feishu approval cards, remote Spark protocols and Kubernetes adapters, container and Kubernetes release contracts, fault scenarios, verification skills, and security hardening.
