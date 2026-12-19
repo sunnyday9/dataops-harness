@@ -5,7 +5,7 @@ description: Formally verify the DataOps-Harness Run lifecycle state machine, cr
 
 # Verify Run State Machine & Promotion Invariants
 
-Formally verify that no `Run` can mutate production git/lakehouse storage without green `ShadowOverlayVerifier` verification and explicit HiTL approval, that `github_pr` Promotion never touches the local production checkout, that crash/resume preserves budget and turn counters, that HiTL rejections remain strictly bounded and force re-verification before any Promotion, that duplicate, late, or expired signed approval callbacks are idempotent or rejected without changing Run state, and that remote Spark Jobs are submitted, observed, cancelled, and torn down through a bounded provider-neutral lifecycle with UID-bound Kubernetes cleanup and exact raw metrics evidence.
+Formally verify that no `Run` can mutate production git/lakehouse storage without green `ShadowOverlayVerifier` verification and explicit HiTL approval, that `github_pr` Promotion never touches the local production checkout, that crash/resume preserves budget and turn counters, that HiTL rejections remain strictly bounded and force re-verification before any Promotion, and that duplicate, late, or expired signed approval callbacks are idempotent or rejected without changing Run state.
 
 **Last Verified Sync Commit**: `dfd8d03`
 
@@ -23,7 +23,6 @@ Formally verify that no `Run` can mutate production git/lakehouse storage withou
 | Anti-Thrash Breaker | `src/hooks/anti_thrash.py::AntiThrashHook.on_post_tool_use` | Accumulates cumulative repeat/error/oscillation strikes across clean steps (`ToolStepClean` preserves `thrash_strikes`) and aborts into `ABORTED_THRASH` at `strikes_before_abort`. |
 | GitHub PR & Lock Guards | `src/adapters/github_pr.py::run_hitl_lock`, `repo_promotion_lock`, `PullRequestClient` | Serializes `approve()`/`reject()` per Run and per repository promotion, keeps local checkout untouched on `github_pr` Promotion, and delivers diffs idempotently via ephemeral `.promo_worktree`. |
 | Shadow Storage & Rollback | `src/adapters/shadow_backend.py::production_write_lock`, `snapshot_production`, `restore_production`, `ShadowBackend` | Serializes production replay under `production_write_lock` and captures/restores pre-commit snapshots for atomic local-replay rollback. |
-| Remote Spark Lifecycle | `src/adapters/remote_spark.py::RemoteSparkBackend`, `RemoteSparkShadowBackend`, `RemoteSparkJobRequest`, `RemoteSparkJobHandle`; `src/adapters/kubernetes_spark.py::KubernetesSparkBackend`, `KubernetesSparkPodConfig`; `src/adapters/kubernetes_spark_runner.py::_MetricsArtifactMonitor`, `run_kubernetes_spark_job` | Deterministic payload-bound Job names; submit/poll/fetch/cancel/teardown ordering; namespace-scoped `kubectl` transport and RBAC; UID and ownerReference guarded cleanup that preserves replacement Jobs; exact raw `spark_metrics.json` and log bytes across cancel, timeout, partial teardown retries, and upload recovery. |
 | Configuration Bounds | `configs/policies.yaml::limits`, `anti_thrash` | `max_turns=20`, `max_rejections=2`, `rejection_turn_extension=8`, `strikes_before_abort=2`. |
 
 Read [specs/RunLifecycle.tla](specs/RunLifecycle.tla) and [specs/RunLifecycle.cfg](specs/RunLifecycle.cfg) for the full formal specification, or execute [scripts/check_run_state_machine.py](scripts/check_run_state_machine.py) directly.
@@ -33,6 +32,28 @@ Read [specs/RunLifecycle.tla](specs/RunLifecycle.tla) and [specs/RunLifecycle.cf
 The finite model checker explores all reachable states exhaustively via BFS over scaled bounds (`InitMaxTurns = 2`, `MaxRejections = 2`, `ExtTurns = 2`, `MaxStrikes = 2`), across 4 initial roots (both `fix` and `diagnosis_only` modes crossed with both `local_replay` and `github_pr` Promotion strategies), up to maximum depth 10. The live Python conformance suite validates exact production policy limits (`max_turns=20`, `max_rejections=2`, `rejection_turn_extension=8`, `strikes_before_abort=2`) and the real signed approval callback path.
 
 Current observed model-check totals: **554 reachable states**, **1468 explored transitions**, **maximum depth 10**, **13 invariants checked** (`TypeOK` plus 12 safety properties), **9 seeded mutation negative controls**, and **12 live Python conformance checks**.
+
+## Remote Spark verification
+
+The drift watch checks for commits that touch the three Remote Spark modules listed in the skill
+description. `test_formal_verification_sync_commit_not_stale` resolves the sync marker and checks
+Git history from that commit to `HEAD`. The negative control commits a change to a watched file
+in a temporary repository and checks that the sync check fails.
+
+Use the dedicated tests for Remote Spark behavior.
+
+- [Kubernetes adapter and runner tests](../../../tests/test_kubernetes_spark.py) check UID-bound
+  deletion and preserve same-name replacements. They also check exact `spark_metrics.json` bytes,
+  including CRLF, through runner uploads, lifecycle capture, and cleanup retries.
+- [Remote Spark protocol tests](../../../tests/test_remote_spark_protocol.py) check lifecycle
+  ordering and evidence collection through the shadow verifier with a fake backend.
+- The [`kind-kubernetes-spark` gate](../../../tests/kind_kubernetes_spark_e2e.py) runs real PySpark
+  Jobs for success, explicit cancel, and timeout. It compares captured ConfigMap bytes with
+  lifecycle evidence and checks that Jobs, Pods, and metrics ConfigMaps are gone after cleanup.
+
+```bash
+uv run pytest tests/test_remote_spark_protocol.py tests/test_kubernetes_spark.py tests/test_kubernetes_spark_gate.py
+```
 
 ## Run Verification
 
