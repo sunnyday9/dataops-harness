@@ -29,6 +29,8 @@ _JOBS = "/api/2.2/jobs/runs"
 _TASK = "spark"
 _METRICS = "DATAOPS_SPARK_METRICS="
 _RESPONSE_LIMIT = 32 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
+_ERROR_BODY_LIMIT = 16 * 1024
 _RETRYABLE = {429, 500, 502, 503, 504}
 _PENDING = {"BLOCKED", "PENDING", "QUEUED", "WAITING", "WAITING_FOR_RETRY"}
 _TERMINAL = {
@@ -40,6 +42,7 @@ _TERMINAL = {
 }
 _DATA_URI = re.compile(r"(?:s3a?|gs|abfss?|adls)://[^/?#]+(?:/[^?#]*)?|dbfs:/[^?#]+")
 _API_PATH = re.compile(r"/api/[0-9]+\.[0-9]+(?:/[a-zA-Z0-9_-]+)+")
+_MISSING_RUN_MESSAGE = re.compile(r"(?i)^run(?: id)?\s+\d+\s+does not exist(?:\.|$)")
 
 
 class DatabricksJobsError(RemoteSparkTransportError):
@@ -84,14 +87,71 @@ def _reject_nonfinite(_: str) -> None:
     raise ValueError("Non-finite JSON constant.")
 
 
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite JSON number.")
+    return value
+
+
 def _object(raw: bytes | str) -> dict[str, Any]:
     try:
-        value = json.loads(raw, parse_constant=_reject_nonfinite)
+        value = json.loads(
+            raw, parse_constant=_reject_nonfinite, parse_float=_parse_finite_float
+        )
     except (ValueError, RecursionError):
         raise DatabricksJobsError("Databricks returned invalid JSON.") from None
     if not isinstance(value, dict):
         raise DatabricksJobsError("Databricks JSON must be an object.")
     return value
+
+
+def _build_redaction_pattern(token: str) -> re.Pattern[str]:
+    json_escaped = "".join(
+        r"\\?/" if ch == "/" else re.escape(json.dumps(ch)[1:-1]) for ch in token
+    )
+    quoted = re.sub(
+        r"%([0-9A-Fa-f]{2})",
+        lambda match: f"(?i:%{match.group(1)})",
+        re.escape(quote(token, safe="")),
+    )
+    variants = dict.fromkeys((quoted, json_escaped, re.escape(token)))
+    return re.compile("|".join(variants))
+
+
+def _read_bounded(
+    connection: http.client.HTTPConnection,
+    response: http.client.HTTPResponse,
+    *,
+    limit: int,
+    deadline: float,
+    limit_message: str,
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    raw_stream = getattr(getattr(response, "fp", None), "raw", None)
+    sock = getattr(raw_stream, "_sock", None) or connection.sock
+    while not response.isclosed():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Databricks response body exceeded deadline.")
+        if sock is not None and sock.fileno() != -1:
+            sock.settimeout(remaining)
+        want = min(_READ_CHUNK_BYTES, limit + 1 - total)
+        chunk = response.read1(want)
+        if not chunk:
+            if not response.chunked and response.length not in (None, 0):
+                raise http.client.IncompleteRead(b"".join(chunks), response.length)
+            break
+        total += len(chunk)
+        if total > limit:
+            raise DatabricksJobsError(limit_message)
+        chunks.append(chunk)
+        if not response.chunked and response.length == 0:
+            break
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Databricks response body exceeded deadline.")
+    return b"".join(chunks)
 
 
 class DatabricksJobsClient:
@@ -120,10 +180,7 @@ class DatabricksJobsClient:
         self._max_attempts = max_attempts
         self._retry_delay = retry_delay
         self._token = token
-        variants = sorted(
-            {token, quote(token, safe=""), json.dumps(token)[1:-1]}, key=len, reverse=True
-        )
-        self._redaction = re.compile("|".join(map(re.escape, variants)))
+        self._redaction = _build_redaction_pattern(token)
         self._replacement = "" if token in "[REDACTED]" else "[REDACTED]"
 
     def redact(self, value: str) -> str:
@@ -138,6 +195,7 @@ class DatabricksJobsClient:
         query: dict[str, int | str] | None = None,
         allow_missing: bool = False,
         deadline: float = math.inf,
+        retry: bool = True,
     ) -> dict[str, Any] | None:
         if method not in {"GET", "POST"} or not _API_PATH.fullmatch(path):
             raise ValueError("Databricks request requires a relative API endpoint and GET or POST.")
@@ -150,8 +208,11 @@ class DatabricksJobsClient:
         connect = (
             http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
         )
-        for attempt in range(self._max_attempts):
-            timeout = min(self._timeout, deadline - time.monotonic())
+        attempts = self._max_attempts if retry else 1
+        for attempt in range(attempts):
+            now = time.monotonic()
+            attempt_deadline = min(deadline, now + self._timeout)
+            timeout = attempt_deadline - now
             if timeout <= 0:
                 raise DatabricksJobsError(f"Databricks {method} {path} timed out.")
             connection = connect(self._host, self._port, timeout=timeout)
@@ -161,11 +222,17 @@ class DatabricksJobsClient:
                 with connection.getresponse() as response:
                     status = response.status
                     if 200 <= status < 300:
-                        raw = response.read(_RESPONSE_LIMIT + 1)
-                        if len(raw) > _RESPONSE_LIMIT:
-                            raise DatabricksJobsError("Databricks response exceeded 32 MiB.")
+                        raw = _read_bounded(
+                            connection,
+                            response,
+                            limit=_RESPONSE_LIMIT,
+                            deadline=attempt_deadline,
+                            limit_message="Databricks response exceeded 32 MiB.",
+                        )
                         return _object(raw) if raw else {}
-                    if allow_missing and self._is_missing(response):
+                    if allow_missing and self._is_missing(
+                        connection, response, deadline=attempt_deadline
+                    ):
                         return None
                     error = f"Databricks {method} {path} returned HTTP {status}."
                     if status not in _RETRYABLE:
@@ -180,23 +247,41 @@ class DatabricksJobsClient:
             finally:
                 connection.close()
             # Submit has an idempotency token, and cancellation and deletion target one run ID.
-            if attempt + 1 < self._max_attempts:
+            if attempt + 1 < attempts:
                 remaining = max(0.0, deadline - time.monotonic())
                 delay = max(retry_after, self._retry_delay * (attempt + 1))
                 time.sleep(min(5.0, delay, remaining))
         raise DatabricksJobsError(error)
 
     @staticmethod
-    def _is_missing(response: http.client.HTTPResponse) -> bool:
-        if response.status == 404:
-            return True
-        if response.status != 400:
+    def _is_missing(
+        connection: http.client.HTTPConnection,
+        response: http.client.HTTPResponse,
+        *,
+        deadline: float,
+    ) -> bool:
+        if response.status not in (400, 404):
             return False
         try:
-            code = _object(response.read(16 * 1024)).get("error_code")
-        except DatabricksJobsError:
+            raw = _read_bounded(
+                connection,
+                response,
+                limit=_ERROR_BODY_LIMIT,
+                deadline=deadline,
+                limit_message="Databricks error response exceeded 16 KiB.",
+            )
+            payload = _object(raw)
+        except (DatabricksJobsError, http.client.HTTPException):
             return False
-        return code in ("RESOURCE_DOES_NOT_EXIST", "RUN_NOT_FOUND")
+        code = payload.get("error_code")
+        if code in ("RESOURCE_DOES_NOT_EXIST", "RUN_NOT_FOUND"):
+            return True
+        message = payload.get("message")
+        return (
+            code == "INVALID_PARAMETER_VALUE"
+            and isinstance(message, str)
+            and bool(_MISSING_RUN_MESSAGE.match(message.strip()))
+        )
 
 
 def _path_segments(path: str) -> list[str]:
