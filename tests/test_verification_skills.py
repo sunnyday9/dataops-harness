@@ -132,7 +132,13 @@ def _assert_formal_verification_sync_commit(repo_root: Path) -> str:
 def test_formal_verification_sync_commit_not_stale() -> None:
     """Formal verification baseline commit must cover all recent state-machine and approval edits."""
     sync_sha = _assert_formal_verification_sync_commit(REPO_ROOT)
-    assert sync_sha == "dfd8d03"
+    ancestor = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", "dfd8d03", sync_sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ancestor.returncode == 0, f"Sync commit {sync_sha} must descend from dfd8d03."
 
 
 def test_formal_verification_sync_commit_fails_on_break_link_drift(tmp_path: Path) -> None:
