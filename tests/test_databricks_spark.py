@@ -1290,3 +1290,35 @@ def test_databricks_live_gate_cleans_up_on_ambiguous_stage_and_fails_closed_on_c
     assert evidence["error"] is not None
     assert len(evidence["cleanup_errors"]) == 1
     assert "dapiStageFailToken" not in json.dumps(evidence)
+
+
+def test_databricks_live_gate_script_runs_without_pythonpath(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parent.parent
+    clean_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"PYTHONPATH", "DATABRICKS_HOST", "DATABRICKS_TOKEN"}
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "tests/databricks_live_gate.py",
+            "--artifact-dir",
+            str(tmp_path / "artifacts"),
+            "--evidence-file",
+            str(tmp_path / "evidence.json"),
+        ],
+        cwd=repo_root,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "DATABRICKS_HOST" in proc.stderr
+    assert "DATABRICKS_TOKEN" in proc.stderr
+    assert "ModuleNotFoundError" not in proc.stderr
