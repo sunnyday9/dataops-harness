@@ -1,0 +1,623 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import pytest
+import yaml
+
+from src.adapters.base import AffectedSubgraph
+from src.adapters.clickhouse_adapter import (
+    ClickHouseAdapter,
+    ClickHouseConnectionInfo,
+    ClickHouseCostGuard,
+    ClickHouseCostGuardError,
+    ClickHouseError,
+    ClickHouseShadowBackend,
+    _default_http_query,
+    _validate_dbt_manifest_isolation,
+    build_shadow_database_name,
+    compare_clickhouse_relations,
+    resolve_clickhouse_connection,
+)
+from src.adapters.shadow_backend import ShadowBackend, create_shadow_backend
+from src.core.project import discover_project
+
+_LIVE_URL = os.environ.get("DATAOPS_CLICKHOUSE_URL", "").strip()
+_SKIP_LIVE_CH = pytest.mark.skipif(
+    not _LIVE_URL,
+    reason="DATAOPS_CLICKHOUSE_URL is required for live ClickHouse container E2E.",
+)
+
+
+def _write_manifest_repo(
+    repo: Path,
+    *,
+    backend: str | None = "clickhouse",
+    sql_dialect: str = "clickhouse",
+    connection_env: str | None = None,
+    max_scan_rows: int | None = None,
+    max_scan_bytes: int | None = None,
+) -> None:
+    (repo / "models" / "staging").mkdir(parents=True, exist_ok=True)
+    (repo / "models" / "marts").mkdir(parents=True, exist_ok=True)
+    (repo / "dbt_project.yml").write_text(
+        """name: ch_shop
+version: "1.0.0"
+config-version: 2
+profile: ch_shop
+
+model-paths: ["models"]
+target-path: "target"
+""",
+        encoding="utf-8",
+    )
+    shadow_cfg: dict[str, Any] = {"schema_prefix": "shadow_"}
+    if backend is not None:
+        shadow_cfg["backend"] = backend
+    if connection_env is not None:
+        shadow_cfg["connection_env"] = connection_env
+    if max_scan_rows is not None:
+        shadow_cfg["max_scan_rows"] = max_scan_rows
+    if max_scan_bytes is not None:
+        shadow_cfg["max_scan_bytes"] = max_scan_bytes
+    (repo / "dataops-harness.yaml").write_text(
+        yaml.safe_dump(
+            {"version": 1, "sql_dialect": sql_dialect, "shadow": shadow_cfg},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _fake_query_engine(
+    *,
+    prod_db: str = "prod_shop",
+    est_rows: int = 10,
+    est_bytes: int = 1024,
+    prod_rows: list[dict[str, Any]] | None = None,
+    shadow_rows: list[dict[str, Any]] | None = None,
+) -> tuple[list[tuple[str, str | None, dict[str, str | int]]], Any]:
+    recorded: list[tuple[str, str | None, dict[str, str | int]]] = []
+    p_rows = prod_rows if prod_rows is not None else [{"id": 1, "total": 100}, {"id": 2, "total": 200}]
+    s_rows = (
+        shadow_rows if shadow_rows is not None else [{"id": 1, "total": 100}, {"id": 2, "total": 250}]
+    )
+
+    def _query(
+        info: ClickHouseConnectionInfo,
+        sql_text: str,
+        *,
+        database: str | None = None,
+        settings: dict[str, str | int] | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        del info, timeout_seconds
+        recorded.append((sql_text, database, dict(settings or {})))
+        upper = sql_text.strip().upper()
+        if upper.startswith("EXPLAIN ESTIMATE"):
+            return {
+                "meta": [{"name": "database"}, {"name": "table"}, {"name": "rows"}],
+                "data": [{"database": prod_db, "table": "orders", "rows": str(est_rows)}],
+            }
+        if "FROM SYSTEM.PARTS" in upper:
+            return {"data": [{"rows": str(est_rows), "bytes": str(est_bytes)}]}
+        if "FROM SYSTEM.TABLES" in upper and "SORTING_KEY" in upper:
+            return {"data": [{"sorting_key": "id"}]}
+        if "FROM SYSTEM.TABLES" in upper:
+            return {"data": [{"name": "mart_revenue", "engine": "MergeTree"}]}
+        if "FROM SYSTEM.COLUMNS" in upper:
+            return {
+                "data": [
+                    {"name": "id", "type": "UInt64"},
+                    {"name": "total", "type": "Int64"},
+                ]
+            }
+        if upper.startswith("SELECT COUNT()"):
+            cnt = len(p_rows) if database == prod_db else len(s_rows)
+            return {"data": [{"cnt": str(cnt)}]}
+        if "MAX(IN_SHADOW)" in upper:
+            p_ids = {str(r["id"]) for r in p_rows}
+            s_ids = {str(r["id"]) for r in s_rows}
+            data = []
+            for key in sorted(p_ids | s_ids):
+                data.append(
+                    {
+                        "k_null": 0,
+                        "key_str": key,
+                        "hs": 1 if key in s_ids else 0,
+                        "hp": 1 if key in p_ids else 0,
+                    }
+                )
+            return {"data": data}
+        if "TOJSONSTRING(TUPLE(" in upper:
+            p_map = {str(r["id"]): r for r in p_rows}
+            s_map = {str(r["id"]): r for r in s_rows}
+            changed = [
+                {"k_null": 0, "key_str": key}
+                for key in sorted(set(p_map) & set(s_map))
+                if p_map[key] != s_map[key]
+            ]
+            return {"data": changed}
+        if upper.startswith("SELECT"):
+            return {"meta": [{"name": "ok"}], "data": [{"ok": 1}]}
+        return {"meta": [], "data": [], "rows": 0}
+
+    return recorded, _query
+
+
+@contextmanager
+def _fake_http_server(
+    status: int,
+    payload: bytes,
+) -> Iterator[tuple[str, list[tuple[dict[str, str], dict[str, list[str]], str]]]]:
+    seen: list[tuple[dict[str, str], dict[str, list[str]], str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8")
+            seen.append((dict(self.headers), parse_qs(urlsplit(self.path).query), body))
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
+        thread = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{srv.server_port}", seen
+        finally:
+            srv.shutdown()
+            thread.join()
+
+
+def test_build_shadow_database_name_sanitizes_and_bounds_length() -> None:
+    assert build_shadow_database_name("run_42") == "shadow_run_42"
+    noisy = build_shadow_database_name("Run/With-Spaces And Symbols!!" * 4)
+    assert noisy.startswith("shadow_")
+    assert len(noisy) <= 48
+    assert noisy == noisy.lower()
+    assert noisy != build_shadow_database_name("Run/With-Spaces And Symbols!!" * 4 + "x")
+
+
+def test_resolve_connection_and_factory_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _write_manifest_repo(
+        repo, backend="clickhouse", connection_env="MY_CH_URL", max_scan_rows=500
+    )
+    monkeypatch.delenv("MY_CH_URL", raising=False)
+    project = discover_project(repo)
+    with pytest.raises(ValueError, match="MY_CH_URL"):
+        resolve_clickhouse_connection(project)
+
+    monkeypatch.setenv("MY_CH_URL", "https://analyst:s3cr3t@ch.example:8443/prod_dw")
+    info = resolve_clickhouse_connection(project)
+    assert (info.host, info.port, info.secure, info.user, info.prod_database) == (
+        "ch.example",
+        8443,
+        True,
+        "analyst",
+        "prod_dw",
+    )
+    backend = create_shadow_backend(project)
+    assert isinstance(backend, ClickHouseShadowBackend)
+    assert isinstance(backend, ShadowBackend)
+    assert backend.cost_guard.max_rows == 500
+
+    inferred_repo = tmp_path / "inferred"
+    _write_manifest_repo(inferred_repo, backend=None, sql_dialect="clickhouse")
+    assert isinstance(create_shadow_backend(discover_project(inferred_repo)), ClickHouseShadowBackend)
+
+
+def test_resolve_connection_from_profiles_yml_env_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _write_manifest_repo(repo, backend="clickhouse")
+    (repo / "profiles.yml").write_text(
+        """ch_shop:
+  target: prod
+  outputs:
+    prod:
+      type: clickhouse
+      host: ch.local
+      port: 8123
+      user: ci_user
+      password: "{{ env_var('CH_PROFILE_PW') }}"
+      schema: analytics
+      secure: false
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DATAOPS_CLICKHOUSE_URL", raising=False)
+    monkeypatch.setenv("CH_PROFILE_PW", "profile-secret")
+    info = resolve_clickhouse_connection(discover_project(repo))
+    assert (info.host, info.port, info.user, info.password, info.prod_database) == (
+        "ch.local",
+        8123,
+        "ci_user",
+        "profile-secret",
+        "analytics",
+    )
+
+
+def test_cost_guard_rejects_over_budget_rows_and_bytes_before_execution() -> None:
+    recorded_rows, q_rows = _fake_query_engine(est_rows=5000, est_bytes=1024)
+    adapter_rows = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_rows=500),
+        query_fn=q_rows,
+    )
+    with pytest.raises(ClickHouseCostGuardError, match="estimated rows 5000 exceeds limit 500"):
+        adapter_rows.execute_readonly("SELECT * FROM prod_shop.orders")
+    assert len(recorded_rows) == 1
+    assert recorded_rows[0][0].startswith("EXPLAIN ESTIMATE")
+
+    recorded_bytes, q_bytes = _fake_query_engine(est_rows=10, est_bytes=8192)
+    adapter_bytes = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_bytes=2048),
+        query_fn=q_bytes,
+    )
+    with pytest.raises(ClickHouseCostGuardError, match="estimated bytes 8192 exceeds limit 2048"):
+        adapter_bytes.execute_readonly("SELECT /* probe */ * FROM prod_shop.orders")
+    assert [sql.split()[0] for sql, _db, _s in recorded_bytes] == ["EXPLAIN", "SELECT"]
+    assert not any(
+        not sql.startswith("EXPLAIN ") and "/* probe */" in sql
+        for sql, _db, _s in recorded_bytes
+    )
+
+    recorded_ok, q_ok = _fake_query_engine(est_rows=50, est_bytes=512)
+    adapter_ok = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_rows=500, max_bytes=2048),
+        query_fn=q_ok,
+    )
+    res = adapter_ok.execute_readonly("SELECT 1")
+    assert res.row_count == 1
+    exec_settings = recorded_ok[-1][2]
+    assert exec_settings["readonly"] == 1
+    assert exec_settings["max_rows_to_read"] == 500
+    assert exec_settings["max_bytes_to_read"] == 2048
+    assert exec_settings["read_overflow_mode"] == "throw"
+
+
+def test_http_client_uses_auth_headers_and_redacts_password() -> None:
+    secret = "ch/pass+word=="
+    error_payload = f"Auth error echoing {secret}".encode()
+    with _fake_http_server(500, error_payload) as (host, seen):
+        info = ClickHouseConnectionInfo(
+            host=urlsplit(host).hostname or "127.0.0.1",
+            port=urlsplit(host).port or 8123,
+            user="ci_user",
+            password=secret,
+            prod_database="prod_shop",
+        )
+        with pytest.raises(ClickHouseError) as exc_info:
+            _default_http_query(info, "SELECT 1", database="prod_shop", settings={"readonly": 1})
+    assert secret not in str(exc_info.value)
+    headers, query, body = seen[0]
+    assert headers["X-ClickHouse-User"] == "ci_user"
+    assert headers["X-ClickHouse-Key"] == secret
+    assert secret not in json.dumps(query)
+    assert query["default_format"] == ["JSON"]
+    assert query["readonly"] == ["1"]
+    assert body == "SELECT 1"
+
+
+def test_shadow_backend_lifecycle_cost_guard_and_teardown_isolation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    runs_dir = tmp_path / "runs"
+    _write_manifest_repo(repo, backend="clickhouse", max_scan_rows=1000)
+    project = discover_project(repo)
+
+    recorded, query_fn = _fake_query_engine(
+        est_rows=100,
+        est_bytes=1024,
+        prod_rows=[{"id": 1, "total": 100}, {"id": 2, "total": 200}],
+        shadow_rows=[{"id": 1, "total": 100}, {"id": 2, "total": 250}, {"id": 3, "total": 300}],
+    )
+    dbt_calls: list[list[str]] = []
+
+    def fake_dbt(
+        _dbt_dir: Path, profiles_dir: Path, shadow_db: str, args: list[str]
+    ) -> subprocess.CompletedProcess[str]:
+        profile_text = (profiles_dir / "profiles.yml").read_text(encoding="utf-8")
+        assert "ch-secret-pw" not in profile_text
+        assert "DATAOPS_CLICKHOUSE_PASSWORD" in profile_text
+        assert f"schema: {shadow_db}" in profile_text
+        dbt_calls.append(args)
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="ok", stderr="")
+
+    backend = ClickHouseShadowBackend(
+        project,
+        url="http://default:ch-secret-pw@127.0.0.1:8123/prod_shop",
+        dbt_executor=fake_dbt,
+        query_fn=query_fn,
+    )
+    ctx = backend.prepare_shadow("run_1", repo, runs_dir)
+    assert ctx.shadow_schema == "shadow_run_1"
+    assert "ch-secret-pw" not in ctx.model_dump_json()
+    res = backend.execute_subset(
+        ctx,
+        changed_files=["models/marts/mart_revenue.sql"],
+        affected=AffectedSubgraph(
+            changed_paths=["models/marts/mart_revenue.sql"],
+            spark_jobs=[],
+            dbt_models=["mart_revenue"],
+            affected_assets=["mart_revenue"],
+        ),
+    )
+    assert res.passed
+    assert dbt_calls == [["run", "--full-refresh", "--select", "mart_revenue"], ["test"]]
+    diffs = backend.diff_against_prod(ctx)
+    assert len(diffs) == 1
+    assert diffs[0].added_keys == ["3"]
+    assert diffs[0].changed_keys == ["2"]
+    assert not diffs[0].is_identical
+    backend.teardown(ctx)
+    backend.teardown(ctx)
+    assert not ctx.shadow_root.exists()
+    mutating_prod = [
+        sql
+        for sql, _db, _s in recorded
+        if ("DROP DATABASE" in sql.upper() or "CREATE TABLE" in sql.upper())
+        and "`prod_shop`" in sql.split("AS SELECT", 1)[0]
+    ]
+    assert mutating_prod == []
+
+    # Cost guard rejects over-budget shadow execution before dbt runs.
+    dbt_blocked: list[list[str]] = []
+    _rec_b, query_b = _fake_query_engine(est_rows=5000, est_bytes=1024)
+    blocked_backend = ClickHouseShadowBackend(
+        project,
+        url="http://default:ch-secret-pw@127.0.0.1:8123/prod_shop",
+        dbt_executor=lambda _d, _p, _s, args: (
+            dbt_blocked.append(args) or subprocess.CompletedProcess(args, 0, "", "")
+        ),
+        query_fn=query_b,
+    )
+    ctx_b = blocked_backend.prepare_shadow("run_2", repo, runs_dir)
+    res_b = blocked_backend.execute_subset(
+        ctx_b,
+        changed_files=["models/marts/mart_revenue.sql"],
+        affected=AffectedSubgraph(
+            changed_paths=["models/marts/mart_revenue.sql"],
+            spark_jobs=[],
+            dbt_models=["mart_revenue"],
+            affected_assets=["mart_revenue"],
+        ),
+    )
+    assert not res_b.passed
+    assert "cost guard rejected" in res_b.failure_reasons[0]
+    assert dbt_blocked == []
+    blocked_backend.teardown(ctx_b)
+
+
+def test_validate_dbt_manifest_isolation_blocks_prod_database(tmp_path: Path) -> None:
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    (target_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.ch.safe": {
+                        "name": "safe",
+                        "resource_type": "model",
+                        "schema": "shadow_run_1",
+                        "config": {"enabled": True, "materialized": "table"},
+                    },
+                    "model.ch.leak": {
+                        "name": "leak",
+                        "resource_type": "model",
+                        "schema": "prod_shop",
+                        "config": {"enabled": True, "materialized": "table"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    violations = _validate_dbt_manifest_isolation(target_dir, "shadow_run_1", "prod_shop")
+    assert len(violations) == 1
+    assert "leak" in violations[0]
+    assert "prod_shop" in violations[0]
+
+
+def test_compare_clickhouse_relations_detects_schema_and_identifies_matches() -> None:
+    info = ClickHouseConnectionInfo(host="127.0.0.1", prod_database="prod_shop")
+    _rec, query_fn = _fake_query_engine(
+        prod_rows=[{"id": 1, "total": 100}],
+        shadow_rows=[{"id": 1, "total": 100}],
+    )
+    same = compare_clickhouse_relations(info, query_fn, "prod_shop", "shadow_r", "mart_revenue", "id")
+    assert same.is_identical
+
+
+@_SKIP_LIVE_CH
+def test_clickhouse_container_live_e2e(tmp_path: Path) -> None:
+    repo = tmp_path / "ch_repo"
+    runs_dir = tmp_path / "runs"
+    _write_manifest_repo(
+        repo, backend="clickhouse", sql_dialect="clickhouse", max_scan_rows=100_000
+    )
+    (repo / "models" / "staging" / "stg_orders.sql").write_text(
+        "SELECT order_id, customer_id, amount FROM {{ target.schema }}.raw_orders\n",
+        encoding="utf-8",
+    )
+    (repo / "models" / "marts" / "mart_revenue.sql").write_text(
+        """{{ config(materialized='table', order_by='customer_id') }}
+SELECT
+    customer_id,
+    toInt64(sum(amount)) AS total_amount
+FROM {{ ref('stg_orders') }}
+GROUP BY customer_id
+""",
+        encoding="utf-8",
+    )
+    (repo / "models" / "marts" / "schema.yml").write_text(
+        """version: 2
+models:
+  - name: mart_revenue
+    columns:
+      - name: customer_id
+        tests:
+          - not_null
+          - unique
+""",
+        encoding="utf-8",
+    )
+
+    project = discover_project(repo)
+    info = resolve_clickhouse_connection(project, url=_LIVE_URL)
+    prod_db = info.prod_database
+
+    def _exec(sql_text: str, *, database: str = prod_db, readonly: bool = False) -> dict[str, Any]:
+        return _default_http_query(
+            info,
+            sql_text,
+            database=database,
+            settings={"readonly": 1} if readonly else None,
+            timeout_seconds=30.0,
+        )
+
+    _exec(f"CREATE DATABASE IF NOT EXISTS `{prod_db}` ENGINE = Atomic", database="default")
+    _exec(f"DROP TABLE IF EXISTS `{prod_db}`.`raw_orders` SYNC")
+    _exec(f"DROP TABLE IF EXISTS `{prod_db}`.`mart_revenue` SYNC")
+    _exec(
+        f"CREATE TABLE `{prod_db}`.`raw_orders` "
+        "(order_id UInt64, customer_id UInt64, amount Int64) "
+        "ENGINE = MergeTree ORDER BY order_id"
+    )
+    _exec(
+        f"INSERT INTO `{prod_db}`.`raw_orders` "
+        "SELECT number AS order_id, toUInt64((number % 5) + 1) AS customer_id, "
+        "toInt64(10) AS amount FROM numbers(10000)"
+    )
+    _exec(
+        f"CREATE TABLE `{prod_db}`.`mart_revenue` "
+        "(customer_id UInt64, total_amount Int64) "
+        "ENGINE = MergeTree ORDER BY customer_id"
+    )
+    # Seed intentionally stale total_amount for customer_id 1 and 2 so diff must catch both.
+    _exec(
+        f"INSERT INTO `{prod_db}`.`mart_revenue` VALUES "
+        "(1, 19999), (2, 19999), (3, 20000), (4, 20000), (5, 20000)"
+    )
+
+    def _prod_snapshot() -> dict[str, Any]:
+        tbls = _exec(
+            "SELECT name FROM system.tables "
+            f"WHERE database = '{prod_db}' ORDER BY name",
+            database="system",
+            readonly=True,
+        )["data"]
+        mart = _exec(
+            f"SELECT customer_id, total_amount FROM `{prod_db}`.`mart_revenue` ORDER BY customer_id",
+            readonly=True,
+        )["data"]
+        orders_cnt = _exec(
+            f"SELECT count() AS cnt FROM `{prod_db}`.`raw_orders`", readonly=True
+        )["data"]
+        return {"tables": tbls, "mart": mart, "orders_cnt": orders_cnt}
+
+    before = _prod_snapshot()
+
+    # 1. Pre-execution cost guard rejects over-budget SELECT (rows and bytes) with zero execution.
+    for label, guard, match in (
+        ("rows", ClickHouseCostGuard(max_rows=500), "estimated rows"),
+        ("bytes", ClickHouseCostGuard(max_bytes=1), "estimated bytes"),
+    ):
+        probe_tag = f"cost_guard_{label}_{uuid4().hex}"
+        guarded_adapter = ClickHouseAdapter(_LIVE_URL, cost_guard=guard)
+        with pytest.raises(ClickHouseCostGuardError, match=match):
+            guarded_adapter.execute_readonly(
+                f"SELECT /* {probe_tag} */ count() FROM `{prod_db}`.`raw_orders`"
+            )
+        _exec("SYSTEM FLUSH LOGS", database="system")
+        qlog = _exec(
+            "SELECT "
+            "countIf(NOT startsWith(trimLeft(query), 'EXPLAIN ')) AS executed_cnt, "
+            "countIf(startsWith(trimLeft(query), 'EXPLAIN ')) AS explain_cnt "
+            "FROM system.query_log "
+            f"WHERE type = 'QueryFinish' AND query LIKE '%{probe_tag}%'",
+            database="system",
+            readonly=True,
+        )["data"]
+        assert int(qlog[0]["executed_cnt"]) == 0, f"Over-budget {label} query executed! {qlog}"
+        assert int(qlog[0]["explain_cnt"]) >= 1, f"Missing EXPLAIN ESTIMATE audit row! {qlog}"
+
+    # 2. Full ClickHouseShadowBackend prepare -> dbt build/test -> diff -> teardown.
+    backend = ClickHouseShadowBackend(project, url=_LIVE_URL)
+    run_id = f"ch_e2e_{uuid4().hex[:8]}"
+    ctx = None
+    total_start = time.monotonic()
+    try:
+        ctx = backend.prepare_shadow(run_id, repo, runs_dir)
+        assert ctx.shadow_schema is not None
+        exec_result = backend.execute_subset(
+            ctx,
+            changed_files=["models/staging/stg_orders.sql", "models/marts/mart_revenue.sql"],
+            affected=AffectedSubgraph(
+                changed_paths=["models/staging/stg_orders.sql", "models/marts/mart_revenue.sql"],
+                spark_jobs=[],
+                dbt_models=["stg_orders", "mart_revenue"],
+                affected_assets=["stg_orders", "mart_revenue"],
+            ),
+        )
+        assert exec_result.passed, (
+            f"dbt shadow failed: {exec_result.failure_reasons}\n"
+            f"stdout={exec_result.dbt_stdout}\nstderr={exec_result.dbt_stderr}"
+        )
+        diffs = backend.diff_against_prod(ctx)
+        mart_diffs = [d for d in diffs if d.table_name == "mart_revenue"]
+        assert len(mart_diffs) == 1
+        assert mart_diffs[0].changed_keys == ["1", "2"]
+        assert mart_diffs[0].added_keys == []
+        assert mart_diffs[0].removed_keys == []
+        assert not mart_diffs[0].is_identical
+    finally:
+        teardown_start = time.monotonic()
+        if ctx is not None:
+            shadow_db_name = ctx.shadow_schema
+            backend.teardown(ctx)
+            teardown_elapsed = time.monotonic() - teardown_start
+        else:
+            shadow_db_name = None
+            teardown_elapsed = 0.0
+        total_elapsed = time.monotonic() - total_start
+
+    print(
+        f"ClickHouse live E2E timings: total={total_elapsed:.3f}s "
+        f"(limit<180s), teardown={teardown_elapsed:.3f}s (limit<30s)"
+    )
+    assert total_elapsed < 180.0
+    assert teardown_elapsed < 30.0
+    if shadow_db_name is not None:
+        dbs = _exec(
+            f"SELECT name FROM system.databases WHERE name = '{shadow_db_name}'",
+            database="system",
+            readonly=True,
+        )["data"]
+        assert dbs == [], f"Shadow database still exists after teardown: {dbs}"
+    assert _prod_snapshot() == before
+    _exec(f"DROP TABLE IF EXISTS `{prod_db}`.`raw_orders` SYNC")
+    _exec(f"DROP TABLE IF EXISTS `{prod_db}`.`mart_revenue` SYNC")

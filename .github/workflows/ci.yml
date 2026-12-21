@@ -265,3 +265,43 @@ jobs:
             ${{ runner.temp }}/kind-kubernetes-spark-evidence.json
             ${{ runner.temp }}/dataops-kind-kubernetes-spark
           if-no-files-found: ignore
+
+  clickhouse-shadow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8
+        ports:
+          - 8123:8123
+        env:
+          CLICKHOUSE_DB: prod_shop
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ch-ci-password
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        options: >-
+          --health-cmd="clickhouse-client --password ch-ci-password --query 'SELECT 1'"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies with clickhouse extra
+        run: uv sync --locked --python 3.12 --extra clickhouse
+
+      - name: Run ClickHouse shadow contract and container live E2E
+        env:
+          DATAOPS_CLICKHOUSE_URL: http://default:ch-ci-password@127.0.0.1:8123/prod_shop
+        run: uv run --no-sync pytest tests/test_clickhouse_shadow_backend.py -v -rs -s
