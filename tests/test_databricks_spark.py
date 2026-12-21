@@ -3,17 +3,19 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter, deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
 from src.adapters.databricks_spark import DatabricksJobsClient, DatabricksSparkBackend
 from src.adapters.remote_spark import (
     RemoteSparkBackend,
+    RemoteSparkJobHandle,
     RemoteSparkJobRequest,
     RemoteSparkJobState,
     RemoteSparkTransportError,
@@ -395,3 +397,541 @@ def test_500_fake_rest_calls_under_five_seconds(jobs: FakeJobs) -> None:
     assert len(jobs.calls) == 501
     assert elapsed < 5, f"500 successful loopback REST polls took {elapsed:.3f} s"
     backend.teardown(handle)
+
+
+@contextmanager
+def _custom_server(
+    handler: Callable[[str, str, dict, BaseHTTPRequestHandler], None],
+) -> Iterator[str]:
+    class CustomHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self._dispatch()
+
+        def do_POST(self) -> None:
+            self._dispatch()
+
+        def _dispatch(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length)) if length else {}
+            parsed = urlsplit(self.path)
+            qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+            handler(self.command, parsed.path, body if self.command == "POST" else qs, self)
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), CustomHandler) as server:
+        server.daemon_threads = True
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _send_bytes(
+    req: BaseHTTPRequestHandler,
+    status: int,
+    payload: bytes,
+    *,
+    content_type: str = "application/json",
+    trickle_delay: float = 0.0,
+    truncate_at: int | None = None,
+) -> None:
+    req.send_response(status)
+    req.send_header("Content-Type", content_type)
+    req.send_header("Content-Length", str(len(payload)))
+    req.end_headers()
+    if truncate_at is not None:
+        req.wfile.write(payload[:truncate_at])
+        req.wfile.flush()
+        return
+    if trickle_delay > 0:
+        for i in range(len(payload)):
+            try:
+                req.wfile.write(payload[i : i + 1])
+                req.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            time.sleep(trickle_delay)
+        return
+    req.wfile.write(payload)
+
+
+def test_body_read_honors_request_deadline_and_cancel_timeout() -> None:
+    request = _request()
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id=str(_RUN_ID),
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+        provider="databricks",
+    )
+    cancel_posts: list[str] = []
+    run_body = json.dumps(
+        {
+            "run_id": _RUN_ID,
+            "run_name": request.job_name,
+            "state": {"life_cycle_state": "RUNNING"},
+        },
+        separators=(",", ":"),
+    ).encode()
+
+    def serve(_method: str, path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        if path == f"{_RUNS}cancel":
+            cancel_posts.append(path)
+            _send_bytes(req, 200, b"{}")
+            return
+        _send_bytes(req, 200, run_body, trickle_delay=0.015)
+
+    with _custom_server(serve) as host:
+        client = DatabricksJobsClient(host, _TOKEN, request_timeout=0.5, max_attempts=1)
+        started = time.monotonic()
+        with pytest.raises(RemoteSparkTransportError, match=r"(?i)timed out"):
+            client.request(
+                "GET", f"{_RUNS}get", query={"run_id": _RUN_ID}, deadline=started + 0.2
+            )
+        assert time.monotonic() - started < 0.55
+
+        backend = DatabricksSparkBackend(
+            client, workspace_root=_ROOT, cancel_timeout=0.2, poll_interval=0.01
+        )
+        started = time.monotonic()
+        with pytest.raises(RemoteSparkTransportError, match=r"(?i)timed out"):
+            backend.cancel(handle)
+        assert time.monotonic() - started < 0.55
+        assert cancel_posts == []
+
+
+def test_missing_run_trickle_body_honors_deadline() -> None:
+    request = _request()
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id=str(_RUN_ID),
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+        provider="databricks",
+    )
+    error_body = json.dumps(
+        {"error_code": "INVALID_PARAMETER_VALUE", "message": f"Run {_RUN_ID} does not exist"}
+    ).encode()
+
+    def serve(_method: str, _path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        _send_bytes(req, 400, error_body, trickle_delay=0.015)
+
+    with _custom_server(serve) as host:
+        client = DatabricksJobsClient(host, _TOKEN, request_timeout=0.5, max_attempts=1)
+        backend = DatabricksSparkBackend(
+            client, workspace_root=_ROOT, cancel_timeout=0.2, poll_interval=0.01
+        )
+        started = time.monotonic()
+        with pytest.raises(RemoteSparkTransportError, match=r"(?i)timed out"):
+            backend.cancel(handle)
+        assert time.monotonic() - started < 0.55
+
+
+def test_interrupted_submit_response_retries_with_same_token() -> None:
+    tokens: list[str] = []
+    full = json.dumps({"run_id": _RUN_ID}).encode()
+
+    def serve(_method: str, path: str, params: dict, req: BaseHTTPRequestHandler) -> None:
+        assert path == f"{_RUNS}submit"
+        tokens.append(params["idempotency_token"])
+        _send_bytes(req, 200, full, truncate_at=6 if len(tokens) == 1 else None)
+
+    with _custom_server(serve) as host:
+        client = DatabricksJobsClient(
+            host, _TOKEN, request_timeout=0.5, max_attempts=3, retry_delay=0
+        )
+        backend = DatabricksSparkBackend(client, workspace_root=_ROOT)
+        handle = backend.submit(_request())
+    assert handle.job_id == str(_RUN_ID)
+    assert len(tokens) == 2
+    assert len(set(tokens)) == 1
+
+
+def test_missing_run_accepts_databricks_400_and_rejects_unconfirmed_404() -> None:
+    request = _request()
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id=str(_RUN_ID),
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+        provider="databricks",
+    )
+    deleted = False
+
+    def serve_400(_method: str, path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        nonlocal deleted
+        if path == f"{_RUNS}delete":
+            deleted = True
+            _send_bytes(req, 200, b"{}")
+            return
+        if deleted:
+            body = {
+                "error_code": "INVALID_PARAMETER_VALUE",
+                "message": f"Run {_RUN_ID} does not exist",
+            }
+            _send_bytes(req, 400, json.dumps(body).encode())
+            return
+        body = {
+            "run_id": _RUN_ID,
+            "run_name": request.job_name,
+            "state": {"life_cycle_state": "TERMINATED", "result_state": "SUCCESS"},
+            "tasks": [],
+        }
+        _send_bytes(req, 200, json.dumps(body).encode())
+
+    with _custom_server(serve_400) as host:
+        client = DatabricksJobsClient(
+            host, _TOKEN, request_timeout=0.5, max_attempts=1, retry_delay=0
+        )
+        backend = DatabricksSparkBackend(client, workspace_root=_ROOT)
+        backend.teardown(handle)
+        backend.teardown(handle)
+        cancelled = backend.cancel(handle)
+        assert cancelled.state is RemoteSparkJobState.CANCELLED
+        assert cancelled.exit_code == 143
+
+    for status, content_type, raw in (
+        (404, "text/html", b"<html><body>Gateway route not found</body></html>"),
+        (404, "application/json", json.dumps({"error_code": "ENDPOINT_NOT_FOUND"}).encode()),
+        (
+            400,
+            "application/json",
+            json.dumps({"error_code": "INVALID_PARAMETER_VALUE", "message": "Invalid run_name"})
+            .encode(),
+        ),
+    ):
+
+        def serve_bad(
+            _method: str,
+            _path: str,
+            _params: dict,
+            req: BaseHTTPRequestHandler,
+            *,
+            _s: int = status,
+            _ct: str = content_type,
+            _raw: bytes = raw,
+        ) -> None:
+            _send_bytes(req, _s, _raw, content_type=_ct)
+
+        with _custom_server(serve_bad) as host:
+            client = DatabricksJobsClient(
+                host, _TOKEN, request_timeout=0.5, max_attempts=1, retry_delay=0
+            )
+            backend = DatabricksSparkBackend(client, workspace_root=_ROOT)
+            with pytest.raises(RemoteSparkTransportError):
+                backend.cancel(handle)
+            with pytest.raises(RemoteSparkTransportError):
+                backend.teardown(handle)
+
+
+@pytest.mark.parametrize("task_entry", [{"task_key": "spark"}, {"task_key": "spark", "run_id": None}])
+def test_cancelled_without_task_run_id_skips_get_output(task_entry: dict) -> None:
+    request = _request()
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id=str(_RUN_ID),
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+        provider="databricks",
+    )
+    cancelled = False
+    output_calls = 0
+
+    def serve(_method: str, path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        nonlocal cancelled, output_calls
+        if path == f"{_RUNS}cancel":
+            cancelled = True
+            _send_bytes(req, 200, b"{}")
+            return
+        if path == f"{_RUNS}get-output":
+            output_calls += 1
+            _send_bytes(req, 200, b"{}")
+            return
+        body = {
+            "run_id": _RUN_ID,
+            "run_name": request.job_name,
+            "state": {
+                "life_cycle_state": "TERMINATED" if cancelled else "QUEUED",
+                "result_state": "CANCELED" if cancelled else None,
+            },
+            "tasks": [task_entry],
+        }
+        _send_bytes(req, 200, json.dumps(body).encode())
+
+    with _custom_server(serve) as host:
+        client = DatabricksJobsClient(
+            host, _TOKEN, request_timeout=0.5, max_attempts=1, retry_delay=0
+        )
+        backend = DatabricksSparkBackend(client, workspace_root=_ROOT, poll_interval=0.01)
+        assert backend.cancel(handle).state is RemoteSparkJobState.CANCELLED
+        assert backend.fetch_logs(handle) == ""
+        assert backend.fetch_metrics(handle) == {}
+        assert output_calls == 0
+
+
+def test_succeeded_without_task_run_id_still_raises() -> None:
+    request = _request()
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id=str(_RUN_ID),
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+        provider="databricks",
+    )
+
+    def serve(_method: str, _path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        body = {
+            "run_id": _RUN_ID,
+            "run_name": request.job_name,
+            "state": {"life_cycle_state": "TERMINATED", "result_state": "SUCCESS"},
+            "tasks": [{"task_key": "spark"}],
+        }
+        _send_bytes(req, 200, json.dumps(body).encode())
+
+    with _custom_server(serve) as host:
+        client = DatabricksJobsClient(host, _TOKEN, request_timeout=0.5, max_attempts=1)
+        backend = DatabricksSparkBackend(client, workspace_root=_ROOT)
+        with pytest.raises(RemoteSparkTransportError, match="run ID"):
+            backend.fetch_logs(handle)
+
+
+def test_null_tasks_and_null_logs_preserve_diagnostics() -> None:
+    request = _request()
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id=str(_RUN_ID),
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+        provider="databricks",
+    )
+    run_state = {
+        "lifecycle": "TERMINATED",
+        "result": "FAILED",
+        "tasks": [{"task_key": "spark", "run_id": _TASK_ID}],
+    }
+
+    def serve(_method: str, path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        if path == f"{_RUNS}get-output":
+            _send_bytes(
+                req,
+                200,
+                json.dumps({"logs": None, "error": "Spark driver crashed before stdout"}).encode(),
+            )
+            return
+        body = {
+            "run_id": _RUN_ID,
+            "run_name": request.job_name,
+            "state": {
+                "life_cycle_state": run_state["lifecycle"],
+                "result_state": run_state["result"],
+            },
+            "tasks": run_state["tasks"],
+        }
+        _send_bytes(req, 200, json.dumps(body).encode())
+
+    with _custom_server(serve) as host:
+        client = DatabricksJobsClient(host, _TOKEN, request_timeout=0.5, max_attempts=1)
+        backend = DatabricksSparkBackend(client, workspace_root=_ROOT)
+        assert "Spark driver crashed before stdout" in backend.fetch_logs(handle)
+        assert backend.fetch_metrics(handle) == {}
+
+        run_state.update({"lifecycle": "INTERNAL_ERROR", "result": None, "tasks": None})
+        backend2 = DatabricksSparkBackend(client, workspace_root=_ROOT)
+        assert backend2.fetch_logs(handle) == ""
+        assert backend2.fetch_metrics(handle) == {}
+
+
+@pytest.mark.parametrize(
+    "raw_metrics",
+    ['{"x": 1e999}', '{"x": -1e999}', f'{{"x": 1e999, "t": "{_TOKEN}"}}'],
+)
+def test_metrics_reject_nonfinite_float_overflow_consistently(
+    jobs: FakeJobs, raw_metrics: str
+) -> None:
+    backend = _backend(jobs)
+    handle = backend.submit(_request())
+    jobs.lifecycle, jobs.result = "TERMINATED", "SUCCESS"
+    jobs.output = {"logs": f"DATAOPS_SPARK_METRICS={raw_metrics}\n"}
+    with pytest.raises(RemoteSparkTransportError, match=r"(?i)metrics"):
+        backend.fetch_metrics(handle)
+    backend.teardown(handle)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_path"),
+    [
+        ("raw_dir", "/Volumes/"),
+        ("raw_dir", "/Volumes/../etc/passwd"),
+        ("raw_dir", "/Volumes/a//b"),
+        ("raw_dir", "/Volumes/foo\nbar"),
+        ("silver_read_dir", "/Workspace/"),
+        ("silver_read_dir", "/Workspace/../Users/other/secret"),
+        ("silver_output_dir", "/Workspace/app?token=leak#frag\n\x00"),
+        ("raw_dir", "s3://bucket/../etc"),
+        ("raw_dir", "s3://user:pass@bucket/path"),
+        ("raw_dir", "s3://bucket/a\nb"),
+        ("raw_dir", "dbfs:/../secret\n"),
+        ("raw_dir", "dbfs://bucket/path"),
+        ("silver_read_dir", "abfss://user:pass@account.dfs.core.windows.net/data"),
+    ],
+)
+def test_unsafe_data_paths_rejected_before_http(
+    jobs: FakeJobs, field_name: str, bad_path: str
+) -> None:
+    backend = _backend(jobs)
+    with pytest.raises(ValueError):
+        backend.submit(_request().model_copy(update={field_name: bad_path}))
+    assert not jobs.calls
+
+
+@pytest.mark.parametrize(
+    "good_path",
+    [
+        "/Volumes/catalog/schema/volume/safe/",
+        "/Workspace/shared/data",
+        "s3://bucket/path",
+        "abfss://container@account.dfs.core.windows.net/data",
+        "dbfs:/mnt/data",
+    ],
+)
+def test_valid_data_paths_accepted(jobs: FakeJobs, good_path: str) -> None:
+    backend = _backend(jobs)
+    handle = backend.submit(_request().model_copy(update={"raw_dir": good_path}))
+    assert handle.job_id == str(_RUN_ID)
+    backend.teardown(handle)
+
+
+def test_submit_rejects_timeout_above_int32_max(jobs: FakeJobs) -> None:
+    backend = _backend(jobs)
+    with pytest.raises(ValueError, match="int32"):
+        backend.submit(_request().model_copy(update={"timeout_seconds": float(2**31)}))
+    assert not jobs.calls
+
+
+def test_redaction_covers_lowercase_percent_encoding_and_json_slash_escape() -> None:
+    token = "dapiAB12/cd+ef=="
+    quoted_upper = quote(token, safe="")
+    quoted_lower = quoted_upper.replace("%2F", "%2f").replace("%2B", "%2b").replace("%3D", "%3d")
+    quoted_mixed = quoted_upper.replace("%2F", "%2f").replace("%3D", "%3d")
+    slash_escaped = token.replace("/", r"\/")
+    variants = (token, quoted_upper, quoted_lower, quoted_mixed, slash_escaped)
+    state = {"run_name": ""}
+
+    def serve(_method: str, path: str, params: dict, req: BaseHTTPRequestHandler) -> None:
+        if path == f"{_RUNS}submit":
+            state["run_name"] = params["run_name"]
+            _send_bytes(req, 200, json.dumps({"run_id": _RUN_ID}).encode())
+        elif path == f"{_RUNS}get":
+            body = {
+                "run_id": _RUN_ID,
+                "run_name": state["run_name"],
+                "state": {
+                    "life_cycle_state": "TERMINATED",
+                    "result_state": "SUCCESS",
+                    "state_message": " ".join(variants),
+                },
+                "tasks": [{"task_key": "spark", "run_id": _TASK_ID}],
+            }
+            _send_bytes(req, 200, json.dumps(body).encode())
+        elif path == f"{_RUNS}get-output":
+            metrics_obj = {f"k{i}": v for i, v in enumerate(variants)}
+            logs = "\n".join(variants) + "\nDATAOPS_SPARK_METRICS=" + json.dumps(metrics_obj)
+            _send_bytes(req, 200, json.dumps({"logs": logs}).encode())
+        else:
+            _send_bytes(req, 200, b"{}")
+
+    with _custom_server(serve) as host:
+        tok_client = DatabricksJobsClient(host, token, request_timeout=0.5, max_attempts=1)
+        backend = DatabricksSparkBackend(tok_client, workspace_root=_ROOT)
+        handle = backend.submit(_request())
+        poll_json = backend.poll(handle).model_dump_json()
+        logs = backend.fetch_logs(handle)
+        metrics_json = json.dumps(backend.fetch_metrics(handle))
+        metrics_raw = backend.fetch_metrics_raw(handle)
+        for secret_form in variants:
+            assert secret_form not in poll_json
+            assert secret_form not in logs
+            assert secret_form not in metrics_json
+            assert secret_form not in metrics_raw
+
+
+@pytest.mark.parametrize(
+    ("commit_before_503", "conflict_status", "conflict_body", "expected_imports"),
+    [
+        (True, 400, {"error_code": "RESOURCE_ALREADY_EXISTS"}, 1),
+        (True, 409, {"error_code": "ALREADY_EXISTS"}, 1),
+        (False, 400, {"error_code": "RESOURCE_ALREADY_EXISTS"}, 2),
+    ],
+)
+def test_live_smoke_reconciles_ambiguous_workspace_import_503(
+    monkeypatch: pytest.MonkeyPatch,
+    commit_before_503: bool,
+    conflict_status: int,
+    conflict_body: dict,
+    expected_imports: int,
+) -> None:
+    import tests.test_databricks_spark_live as live
+
+    stage: set[str] = set()
+    imports = 0
+    run_name = ""
+
+    def serve(_method: str, path: str, params: dict, req: BaseHTTPRequestHandler) -> None:
+        nonlocal imports, run_name
+        if path == "/api/2.0/workspace/import":
+            imports += 1
+            target = params["path"]
+            if target in stage and not params["overwrite"]:
+                _send_bytes(req, conflict_status, json.dumps(conflict_body).encode())
+                return
+            if imports == 1:
+                if commit_before_503:
+                    stage.add(target)
+                _send_bytes(req, 503, json.dumps({"message": "gateway unavailable"}).encode())
+                return
+            stage.add(target)
+            _send_bytes(req, 200, b"{}")
+            return
+        if path == "/api/2.0/workspace/get-status":
+            if params["path"] in stage:
+                _send_bytes(req, 200, json.dumps({"object_type": "FILE"}).encode())
+            else:
+                _send_bytes(
+                    req, 404, json.dumps({"error_code": "RESOURCE_DOES_NOT_EXIST"}).encode()
+                )
+            return
+        if path == "/api/2.0/workspace/delete":
+            stage.discard(params["path"])
+            _send_bytes(req, 200, b"{}")
+            return
+        if path == f"{_RUNS}submit":
+            run_name = params["run_name"]
+            _send_bytes(req, 200, json.dumps({"run_id": _RUN_ID}).encode())
+            return
+        if path == f"{_RUNS}get":
+            body = {
+                "run_id": _RUN_ID,
+                "run_name": run_name,
+                "state": {"life_cycle_state": "TERMINATED", "result_state": "SUCCESS"},
+                "tasks": [{"task_key": "spark", "run_id": _TASK_ID}],
+            }
+            _send_bytes(req, 200, json.dumps(body).encode())
+            return
+        if path == f"{_RUNS}get-output":
+            logs = 'dataops smoke query completed\nDATAOPS_SPARK_METRICS={"rows": 8, "total": 28}\n'
+            _send_bytes(req, 200, json.dumps({"logs": logs}).encode())
+            return
+        _send_bytes(req, 200, b"{}")
+
+    with _custom_server(serve) as host:
+        monkeypatch.setenv("DATABRICKS_HOST", host)
+        monkeypatch.setenv("DATABRICKS_TOKEN", _TOKEN)
+        result = live._run_smoke()
+    assert result == {"rows": 8, "total": 28}
+    assert imports == expected_imports
+    assert not stage
