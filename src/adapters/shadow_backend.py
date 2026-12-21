@@ -49,6 +49,7 @@ from src.adapters.base import (
     LineageAdapterBase,
     LineageNode,
 )
+from src.adapters.clickhouse_adapter import ClickHouseShadowBackend
 from src.adapters.duckdb_adapter import DuckDBAdapter, compare_duckdb_relations
 from src.adapters.postgres_adapter import PostgresShadowBackend
 from src.adapters.spark_adapter import SparkJobRunner
@@ -1461,6 +1462,12 @@ def create_shadow_backend(
                 lineage_adapter=lineage_adapter,
                 dbt_executor=dbt_executor,  # type: ignore[arg-type]
             )
+        if key == "clickhouse":
+            return ClickHouseShadowBackend(
+                project,
+                lineage_adapter=lineage_adapter,
+                dbt_executor=dbt_executor,  # type: ignore[arg-type]
+            )
         raise NotImplementedError(
             f"Shadow backend {requested!r} is not implemented or registered."
         )
@@ -1481,6 +1488,12 @@ def create_shadow_backend(
             )
         if dialect == "postgres":
             return PostgresShadowBackend(
+                project,
+                lineage_adapter=lineage_adapter,
+                dbt_executor=dbt_executor,  # type: ignore[arg-type]
+            )
+        if dialect == "clickhouse":
+            return ClickHouseShadowBackend(
                 project,
                 lineage_adapter=lineage_adapter,
                 dbt_executor=dbt_executor,  # type: ignore[arg-type]
@@ -1520,6 +1533,7 @@ def create_shadow_backend(
 
 __all__ = [
     "SHADOW_BACKEND_REGISTRY",
+    "ClickHouseShadowBackend",
     "CompositeShadowBackend",
     "DbtExecutor",
     "DuckDBShadowBackend",

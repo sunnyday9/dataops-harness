@@ -163,10 +163,12 @@ class ManifestShadowConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    backend: Literal["duckdb", "postgres", "spark", "none"] | None = None
+    backend: Literal["duckdb", "postgres", "clickhouse", "spark", "none"] | None = None
     connection_env: str | None = None
     duckdb_path: str | None = None
     schema_prefix: str = "shadow_"
+    max_scan_rows: int | None = Field(default=None, gt=0)
+    max_scan_bytes: int | None = Field(default=None, gt=0)
 
 
 class ManifestGovernanceOverrides(BaseModel):
