@@ -20,8 +20,9 @@ from src.adapters.remote_spark import RemoteSparkJobRequest, RemoteSparkJobState
 _CREDENTIALS = ("DATABRICKS_HOST", "DATABRICKS_TOKEN")
 _EXPECTED = {"rows": 8, "total": 28}
 _AMBIGUOUS_IMPORT = re.compile(
-    r"(?:HTTP (?:429|500|502|503|504)\.|timed out\.|HTTP transport\.)$"
+    r"(?:HTTP (?:429|500|502|503|504)\.|timed out\.|HTTP transport\.|invalid JSON\.|JSON must be an object\.)$"
 )
+_CONFLICT_IMPORT = re.compile(r"HTTP (?:400|409)\.$")
 _SOURCE = """\
 import json
 from pyspark.sql import SparkSession
@@ -44,13 +45,18 @@ def _stage_smoke_script(client: DatabricksJobsClient, script_path: str, source: 
         "content": base64.b64encode(source.encode()).decode(),
         "overwrite": False,
     }
+    saw_ambiguous = False
     for attempt in range(3):
         try:
             client.request("POST", "/api/2.0/workspace/import", body=body, retry=False)
             break
         except DatabricksJobsError as exc:
-            if not _AMBIGUOUS_IMPORT.search(str(exc)):
+            message = str(exc)
+            ambiguous = bool(_AMBIGUOUS_IMPORT.search(message))
+            retry_conflict = saw_ambiguous and bool(_CONFLICT_IMPORT.search(message))
+            if not (ambiguous or retry_conflict):
                 raise
+            saw_ambiguous = True
             script = client.request(
                 "GET",
                 "/api/2.0/workspace/get-status",
