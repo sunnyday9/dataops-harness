@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -933,4 +934,15 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
     ):
         assert watched_path in formal_md
         assert (REPO_ROOT / watched_path).is_file()
-    assert "**Last Verified Sync Commit**: `dfd8d03`" in formal_md
+    sync_match = re.search(
+        r"\*\*Last Verified Sync Commit\*\*:\s*`([0-9a-f]{7,40})`", formal_md
+    )
+    assert sync_match is not None
+    sync_sha = sync_match.group(1)
+    ancestor = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", "dfd8d03", sync_sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ancestor.returncode == 0, f"Sync commit {sync_sha} must descend from dfd8d03."
