@@ -324,10 +324,11 @@ class ToolRegistry:
 
     def _tool_run_sql_readonly(self, args: dict[str, Any]) -> ToolResult:
         sql = str(args.get("sql") or "")
-        engine = str(args.get("engine") or "duckdb").strip().lower()
-        if engine == "duckdb":
+        raw_engine = args.get("engine")
+        engine = "" if raw_engine is None else str(raw_engine).strip().lower()
+        if not engine or engine == "duckdb":
             adapter = self.storage_adapter
-            if not isinstance(adapter, DuckDBAdapter):
+            if adapter is None or (engine == "duckdb" and not isinstance(adapter, DuckDBAdapter)):
                 return ToolResult(
                     tool_call_id="",
                     name="run_sql_readonly",

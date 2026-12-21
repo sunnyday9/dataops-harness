@@ -1453,9 +1453,36 @@ def test_r2_selected_fixes_red_regression(
             query_fn=lambda *_a, **_k: {"data": [{"v": 1}]},
         ),
     )
+    ch_ok = ch_reg._tool_run_sql_readonly({"sql": "SELECT 1"})
+    assert not ch_ok.is_error, ch_ok.output
+    ch_none_ok = ch_reg._tool_run_sql_readonly({"sql": "SELECT 1", "engine": None})
+    assert not ch_none_ok.is_error, ch_none_ok.output
+    ch_empty_ok = ch_reg._tool_run_sql_readonly({"sql": "SELECT 1", "engine": "  "})
+    assert not ch_empty_ok.is_error, ch_empty_ok.output
     dk_err = ch_reg._tool_run_sql_readonly({"sql": "SELECT 1", "engine": "duckdb"})
     assert dk_err.is_error
     assert "DuckDBAdapter is not configured" in dk_err.output
+    ch_false_err = ch_reg._tool_run_sql_readonly({"sql": "SELECT 1", "engine": False})
+    assert ch_false_err.is_error
+    assert "Unsupported SQL engine" in ch_false_err.output
+
+    from src.adapters.base import SqlQueryResult
+    from src.adapters.postgres_adapter import PostgresAdapter
+
+    pg_adapter = PostgresAdapter("postgresql://postgres@localhost:5432/postgres")
+    monkeypatch.setattr(
+        pg_adapter,
+        "execute_readonly",
+        lambda sql_text: SqlQueryResult(
+            sql=sql_text, columns=["v"], rows=[[1]], row_count=1, duration_ms=0.1
+        ),
+    )
+    pg_reg = ToolRegistry(workspace_dir=repo, storage_adapter=pg_adapter)
+    pg_ok = pg_reg._tool_run_sql_readonly({"sql": "SELECT 1"})
+    assert not pg_ok.is_error, pg_ok.output
+    pg_dk_err = pg_reg._tool_run_sql_readonly({"sql": "SELECT 1", "engine": "duckdb"})
+    assert pg_dk_err.is_error
+    assert "DuckDBAdapter is not configured" in pg_dk_err.output
 
 
 @_SKIP_LIVE_CH
