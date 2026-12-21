@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
@@ -778,6 +779,13 @@ def test_metrics_reject_nonfinite_float_overflow_consistently(
         ("raw_dir", "dbfs:/../secret\n"),
         ("raw_dir", "dbfs://bucket/path"),
         ("silver_read_dir", "abfss://user:pass@account.dfs.core.windows.net/data"),
+        ("raw_dir", "s3://../etc/passwd"),
+        ("raw_dir", "s3://./etc/passwd"),
+        ("raw_dir", "s3://bucket:badport/path"),
+        ("raw_dir", "s3://bucket:99999/path"),
+        ("silver_read_dir", "abfss://@account.dfs.core.windows.net/data"),
+        ("silver_read_dir", "abfss://container@account.dfs.core.windows.net@evil.example/data"),
+        ("silver_read_dir", "abfss://container@../data"),
     ],
 )
 def test_unsafe_data_paths_rejected_before_http(
@@ -797,6 +805,10 @@ def test_unsafe_data_paths_rejected_before_http(
         "s3://bucket/path",
         "abfss://container@account.dfs.core.windows.net/data",
         "dbfs:/mnt/data",
+        "s3://bucket/events/date=2026-12-21T12:00:00Z/part.parquet",
+        "/Volumes/catalog/schema/vol/etl:raw",
+        "abfss://container@account.dfs.core.windows.net/events/date=2026-12-21T12:00:00Z/data",
+        "dbfs:/mnt/ts=2026-12-21T12:00:00Z/part.parquet",
     ],
 )
 def test_valid_data_paths_accepted(jobs: FakeJobs, good_path: str) -> None:
@@ -818,8 +830,22 @@ def test_redaction_covers_lowercase_percent_encoding_and_json_slash_escape() -> 
     quoted_upper = quote(token, safe="")
     quoted_lower = quoted_upper.replace("%2F", "%2f").replace("%2B", "%2b").replace("%3D", "%3d")
     quoted_mixed = quoted_upper.replace("%2F", "%2f").replace("%3D", "%3d")
+    quote_default = quote(token)
+    quote_safe_plus_eq = quote(token, safe="+=")
     slash_escaped = token.replace("/", r"\/")
-    variants = (token, quoted_upper, quoted_lower, quoted_mixed, slash_escaped)
+    mixed_slash_lower = r"dapiAB12\/cd%2bef%3d%3d"
+    unicode_slash = token.replace("/", r"\u002f")
+    variants = (
+        token,
+        quoted_upper,
+        quoted_lower,
+        quoted_mixed,
+        quote_default,
+        quote_safe_plus_eq,
+        slash_escaped,
+        mixed_slash_lower,
+        unicode_slash,
+    )
     state = {"run_name": ""}
 
     def serve(_method: str, path: str, params: dict, req: BaseHTTPRequestHandler) -> None:
@@ -935,3 +961,163 @@ def test_live_smoke_reconciles_ambiguous_workspace_import_503(
     assert result == {"rows": 8, "total": 28}
     assert imports == expected_imports
     assert not stage
+
+
+def test_is_missing_checks_run_id_and_endpoint_and_retries_truncated_404() -> None:
+    request = _request()
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id=str(_RUN_ID),
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+        provider="databricks",
+    )
+
+    def serve_wrong_run(_method: str, _path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        raw = json.dumps(
+            {"error_code": "INVALID_PARAMETER_VALUE", "message": "Run 999999 does not exist."}
+        ).encode()
+        _send_bytes(req, 400, raw)
+
+    with _custom_server(serve_wrong_run) as host:
+        client = DatabricksJobsClient(host, _TOKEN, request_timeout=0.5, max_attempts=1)
+        backend = DatabricksSparkBackend(client, workspace_root=_ROOT)
+        with pytest.raises(RemoteSparkTransportError, match="HTTP 400"):
+            backend.cancel(handle)
+        with pytest.raises(RemoteSparkTransportError, match="HTTP 400"):
+            backend.teardown(handle)
+        with pytest.raises(RemoteSparkTransportError, match="HTTP 400"):
+            client.request(
+                "GET",
+                "/api/2.0/workspace/get-status",
+                query={"path": "/Shared/a.py"},
+                allow_missing=True,
+            )
+
+    attempts = 0
+
+    def serve_truncated_404(
+        _method: str, _path: str, _params: dict, req: BaseHTTPRequestHandler
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        raw = json.dumps({"error_code": "RESOURCE_DOES_NOT_EXIST"}).encode()
+        _send_bytes(req, 404, raw, truncate_at=10 if attempts == 1 else None)
+
+    with _custom_server(serve_truncated_404) as host:
+        client = DatabricksJobsClient(
+            host, _TOKEN, request_timeout=0.5, max_attempts=3, retry_delay=0
+        )
+        backend = DatabricksSparkBackend(client, workspace_root=_ROOT)
+        backend.teardown(handle)
+    assert attempts == 2
+
+
+@pytest.mark.parametrize("mode", ["header", "chunk_size_line"])
+def test_deadline_bounds_trickled_headers_and_chunk_framing(mode: str) -> None:
+    request = _request()
+    handle = RemoteSparkJobHandle(
+        job_name=request.job_name,
+        job_id=str(_RUN_ID),
+        run_id=request.run_id,
+        payload_hash=request.payload_hash,
+        provider="databricks",
+    )
+    cancel_posts: list[str] = []
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    port = listener.getsockname()[1]
+
+    def serve_raw() -> None:
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    part = conn.recv(4096)
+                    if not part:
+                        return
+                    data += part
+                if data.startswith(b"POST "):
+                    cancel_posts.append("cancel")
+                    return
+                if mode == "header":
+                    conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                    for i in range(12):
+                        conn.sendall(f"X-Slow-{i}: pad\r\n".encode())
+                        time.sleep(0.06)
+                    conn.sendall(b"Content-Length: 2\r\n\r\n{}")
+                else:
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    )
+                    for byte in b"2;padding=" + b"x" * 30 + b"\r\n{}\r\n0\r\n\r\n":
+                        conn.sendall(bytes([byte]))
+                        time.sleep(0.02)
+        except OSError:
+            pass
+        finally:
+            listener.close()
+
+    worker = Thread(target=serve_raw, daemon=True)
+    worker.start()
+    client = DatabricksJobsClient(
+        f"http://127.0.0.1:{port}", _TOKEN, request_timeout=2.0, max_attempts=1
+    )
+    backend = DatabricksSparkBackend(
+        client, workspace_root=_ROOT, cancel_timeout=0.25, poll_interval=0.01
+    )
+    started = time.monotonic()
+    with pytest.raises(RemoteSparkTransportError, match=r"(?i)timed out"):
+        backend.cancel(handle)
+    elapsed = time.monotonic() - started
+    worker.join(timeout=2)
+    assert elapsed < 0.55
+    assert cancel_posts == []
+
+
+def test_stage_smoke_script_reconciles_invalid_json_and_retry_conflict() -> None:
+    from tests.test_databricks_spark_live import _stage_smoke_script
+
+    calls: list[str] = []
+    state = {"imports": 0, "get_status": 0}
+
+    def serve_conflict(_method: str, path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        if path == "/api/2.0/workspace/import":
+            state["imports"] += 1
+            if state["imports"] == 1:
+                calls.append("import:503")
+                _send_bytes(req, 503, json.dumps({"message": "gateway unavailable"}).encode())
+            else:
+                calls.append("import:409")
+                _send_bytes(req, 409, json.dumps({"error_code": "ALREADY_EXISTS"}).encode())
+            return
+        state["get_status"] += 1
+        if state["get_status"] == 1:
+            calls.append("get-status:404")
+            _send_bytes(req, 404, json.dumps({"error_code": "RESOURCE_DOES_NOT_EXIST"}).encode())
+        else:
+            calls.append("get-status:FILE")
+            _send_bytes(req, 200, json.dumps({"object_type": "FILE"}).encode())
+
+    with _custom_server(serve_conflict) as host:
+        client = DatabricksJobsClient(host, _TOKEN, request_timeout=0.5, max_attempts=1)
+        _stage_smoke_script(client, "/Shared/smoke_conflict.py", "print(1)\n")
+    assert calls == ["import:503", "get-status:404", "import:409", "get-status:FILE"]
+
+    json_calls: list[str] = []
+
+    def serve_bad_json(_method: str, path: str, _params: dict, req: BaseHTTPRequestHandler) -> None:
+        if path == "/api/2.0/workspace/import":
+            json_calls.append("import:bad-json")
+            _send_bytes(req, 200, b"not-json")
+            return
+        json_calls.append("get-status:FILE")
+        _send_bytes(req, 200, json.dumps({"object_type": "FILE"}).encode())
+
+    with _custom_server(serve_bad_json) as host:
+        client = DatabricksJobsClient(host, _TOKEN, request_timeout=0.5, max_attempts=1)
+        _stage_smoke_script(client, "/Shared/smoke_bad_json.py", "print(1)\n")
+    assert json_calls == ["import:bad-json", "get-status:FILE"]
