@@ -12,6 +12,7 @@ import psycopg
 
 from src.adapters.base import LakehousePaths, LineageAdapterBase, StorageAdapter
 from src.adapters.clickhouse_adapter import ClickHouseAdapter
+from src.adapters.duckdb_adapter import DuckDBAdapter
 from src.adapters.model_adapter import ToolDefinition
 from src.adapters.postgres_adapter import PostgresAdapter
 from src.adapters.spark_adapter import discover_java_home
@@ -326,7 +327,7 @@ class ToolRegistry:
         engine = str(args.get("engine") or "duckdb").strip().lower()
         if engine == "duckdb":
             adapter = self.storage_adapter
-            if adapter is None:
+            if not isinstance(adapter, DuckDBAdapter):
                 return ToolResult(
                     tool_call_id="",
                     name="run_sql_readonly",

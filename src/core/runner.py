@@ -651,7 +651,9 @@ def assemble_run_runtime(
         sql_guard_dialect = "postgres"
     else:
         storage_adapter = DuckDBAdapter(paths)
-        sql_guard_dialect = None
+        sql_guard_dialect = (
+            "duckdb" if project.manifest.shadow.backend == "duckdb" else None
+        )
 
     worktree_dir: Path | None = None
     stop_hooks: list[StopHook] = []
