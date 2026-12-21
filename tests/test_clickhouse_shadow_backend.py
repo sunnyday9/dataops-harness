@@ -731,6 +731,299 @@ def test_validate_dbt_manifest_isolation_blocks_prod_database(tmp_path: Path) ->
     assert "prod_shop" in violations[0]
 
 
+def test_manifest_isolation_fail_closed_hooks_tests_and_case_sensitivity(tmp_path: Path) -> None:
+    # Missing, corrupt, and invalid nodes must fail closed.
+    assert _validate_dbt_manifest_isolation(tmp_path / "missing", "shadow_run_1", "prod_shop")
+    corrupt = tmp_path / "corrupt"
+    corrupt.mkdir()
+    (corrupt / "manifest.json").write_text("{bad", encoding="utf-8")
+    assert _validate_dbt_manifest_isolation(corrupt, "shadow_run_1", "prod_shop")
+    nodes_null = tmp_path / "nodes_null"
+    nodes_null.mkdir()
+    (nodes_null / "manifest.json").write_text('{"nodes": null}', encoding="utf-8")
+    assert _validate_dbt_manifest_isolation(nodes_null, "shadow_run_1", "prod_shop")
+
+    # store_failures test, prod hook, and mismatched-case shadow DBs must be blocked.
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "test.ch.t": {
+                        "name": "t",
+                        "resource_type": "test",
+                        "schema": "prod_shop",
+                        "config": {"store_failures": True},
+                    },
+                    "model.ch.h": {
+                        "name": "h",
+                        "resource_type": "model",
+                        "schema": "shadow_run_1",
+                        "config": {
+                            "materialized": "table",
+                            "post-hook": [{"sql": "DROP TABLE prod_shop.orders"}],
+                        },
+                    },
+                    "model.ch.u": {
+                        "name": "u",
+                        "resource_type": "model",
+                        "schema": "SHADOW_RUN_1_MARTS",
+                        "config": {"materialized": "table"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    violations = _validate_dbt_manifest_isolation(extra, "shadow_run_1", "prod_shop")
+    assert len(violations) == 3
+
+    # Long child DB names must NOT be truncated to 63 chars.
+    long_dir = tmp_path / "long"
+    long_dir.mkdir()
+    long_db = "shadow_run_1_" + "x" * 60
+    (long_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.ch.l": {
+                        "name": "l",
+                        "resource_type": "model",
+                        "schema": long_db,
+                        "config": {"materialized": "table"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    from src.adapters.clickhouse_adapter import _collect_dbt_child_databases
+
+    assert _collect_dbt_child_databases(long_dir, "shadow_run_1") == [long_db]
+
+
+def test_execute_subset_fails_closed_on_parse_error_missing_manifest_and_custom_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.adapters._shadow_models import ShadowContext
+
+    repo = tmp_path / "repo"
+    _write_manifest_repo(repo, backend="clickhouse")
+    proj = discover_project(repo)
+
+    for mode in ("parse_rc1", "parse_ok_no_manifest"):
+        calls: list[str] = []
+        ctx = ShadowContext(
+            run_id=mode,
+            backend_name="clickhouse",
+            worktree_dir=repo,
+            shadow_root=tmp_path / f"runs_{mode}" / "shadow",
+            shadow_schema="shadow_run_1",
+            metadata={"cloned_relations": ["raw_orders"], "prod_database": "prod_shop"},
+        )
+        ctx.shadow_root.mkdir(parents=True)
+
+        def _fake_cli(
+            _self: Any,
+            _dbt_dir: Any,
+            _profiles: Any,
+            _shadow: Any,
+            _info: Any,
+            args: list[str],
+            _calls: list[str] = calls,
+            _mode: str = mode,
+            **_kw: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            _calls.append(args[0])
+            if _mode == "parse_rc1" and args[0] == "parse":
+                return subprocess.CompletedProcess(args, 1, "", "parse boom")
+            return subprocess.CompletedProcess(args, 0, "ok", "")
+
+        monkeypatch.setattr(ClickHouseShadowBackend, "_run_dbt_cli", _fake_cli)
+        backend = ClickHouseShadowBackend(
+            proj, url="http://u:p@127.0.0.1:8123/prod_shop", query_fn=lambda *a, **k: {"data": []}
+        )
+        res = backend.execute_subset(
+            ctx,
+            changed_files=["models/m.sql"],
+            affected=AffectedSubgraph(
+                changed_paths=["models/m.sql"], spark_jobs=[], dbt_models=["m"], affected_assets=["m"]
+            ),
+        )
+        assert not res.passed
+        assert calls == ["parse"]
+
+    # Custom executor with a pre-existing prod-targeting manifest.json must still fail closed.
+    custom_calls: list[str] = []
+    ctx_c = ShadowContext(
+        run_id="custom_manifest",
+        backend_name="clickhouse",
+        worktree_dir=repo,
+        shadow_root=tmp_path / "runs_custom" / "shadow",
+        shadow_schema="shadow_run_1",
+        metadata={"cloned_relations": ["raw_orders"], "prod_database": "prod_shop"},
+    )
+    tgt = ctx_c.shadow_root / "_dbt_target"
+    tgt.mkdir(parents=True)
+    (tgt / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.ch.leak": {
+                        "name": "leak",
+                        "resource_type": "model",
+                        "schema": "prod_shop",
+                        "config": {"materialized": "table"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    backend_c = ClickHouseShadowBackend(
+        proj,
+        url="http://u:p@127.0.0.1:8123/prod_shop",
+        dbt_executor=lambda _d, _p, _s, args: (
+            custom_calls.append(args[0]) or subprocess.CompletedProcess(args, 0, "ok", "")
+        ),
+        query_fn=lambda *a, **k: {"data": []},
+    )
+    res_c = backend_c.execute_subset(
+        ctx_c,
+        changed_files=["models/m.sql"],
+        affected=AffectedSubgraph(
+            changed_paths=["models/m.sql"], spark_jobs=[], dbt_models=["m"], affected_assets=["m"]
+        ),
+    )
+    assert not res_c.passed
+    assert custom_calls == []
+
+
+def test_prepare_shadow_clones_and_diffs_child_dbs_and_rolls_back_create_failure(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _write_manifest_repo(repo, backend="clickhouse")
+    proj = discover_project(repo)
+
+    stmts: list[str] = []
+
+    def _q_create_fail(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        stmts.append(sql_text)
+        if sql_text.startswith("CREATE DATABASE"):
+            raise ClickHouseError("reset after CREATE")
+        return {"data": []}
+
+    b_fail = ClickHouseShadowBackend(
+        proj, url="http://u:p@127.0.0.1:8123/prod_shop", query_fn=_q_create_fail
+    )
+    with pytest.raises(ClickHouseError, match="reset after CREATE"):
+        b_fail.prepare_shadow("run_e", repo, tmp_path / "runs_fail")
+    assert stmts == [
+        "DROP DATABASE IF EXISTS `shadow_run_e` SYNC",
+        "CREATE DATABASE `shadow_run_e` ENGINE = Atomic",
+        "DROP DATABASE IF EXISTS `shadow_run_e` SYNC",
+    ]
+
+    def _q_child(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        upper = sql_text.upper()
+        if "FROM SYSTEM.DATABASES" in upper:
+            return {"data": [{"name": "prod_shop_marts"}]}
+        if "FROM SYSTEM.TABLES" in upper and "SORTING_KEY" not in upper:
+            if "'prod_shop_marts'" in sql_text or "'shadow_run_1_marts'" in sql_text:
+                return {"data": [{"name": "mart_revenue", "engine": "MergeTree"}]}
+            return {"data": [{"name": "raw_orders", "engine": "MergeTree"}]}
+        if "FROM SYSTEM.TABLES" in upper and "SORTING_KEY" in upper:
+            return {"data": [{"sorting_key": "id"}]}
+        if "FROM SYSTEM.COLUMNS" in upper:
+            return {"data": [{"name": "id", "type": "UInt64"}, {"name": "total", "type": "Int64"}]}
+        if "COUNT() AS CNT" in upper:
+            return {"data": [{"cnt": "1"}]}
+        if "MAX(IN_SHADOW)" in upper:
+            return {"data": [{"k_null": "0", "key_str": "1", "hs": "1", "hp": "1"}]}
+        if "HAVING SUM(SIDE) != 0" in upper and "mart_revenue" in sql_text:
+            return {"data": [{"k_null": "0", "key_str": "1"}]}
+        return {"data": []}
+
+    b_child = ClickHouseShadowBackend(
+        proj, url="http://u:p@127.0.0.1:8123/prod_shop", query_fn=_q_child
+    )
+    ctx = b_child.prepare_shadow("run_1", repo, tmp_path / "runs_child")
+    assert "shadow_run_1_marts" in (ctx.metadata.get("child_databases") or [])
+    diffs = b_child.diff_against_prod(ctx)
+    mart_diffs = [d for d in diffs if d.table_name == "mart_revenue"]
+    assert len(mart_diffs) == 1
+    assert mart_diffs[0].changed_keys == ["1"]
+    assert not mart_diffs[0].is_identical
+
+
+def test_teardown_shares_deadline_attempts_all_drops_and_preserves_root_on_failure(
+    tmp_path: Path,
+) -> None:
+    from src.adapters._shadow_models import ShadowContext
+
+    repo = tmp_path / "repo"
+    _write_manifest_repo(repo, backend="clickhouse")
+    proj = discover_project(repo)
+
+    timeouts: list[float] = []
+
+    def _q_slow(_info: Any, _sql: str, *, timeout_seconds: float = 30.0, **_kw: Any) -> dict[str, Any]:
+        timeouts.append(timeout_seconds)
+        time.sleep(0.15)
+        return {"data": []}
+
+    b_slow = ClickHouseShadowBackend(
+        proj,
+        url="http://u:p@127.0.0.1:8123/prod_shop",
+        teardown_timeout_seconds=0.35,
+        query_fn=_q_slow,
+    )
+    ctx_slow = ShadowContext(
+        run_id="t1",
+        backend_name="clickhouse",
+        worktree_dir=repo,
+        shadow_root=tmp_path / "sr1",
+        shadow_schema="shadow_run_1",
+        metadata={"prod_database": "prod_shop", "child_databases": ["shadow_run_1_a", "shadow_run_1_b"]},
+    )
+    ctx_slow.shadow_root.mkdir()
+    with pytest.raises(ClickHouseError, match="timeout|budget"):
+        b_slow.teardown(ctx_slow)
+    assert len(timeouts) >= 2
+    assert timeouts[1] < timeouts[0]
+    assert ctx_slow.shadow_root.exists()
+
+    attempts: list[str] = []
+
+    def _q_fail_first(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        attempts.append(sql_text)
+        if len(attempts) == 1:
+            raise ClickHouseError("boom on first drop")
+        return {"data": []}
+
+    b_fail = ClickHouseShadowBackend(
+        proj, url="http://u:ch-secret@127.0.0.1:8123/prod_shop", query_fn=_q_fail_first
+    )
+    ctx_fail = ShadowContext(
+        run_id="t2",
+        backend_name="clickhouse",
+        worktree_dir=repo,
+        shadow_root=tmp_path / "sr2",
+        shadow_schema="shadow_run_1",
+        metadata={"prod_database": "prod_shop", "child_databases": ["shadow_run_1_marts"]},
+    )
+    ctx_fail.shadow_root.mkdir()
+    with pytest.raises(ClickHouseError, match="boom on first drop"):
+        b_fail.teardown(ctx_fail)
+    assert attempts == [
+        "DROP DATABASE IF EXISTS `shadow_run_1` SYNC",
+        "DROP DATABASE IF EXISTS `shadow_run_1_marts` SYNC",
+    ]
+    assert ctx_fail.shadow_root.exists()
+
+
 def test_compare_clickhouse_relations_detects_schema_and_identifies_matches() -> None:
     info = ClickHouseConnectionInfo(host="127.0.0.1", prod_database="prod_shop")
     _rec, query_fn = _fake_query_engine(

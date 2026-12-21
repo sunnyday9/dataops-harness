@@ -46,8 +46,11 @@ ClickHouseQueryFn = Callable[..., dict[str, Any]]
 
 _CH_IDENT_SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
 _CH_SHADOW_BASE_MAX_LEN = 48
-_CH_MAX_IDENT_LEN = 63
 _CH_PROTECTED_DBS = frozenset({"default", "system", "information_schema"})
+_HOOK_MUTATION_RE = re.compile(
+    r"\b(?:DROP|TRUNCATE|DELETE|ALTER|INSERT|CREATE|RENAME|OPTIMIZE|EXCHANGE)\b",
+    re.IGNORECASE,
+)
 _CH_RESPONSE_LIMIT = 32 * 1024 * 1024
 _CH_READ_CHUNK_BYTES = 16 * 1024
 _SELECT_PREFIX_RE = re.compile(r"^(?:SELECT|WITH|FROM)\b", re.IGNORECASE)
@@ -1179,12 +1182,39 @@ def _collect_dbt_child_databases(target_dir: Path, shadow_db: str) -> list[str]:
         if not isinstance(node, dict):
             continue
         raw_schema = str(node.get("schema") or "").strip()
-        if raw_schema.startswith(prefix):
-            db_name = raw_schema[:_CH_MAX_IDENT_LEN]
-            if db_name not in seen:
-                seen.add(db_name)
-                found.append(db_name)
+        if raw_schema.startswith(prefix) and raw_schema not in seen:
+            seen.add(raw_schema)
+            found.append(raw_schema)
     return found
+
+
+def _extract_hook_sqls(cfg: dict[str, Any]) -> list[str]:
+    sqls: list[str] = []
+    for key in ("pre-hook", "pre_hook", "post-hook", "post_hook"):
+        raw_hooks = cfg.get(key)
+        if not raw_hooks:
+            continue
+        items = raw_hooks if isinstance(raw_hooks, list) else [raw_hooks]
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                sqls.append(item)
+            elif isinstance(item, dict):
+                hook_sql = item.get("sql")
+                if isinstance(hook_sql, str) and hook_sql.strip():
+                    sqls.append(hook_sql)
+    return sqls
+
+
+def _hook_targets_protected_or_prod(hook_sql: str, prod_db: str) -> str | None:
+    if not _HOOK_MUTATION_RE.search(hook_sql):
+        return None
+    for candidate in sorted({prod_db, *_CH_PROTECTED_DBS}):
+        if not candidate:
+            continue
+        escaped = re.escape(candidate)
+        if re.search(rf"(?:`{escaped}`|\b{escaped})\s*\.", hook_sql, re.IGNORECASE):
+            return candidate
+    return None
 
 
 def _validate_dbt_manifest_isolation(
@@ -1194,38 +1224,60 @@ def _validate_dbt_manifest_isolation(
 ) -> list[str]:
     manifest_path = target_dir / "manifest.json"
     if not manifest_path.is_file():
-        return []
+        return [
+            (
+                "Shadow isolation violation: dbt manifest.json is missing; "
+                "refusing to run dbt without isolation verification."
+            )
+        ]
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
+    except (OSError, json.JSONDecodeError) as exc:
+        return [
+            f"Shadow isolation violation: dbt manifest.json is unreadable or invalid JSON ({exc})."
+        ]
     nodes = payload.get("nodes") if isinstance(payload, dict) else None
     if not isinstance(nodes, dict):
-        return []
-    shadow_lower = shadow_db.lower()
-    shadow_prefix = f"{shadow_lower}_"
+        return [
+            "Shadow isolation violation: dbt manifest.json is missing a valid 'nodes' object."
+        ]
+    shadow_prefix = f"{shadow_db}_"
     violations: list[str] = []
     for node_id, node in sorted(nodes.items()):
         if not isinstance(node, dict):
             continue
-        if node.get("resource_type") not in {"model", "seed", "snapshot"}:
+        resource_type = node.get("resource_type")
+        cfg = node.get("config") if isinstance(node.get("config"), dict) else {}
+        if cfg.get("enabled") is False:
             continue
-        cfg = node.get("config")
-        if isinstance(cfg, dict):
-            if cfg.get("enabled") is False:
-                continue
+        label = str(node.get("name") or node_id)
+        if resource_type in {"model", "seed", "snapshot"}:
             if str(cfg.get("materialized") or "").strip().lower() == "ephemeral":
                 continue
-        compiled_db = str(node.get("schema") or "").strip()
-        compiled_lower = compiled_db.lower()
-        inside_shadow = compiled_lower == shadow_lower or compiled_lower.startswith(shadow_prefix)
-        if not inside_shadow or _is_protected_or_prod_database(compiled_db, prod_db):
-            label = str(node.get("name") or node_id)
-            violations.append(
-                f"Shadow isolation violation: dbt {node.get('resource_type')} {label!r} "
-                f"targets non-shadow database {compiled_db!r} "
-                f"(expected {shadow_db!r} or '{shadow_db}_*')."
-            )
+            compiled_db = str(node.get("schema") or "").strip()
+            inside_shadow = compiled_db == shadow_db or compiled_db.startswith(shadow_prefix)
+            if not inside_shadow or _is_protected_or_prod_database(compiled_db, prod_db):
+                violations.append(
+                    f"Shadow isolation violation: dbt {resource_type} {label!r} "
+                    f"targets non-shadow database {compiled_db!r} "
+                    f"(expected {shadow_db!r} or '{shadow_db}_*')."
+                )
+        elif resource_type == "test" and cfg.get("store_failures"):
+            compiled_db = str(node.get("schema") or "").strip()
+            inside_shadow = compiled_db == shadow_db or compiled_db.startswith(shadow_prefix)
+            if not inside_shadow or _is_protected_or_prod_database(compiled_db, prod_db):
+                violations.append(
+                    f"Shadow isolation violation: dbt test {label!r} stores failures in "
+                    f"non-shadow database {compiled_db!r} "
+                    f"(expected {shadow_db!r} or '{shadow_db}_*')."
+                )
+        for hook_sql in _extract_hook_sqls(cfg):
+            hit_db = _hook_targets_protected_or_prod(hook_sql, prod_db)
+            if hit_db is not None:
+                violations.append(
+                    f"Shadow isolation violation: dbt {resource_type} {label!r} hook mutates "
+                    f"protected/production database {hit_db!r}."
+                )
     return violations
 
 
@@ -1413,57 +1465,120 @@ class ClickHouseShadowBackend:
 
         cloned_relations: list[str] = []
         skipped_broken_views: list[str] = []
-        created_db = False
+        child_databases: list[str] = []
+        cloned_schema_pairs: list[list[str]] = []
+        created_dbs: list[str] = []
+        shadow_prefix_clean = (
+            _CH_IDENT_SANITIZE_RE.sub("_", self.schema_prefix.strip().lower()).strip("_")
+            or "shadow"
+        ) + "_"
+
+        def _clone_db_relations(src_db: str, dst_db: str) -> list[str]:
+            cloned: list[str] = []
+            relations = _list_clickhouse_relations(
+                info,
+                self._query_fn,
+                src_db,
+                timeout_seconds=self.execution_timeout_seconds,
+            )
+            for rel_name, engine in relations:
+                src_ref = f"{_quote_ch_ident(src_db)}.{_quote_ch_ident(rel_name)}"
+                dst_ref = f"{_quote_ch_ident(dst_db)}.{_quote_ch_ident(rel_name)}"
+                try:
+                    self._query_fn(
+                        info,
+                        f"CREATE TABLE {dst_ref} ENGINE = MergeTree ORDER BY tuple() "
+                        f"AS SELECT * FROM {src_ref}",
+                        database=dst_db,
+                        timeout_seconds=self.execution_timeout_seconds,
+                    )
+                    cloned.append(rel_name)
+                except ClickHouseError:
+                    if "view" not in engine.lower():
+                        raise
+                    skipped_broken_views.append(rel_name)
+            return cloned
+
         try:
             self._query_fn(
                 info,
                 f"DROP DATABASE IF EXISTS {_quote_ch_ident(shadow_db)} SYNC",
                 timeout_seconds=self.teardown_timeout_seconds,
             )
+            created_dbs.append(shadow_db)
             self._query_fn(
                 info,
                 f"CREATE DATABASE {_quote_ch_ident(shadow_db)} ENGINE = Atomic",
                 timeout_seconds=self.teardown_timeout_seconds,
             )
-            created_db = True
-            relations = _list_clickhouse_relations(
+            cloned_relations = _clone_db_relations(info.prod_database, shadow_db)
+            cloned_schema_pairs.append([info.prod_database, shadow_db])
+
+            prod_child_prefix = f"{info.prod_database}_"
+            dbs_resp = self._query_fn(
                 info,
-                self._query_fn,
-                info.prod_database,
-                timeout_seconds=self.execution_timeout_seconds,
+                "SELECT name FROM system.databases "
+                f"WHERE startsWith(name, {_sql_string_literal(prod_child_prefix)}) "
+                "ORDER BY name",
+                database="system",
+                settings={"readonly": 1, "max_execution_time": 10},
+                timeout_seconds=min(self.execution_timeout_seconds, 15.0),
             )
-            for rel_name, engine in relations:
-                src_ref = f"{_quote_ch_ident(info.prod_database)}.{_quote_ch_ident(rel_name)}"
-                dst_ref = f"{_quote_ch_ident(shadow_db)}.{_quote_ch_ident(rel_name)}"
-                try:
-                    self._query_fn(
-                        info,
-                        f"CREATE TABLE {dst_ref} ENGINE = MergeTree ORDER BY tuple() "
-                        f"AS SELECT * FROM {src_ref}",
-                        database=shadow_db,
-                        timeout_seconds=self.execution_timeout_seconds,
-                    )
-                    cloned_relations.append(rel_name)
-                except ClickHouseError:
-                    if "view" not in engine.lower():
-                        raise
-                    skipped_broken_views.append(rel_name)
+            for row in dbs_resp.get("data") or []:
+                if not isinstance(row, dict) or not row.get("name"):
+                    continue
+                prod_child = str(row["name"])
+                lower_child = prod_child.lower()
+                if (
+                    lower_child in _CH_PROTECTED_DBS
+                    or prod_child == shadow_db
+                    or lower_child.startswith(shadow_prefix_clean)
+                ):
+                    continue
+                suffix = prod_child[len(prod_child_prefix) :]
+                if not suffix:
+                    continue
+                shadow_child = f"{shadow_db}_{suffix}"
+                if (
+                    _is_protected_or_prod_database(shadow_child, info.prod_database)
+                    or shadow_child.lower() == lower_child
+                    or shadow_child in created_dbs
+                ):
+                    continue
+                self._query_fn(
+                    info,
+                    f"DROP DATABASE IF EXISTS {_quote_ch_ident(shadow_child)} SYNC",
+                    timeout_seconds=self.teardown_timeout_seconds,
+                )
+                created_dbs.append(shadow_child)
+                self._query_fn(
+                    info,
+                    f"CREATE DATABASE {_quote_ch_ident(shadow_child)} ENGINE = Atomic",
+                    timeout_seconds=self.teardown_timeout_seconds,
+                )
+                _clone_db_relations(prod_child, shadow_child)
+                cloned_schema_pairs.append([prod_child, shadow_child])
+                child_databases.append(shadow_child)
         except Exception:
-            if created_db and not _is_protected_or_prod_database(shadow_db, info.prod_database):
-                try:
-                    self._query_fn(
-                        info,
-                        f"DROP DATABASE IF EXISTS {_quote_ch_ident(shadow_db)} SYNC",
-                        timeout_seconds=self.teardown_timeout_seconds,
-                    )
-                except ClickHouseError:
-                    pass
+            for db_name in reversed(created_dbs):
+                if not _is_protected_or_prod_database(db_name, info.prod_database):
+                    try:
+                        self._query_fn(
+                            info,
+                            f"DROP DATABASE IF EXISTS {_quote_ch_ident(db_name)} SYNC",
+                            timeout_seconds=self.teardown_timeout_seconds,
+                        )
+                    except ClickHouseError:
+                        pass
             raise
 
         metadata: dict[str, Any] = {
             "cloned_relations": cloned_relations,
+            "cloned_schema_pairs": cloned_schema_pairs,
             **_sanitize_connection_metadata(info),
         }
+        if child_databases:
+            metadata["child_databases"] = child_databases
         if skipped_broken_views:
             metadata["skipped_broken_views"] = skipped_broken_views
         return ShadowContext(
@@ -1547,14 +1662,28 @@ class ClickHouseShadowBackend:
                     log_dir=log_dir,
                     timeout_seconds=self._remaining_timeout(deadline, "dbt parse"),
                 )
-                if parse_proc.returncode == 0:
-                    violations = _validate_dbt_manifest_isolation(target_dir, shadow_db, prod_db)
-                    if violations:
-                        return ShadowExecutionResult(
-                            dbt_stdout=parse_proc.stdout,
-                            dbt_stderr=parse_proc.stderr,
-                            failure_reasons=violations,
-                        )
+                if parse_proc.returncode != 0:
+                    return ShadowExecutionResult(
+                        dbt_stdout=parse_proc.stdout,
+                        dbt_stderr=parse_proc.stderr,
+                        failure_reasons=[
+                            (
+                                f"dbt parse failed (exit {parse_proc.returncode}); "
+                                "refusing to run dbt without manifest isolation verification."
+                            )
+                        ],
+                    )
+                violations = _validate_dbt_manifest_isolation(target_dir, shadow_db, prod_db)
+                if violations:
+                    return ShadowExecutionResult(
+                        dbt_stdout=parse_proc.stdout,
+                        dbt_stderr=parse_proc.stderr,
+                        failure_reasons=violations,
+                    )
+            elif (target_dir / "manifest.json").is_file():
+                violations = _validate_dbt_manifest_isolation(target_dir, shadow_db, prod_db)
+                if violations:
+                    return ShadowExecutionResult(failure_reasons=violations)
 
             outcome = run_dbt_subset_commands(
                 code_workspace=ctx.worktree_dir,
@@ -1644,76 +1773,132 @@ class ClickHouseShadowBackend:
         prod_db = str(ctx.metadata.get("prod_database") or info.prod_database)
         shadow_db = ctx.shadow_schema
         mart_targets = discover_mart_diff_targets(self.lineage_adapter)
-        prod_tables_ci = {
-            name.lower(): name
-            for name, _engine in _list_clickhouse_relations(
-                info, self._query_fn, prod_db, timeout_seconds=self.execution_timeout_seconds
-            )
-        }
-        shadow_tables_ci = {
-            name.lower(): name
-            for name, _engine in _list_clickhouse_relations(
-                info, self._query_fn, shadow_db, timeout_seconds=self.execution_timeout_seconds
-            )
-        }
-        shared_ci = {k: v for k, v in prod_tables_ci.items() if k in shadow_tables_ci}
-        if not shared_ci:
-            return []
 
-        targets = [
-            (tbl, key_col)
-            for tbl, key_col in match_materialized_targets(
-                mart_targets, shared_ci, self.lineage_adapter
+        schema_pairs: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+
+        def _add_pair(p_db: str, s_db: str) -> None:
+            pair = (p_db, s_db)
+            if p_db and s_db and pair not in seen_pairs:
+                seen_pairs.add(pair)
+                schema_pairs.append(pair)
+
+        _add_pair(prod_db, shadow_db)
+        for pair in ctx.metadata.get("cloned_schema_pairs") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                _add_pair(str(pair[0]), str(pair[1]))
+        child_prefix = f"{shadow_db}_"
+        manifest_children = _collect_dbt_child_databases(
+            ctx.shadow_root / "_dbt_target", shadow_db
+        )
+        for s_child in list(
+            dict.fromkeys(
+                [
+                    *(str(item) for item in (ctx.metadata.get("child_databases") or []) if item),
+                    *manifest_children,
+                ]
             )
-            if tbl.lower() in shared_ci
-        ]
-        if not targets:
-            for _lower, tbl_name in sorted(shared_ci.items()):
-                inferred = self._infer_shared_table_key(info, prod_db, tbl_name)
-                if inferred:
-                    targets.append((tbl_name, inferred))
+        ):
+            if not s_child.startswith(child_prefix):
+                continue
+            suffix = s_child[len(child_prefix) :]
+            if suffix:
+                _add_pair(f"{prod_db}_{suffix}", s_child)
 
         diffs: list[DataDiffSummary] = []
-        for table_name, key_col in targets:
-            diffs.append(
-                compare_clickhouse_relations(
+        for pair_prod_db, pair_shadow_db in schema_pairs:
+            prod_tables_ci = {
+                name.lower(): name
+                for name, _engine in _list_clickhouse_relations(
                     info,
                     self._query_fn,
-                    prod_db,
-                    shadow_db,
-                    table_name,
-                    key_col,
-                    timeout_seconds=min(self.execution_timeout_seconds, 30.0),
+                    pair_prod_db,
+                    timeout_seconds=self.execution_timeout_seconds,
                 )
-            )
+            }
+            shadow_tables_ci = {
+                name.lower(): name
+                for name, _engine in _list_clickhouse_relations(
+                    info,
+                    self._query_fn,
+                    pair_shadow_db,
+                    timeout_seconds=self.execution_timeout_seconds,
+                )
+            }
+            shared_ci = {k: v for k, v in prod_tables_ci.items() if k in shadow_tables_ci}
+            if not shared_ci:
+                continue
+
+            targets = [
+                (tbl, key_col)
+                for tbl, key_col in match_materialized_targets(
+                    mart_targets, shared_ci, self.lineage_adapter
+                )
+                if tbl.lower() in shared_ci
+            ]
+            if not targets:
+                for _lower, tbl_name in sorted(shared_ci.items()):
+                    inferred = self._infer_shared_table_key(info, pair_prod_db, tbl_name)
+                    if inferred:
+                        targets.append((tbl_name, inferred))
+
+            for table_name, key_col in targets:
+                diffs.append(
+                    compare_clickhouse_relations(
+                        info,
+                        self._query_fn,
+                        pair_prod_db,
+                        pair_shadow_db,
+                        table_name,
+                        key_col,
+                        timeout_seconds=min(self.execution_timeout_seconds, 30.0),
+                    )
+                )
         return diffs
 
     def teardown(self, ctx: ShadowContext) -> None:
-        try:
-            if ctx.shadow_schema:
-                info = self._connection_info()
-                prod_db = str(ctx.metadata.get("prod_database") or info.prod_database)
-                target_db = ctx.shadow_schema
-                recorded_children = [
-                    str(item) for item in (ctx.metadata.get("child_databases") or []) if item
-                ]
-                manifest_children = _collect_dbt_child_databases(
-                    ctx.shadow_root / "_dbt_target", target_db
-                )
-                dbs_to_drop = list(
-                    dict.fromkeys([target_db, *recorded_children, *manifest_children])
-                )
-                for db_name in dbs_to_drop:
-                    if _is_protected_or_prod_database(db_name, prod_db):
-                        continue
+        drop_errors: list[str] = []
+        if ctx.shadow_schema:
+            info = self._connection_info()
+            prod_db = str(ctx.metadata.get("prod_database") or info.prod_database)
+            target_db = ctx.shadow_schema
+            recorded_children = [
+                str(item) for item in (ctx.metadata.get("child_databases") or []) if item
+            ]
+            manifest_children = _collect_dbt_child_databases(
+                ctx.shadow_root / "_dbt_target", target_db
+            )
+            dbs_to_drop = list(
+                dict.fromkeys([target_db, *recorded_children, *manifest_children])
+            )
+            deadline = time.monotonic() + self.teardown_timeout_seconds
+            for db_name in dbs_to_drop:
+                if _is_protected_or_prod_database(db_name, prod_db):
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    drop_errors.append(
+                        f"{db_name}: ClickHouse teardown exceeded timeout budget "
+                        f"({self.teardown_timeout_seconds:.1f}s)."
+                    )
+                    continue
+                try:
                     self._query_fn(
                         info,
                         f"DROP DATABASE IF EXISTS {_quote_ch_ident(db_name)} SYNC",
-                        timeout_seconds=self.teardown_timeout_seconds,
+                        timeout_seconds=remaining,
                     )
-        finally:
-            if ctx.shadow_root.exists():
-                shutil.rmtree(ctx.shadow_root, ignore_errors=True)
+                except ClickHouseError as exc:
+                    drop_errors.append(f"{db_name}: {_redact_secret(str(exc), info.password)}")
+            if not drop_errors and time.monotonic() >= deadline:
+                drop_errors.append(
+                    f"ClickHouse teardown exceeded timeout budget "
+                    f"({self.teardown_timeout_seconds:.1f}s)."
+                )
+        if drop_errors:
+            raise ClickHouseError("ClickHouse teardown failed: " + "; ".join(drop_errors))
+        if ctx.shadow_root.exists():
+            shutil.rmtree(ctx.shadow_root, ignore_errors=True)
 
 
 __all__ = [
