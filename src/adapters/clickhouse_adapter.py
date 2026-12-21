@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
@@ -48,6 +49,7 @@ _CH_SHADOW_BASE_MAX_LEN = 48
 _CH_MAX_IDENT_LEN = 63
 _CH_PROTECTED_DBS = frozenset({"default", "system", "information_schema"})
 _CH_RESPONSE_LIMIT = 32 * 1024 * 1024
+_CH_READ_CHUNK_BYTES = 16 * 1024
 _SQL_LEADING_COMMENT_RE = re.compile(r"^(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|$))+", re.DOTALL)
 _SELECT_PREFIX_RE = re.compile(r"^(?:SELECT|WITH|FROM)\b", re.IGNORECASE)
 _HARD_EXECUTION_LIMIT_SECONDS = 300.0
@@ -137,16 +139,138 @@ def _redact_secret(text: str, secret: str) -> str:
         options = [re.escape(ch)]
         json_char = json.dumps(ch)[1:-1]
         if json_char != ch:
-            options.append(re.escape(json_char))
+            if re.fullmatch(r"\\u[0-9A-Fa-f]{4}", json_char):
+                options.append(rf"\\u(?i:{json_char[2:]})")
+            else:
+                options.append(re.escape(json_char))
+        if ch == "/":
+            options.append(r"\\/")
+        elif ch == "'":
+            options.append(r"\\'")
+        elif ch == " ":
+            options.append(r"\+")
         encoded = quote(ch, safe="")
         if encoded != ch:
             options.append(
                 re.sub(r"%([0-9A-Fa-f]{2})", lambda m: f"(?i:%{m.group(1)})", re.escape(encoded))
             )
-        parts.append(options[0] if len(options) == 1 else "(?:" + "|".join(options) + ")")
+        deduped = list(dict.fromkeys(options))
+        parts.append(deduped[0] if len(deduped) == 1 else "(?:" + "|".join(deduped) + ")")
     pattern = re.compile("".join(parts))
     replacement = "" if secret in "[REDACTED]" else "[REDACTED]"
     return pattern.sub(lambda _: replacement, text)
+
+
+def _reject_non_finite_json(value: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {value}")
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    def __init__(self, owner: _DeadlineSocket) -> None:
+        self._owner = owner
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        return self._owner.recv_into(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self._owner.close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._refs = 1
+        self._closed = False
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("ClickHouse HTTP request exceeded deadline.")
+        self._sock.settimeout(remaining)
+        return remaining
+
+    def _check_after(self) -> None:
+        if time.monotonic() >= self._deadline:
+            raise TimeoutError("ClickHouse HTTP request exceeded deadline.")
+
+    def recv_into(self, buffer: Any) -> int:
+        self._remaining()
+        received = self._sock.recv_into(buffer)
+        self._check_after()
+        return received
+
+    def sendall(self, data: Any) -> None:
+        view = memoryview(data)
+        while view:
+            self._remaining()
+            sent = self._sock.send(view)
+            self._check_after()
+            if sent == 0:
+                raise OSError("Socket connection broken while sending request.")
+            view = view[sent:]
+
+    def send(self, data: Any) -> int:
+        self._remaining()
+        sent = self._sock.send(data)
+        self._check_after()
+        return sent
+
+    def makefile(self, mode: str = "rb", buffering: int = -1) -> io.BufferedReader:
+        if mode != "rb":
+            raise ValueError(f"Unsupported makefile mode: {mode!r}")
+        self._refs += 1
+        return io.BufferedReader(
+            _DeadlineRawIO(self), buffering if buffering > 0 else io.DEFAULT_BUFFER_SIZE
+        )
+
+    def close(self) -> None:
+        if self._closed or self._refs <= 0:
+            return
+        self._refs -= 1
+        if self._refs == 0:
+            self._closed = True
+            self._sock.close()
+
+    def force_close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._refs = 0
+            self._sock.close()
+
+
+def _read_bounded(
+    response: http.client.HTTPResponse,
+    *,
+    limit: int,
+    deadline: float,
+    limit_message: str,
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while not response.isclosed():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("ClickHouse response body exceeded deadline.")
+        want = min(_CH_READ_CHUNK_BYTES, limit + 1 - total)
+        chunk = response.read1(want)
+        if not chunk:
+            if not response.chunked and response.length not in (None, 0):
+                raise http.client.IncompleteRead(b"".join(chunks), response.length)
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ClickHouseError(limit_message)
+        chunks.append(chunk)
+        if not response.chunked and response.length == 0:
+            break
+    if time.monotonic() >= deadline:
+        raise TimeoutError("ClickHouse response body exceeded deadline.")
+    return b"".join(chunks)
 
 
 def _sanitize_connection_metadata(info: ClickHouseConnectionInfo) -> dict[str, Any]:
@@ -387,6 +511,10 @@ def _default_http_query(
 ) -> dict[str, Any]:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("ClickHouse request timeout must be positive and finite.")
+    if re.search(r"[\r\n\x00]", info.user) or re.search(r"[\r\n\x00]", info.password):
+        raise ClickHouseError(
+            "ClickHouse credentials contain control characters not permitted in HTTP headers."
+        )
     params: dict[str, str] = {"default_format": "JSON"}
     if database:
         params["database"] = database
@@ -400,20 +528,38 @@ def _default_http_query(
     }
     if info.password:
         headers["X-ClickHouse-Key"] = info.password
+    deadline = time.monotonic() + timeout_seconds
     connect = http.client.HTTPSConnection if info.secure else http.client.HTTPConnection
     conn = connect(info.host, info.port, timeout=timeout_seconds)
+    deadline_sock: _DeadlineSocket | None = None
     try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("ClickHouse HTTP request exceeded deadline.")
+        conn.timeout = remaining
+        conn.connect()
+        if conn.sock is not None:
+            deadline_sock = _DeadlineSocket(conn.sock, deadline)
+            conn.sock = deadline_sock
         conn.request("POST", endpoint, body=sql_text.encode("utf-8"), headers=headers)
         with conn.getresponse() as resp:
-            raw = resp.read(_CH_RESPONSE_LIMIT + 1)
-            if len(raw) > _CH_RESPONSE_LIMIT:
-                raise ClickHouseError("ClickHouse HTTP response exceeded 32 MiB.")
+            raw = _read_bounded(
+                resp,
+                limit=_CH_RESPONSE_LIMIT,
+                deadline=deadline,
+                limit_message="ClickHouse HTTP response exceeded 32 MiB.",
+            )
             if not (200 <= resp.status < 300):
-                detail = _redact_secret(raw.decode("utf-8", errors="replace").strip()[:800], info.password)
+                decoded = raw.decode("utf-8", errors="replace")
+                detail = _redact_secret(decoded, info.password).strip()[:800]
                 raise ClickHouseError(f"ClickHouse HTTP {resp.status}: {detail}")
     except TimeoutError as exc:
         raise ClickHouseError(
             f"ClickHouse request timed out after {timeout_seconds:.1f}s."
+        ) from exc
+    except ValueError as exc:
+        raise ClickHouseError(
+            _redact_secret(f"ClickHouse HTTP request error: {exc}", info.password)
         ) from exc
     except (OSError, http.client.HTTPException) as exc:
         raise ClickHouseError(
@@ -421,11 +567,13 @@ def _default_http_query(
         ) from exc
     finally:
         conn.close()
+        if deadline_sock is not None:
+            deadline_sock.force_close()
 
     if not raw.strip():
         return {"meta": [], "data": [], "rows": 0}
     try:
-        payload = json.loads(raw)
+        payload = json.loads(raw, parse_constant=_reject_non_finite_json)
     except ValueError as exc:
         raise ClickHouseError("ClickHouse returned invalid JSON.") from exc
     if not isinstance(payload, dict):
@@ -716,7 +864,10 @@ class ClickHouseAdapter(StorageAdapter):
         self._explicit_prod_database = cleaned_db
         self.prod_database = cleaned_db or "default"
         self.cost_guard = cost_guard or ClickHouseCostGuard()
-        self.query_timeout_seconds = max(1.0, float(query_timeout_seconds))
+        timeout_val = float(query_timeout_seconds)
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise ValueError("query_timeout_seconds must be positive and finite.")
+        self.query_timeout_seconds = max(1.0, timeout_val)
         self._project = project
         self._query_fn: ClickHouseQueryFn = query_fn or _default_http_query
         self._info: ClickHouseConnectionInfo | None = None
@@ -966,12 +1117,16 @@ class ClickHouseShadowBackend:
         teardown_timeout_seconds: float = _DEFAULT_TEARDOWN_TIMEOUT_SECONDS,
         query_fn: ClickHouseQueryFn | None = None,
     ) -> None:
-        if execution_timeout_seconds <= 0 or execution_timeout_seconds > _HARD_EXECUTION_LIMIT_SECONDS:
+        if (
+            not math.isfinite(execution_timeout_seconds)
+            or execution_timeout_seconds <= 0
+            or execution_timeout_seconds > _HARD_EXECUTION_LIMIT_SECONDS
+        ):
             raise ValueError(
-                f"execution_timeout_seconds must be in (0, {_HARD_EXECUTION_LIMIT_SECONDS}]."
+                f"execution_timeout_seconds must be finite and in (0, {_HARD_EXECUTION_LIMIT_SECONDS}]."
             )
-        if teardown_timeout_seconds <= 0:
-            raise ValueError("teardown_timeout_seconds must be positive.")
+        if not math.isfinite(teardown_timeout_seconds) or teardown_timeout_seconds <= 0:
+            raise ValueError("teardown_timeout_seconds must be positive and finite.")
         self.project = project
         self.lineage_adapter = lineage_adapter
         self._custom_dbt_executor = dbt_executor

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import time
 from collections.abc import Iterator
@@ -25,6 +26,7 @@ from src.adapters.clickhouse_adapter import (
     ClickHouseError,
     ClickHouseShadowBackend,
     _default_http_query,
+    _redact_secret,
     _validate_dbt_manifest_isolation,
     build_shadow_database_name,
     compare_clickhouse_relations,
@@ -356,6 +358,110 @@ def test_http_client_uses_auth_headers_and_redacts_password() -> None:
     assert query["default_format"] == ["JSON"]
     assert query["readonly"] == ["1"]
     assert body == "SELECT 1"
+
+
+def test_http_client_total_deadline_and_non_finite_json() -> None:
+    def _serve_trickle(mode: str) -> int:
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _worker() -> None:
+            conn, _ = srv.accept()
+            conn.recv(4096)
+            try:
+                if mode == "headers":
+                    hdr = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 21\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
+                    for i in range(0, len(hdr), 8):
+                        conn.sendall(hdr[i : i + 8])
+                        time.sleep(0.1)
+                    conn.sendall(b'{"meta":[],"data":[]}')
+                elif mode == "chunked":
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    )
+                    for piece in (b'{"meta":', b"[],", b'"data":', b"[]}"):
+                        conn.sendall(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
+                        time.sleep(0.1)
+                    conn.sendall(b"0\r\n\r\n")
+                else:
+                    body = b'{"meta":[],"data":[{"v":NaN}]}'
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n".encode()
+                        + body
+                    )
+            except OSError:
+                pass
+            finally:
+                conn.close()
+                srv.close()
+
+        Thread(target=_worker, daemon=True).start()
+        return port
+
+    for mode in ("headers", "chunked"):
+        port = _serve_trickle(mode)
+        info = ClickHouseConnectionInfo(host="127.0.0.1", port=port, prod_database="prod_shop")
+        t0 = time.monotonic()
+        with pytest.raises(ClickHouseError, match="timed out"):
+            _default_http_query(info, "SELECT 1", timeout_seconds=0.25)
+        assert time.monotonic() - t0 < 0.6
+
+    nan_port = _serve_trickle("nan")
+    info_nan = ClickHouseConnectionInfo(host="127.0.0.1", port=nan_port, prod_database="prod_shop")
+    with pytest.raises(ClickHouseError, match="invalid JSON"):
+        _default_http_query(info_nan, "SELECT 1", timeout_seconds=1.0)
+
+
+def test_non_finite_timeouts_rejected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _write_manifest_repo(repo, backend="clickhouse")
+    project = discover_project(repo)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            ClickHouseAdapter(
+                "http://u:p@127.0.0.1:8123/prod_shop", query_timeout_seconds=bad
+            )
+        with pytest.raises(ValueError, match="finite|range"):
+            ClickHouseShadowBackend(project, execution_timeout_seconds=bad)
+        with pytest.raises(ValueError, match="finite|positive"):
+            ClickHouseShadowBackend(project, teardown_timeout_seconds=bad)
+
+
+def test_http_redacts_before_truncation_header_newline_and_escapes() -> None:
+    info_nl = ClickHouseConnectionInfo(
+        host="127.0.0.1", port=1, password="topsecret\nsecondline", prod_database="prod_shop"
+    )
+    with pytest.raises(ClickHouseError) as nl_exc:
+        _default_http_query(info_nl, "SELECT 1", timeout_seconds=1.0)
+    assert "topsecret" not in str(nl_exc.value)
+    assert "secondline" not in str(nl_exc.value)
+
+    secret = "SUPERSECRET_PW"
+    padded = (b"E" * 794) + secret.encode()
+    with _fake_http_server(500, padded) as (host, _seen):
+        info_800 = ClickHouseConnectionInfo(
+            host=urlsplit(host).hostname or "127.0.0.1",
+            port=urlsplit(host).port or 8123,
+            password=secret,
+            prod_database="prod_shop",
+        )
+        with pytest.raises(ClickHouseError) as exc_800:
+            _default_http_query(info_800, "SELECT 1", timeout_seconds=2.0)
+    assert secret not in str(exc_800.value)
+    assert "SUPERS" not in str(exc_800.value)
+
+    assert _redact_secret(r'{"err":"bad a\/b"}', "a/b") == '{"err":"bad [REDACTED]"}'
+    assert _redact_secret(r'{"err":"bad p\u00E4\u00F6"}', "päö") == '{"err":"bad [REDACTED]"}'
+    assert _redact_secret(r"bad pa\'ss", "pa'ss") == "bad [REDACTED]"
+    assert _redact_secret("pw=pa+ss", "pa ss") == "pw=[REDACTED]"
 
 
 def test_shadow_backend_lifecycle_cost_guard_and_teardown_isolation(tmp_path: Path) -> None:
