@@ -17,6 +17,7 @@ from src.adapters.alert_ingestion import (
     ingest_text_alert,
 )
 from src.adapters.base import LakehousePaths, StorageAdapter
+from src.adapters.clickhouse_adapter import ClickHouseAdapter
 from src.adapters.duckdb_adapter import DuckDBAdapter
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import (
@@ -633,16 +634,24 @@ def assemble_run_runtime(
     static_prompt = build_static_system_prompt(resolved_skills_dir)
 
     paths = LakehousePaths.from_project(project)
+    use_clickhouse = project.manifest.shadow.backend == "clickhouse" or (
+        project.sql_dialect == "clickhouse"
+        and project.manifest.shadow.backend in (None, "none")
+    )
     use_postgres = project.manifest.shadow.backend == "postgres" or (
         project.sql_dialect == "postgres"
         and project.manifest.shadow.backend in (None, "none")
     )
-    storage_adapter: StorageAdapter = (
-        PostgresAdapter.from_project(project, lazy=True)
-        if use_postgres
-        else DuckDBAdapter(paths)
-    )
-    sql_guard_dialect = "postgres" if use_postgres else None
+    storage_adapter: StorageAdapter
+    if use_clickhouse:
+        storage_adapter = ClickHouseAdapter.from_project(project, lazy=True)
+        sql_guard_dialect: str | None = "clickhouse"
+    elif use_postgres:
+        storage_adapter = PostgresAdapter.from_project(project, lazy=True)
+        sql_guard_dialect = "postgres"
+    else:
+        storage_adapter = DuckDBAdapter(paths)
+        sql_guard_dialect = None
 
     worktree_dir: Path | None = None
     stop_hooks: list[StopHook] = []

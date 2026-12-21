@@ -1171,6 +1171,63 @@ def test_resolve_clickhouse_connection_skips_unused_profile_schema_and_empty_por
     assert info2.port == 8123
 
 
+def test_runner_and_tool_registry_wire_clickhouse_adapter_and_dialect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.core.runner import RunRuntimeConfig, assemble_run_runtime
+    from src.hooks.policy_rbac import PolicyRbacHook
+    from src.hooks.sql_guard import SqlGuardHook
+    from src.tools.registry import ToolRegistry
+
+    repo = tmp_path / "repo"
+    runs_dir = tmp_path / "runs"
+    _write_manifest_repo(repo, backend="clickhouse", sql_dialect="clickhouse", max_scan_rows=500)
+    replay_file = tmp_path / "replay.json"
+    replay_file.write_text(json.dumps([{"text": "ok", "tool_calls": []}]), encoding="utf-8")
+    monkeypatch.setenv("DATAOPS_CLICKHOUSE_URL", "http://default:secret@127.0.0.1:8123/prod_shop")
+
+    rt = assemble_run_runtime(
+        RunRuntimeConfig(
+            workspace=repo,
+            runs_dir=runs_dir,
+            provider="fake_replay",
+            role="de",
+            resolution_mode="diagnosis_only",
+            replay_script_path=replay_file,
+        ),
+        run_id="ch_rt_1",
+    )
+    adapter = rt.loop.tool_registry.storage_adapter
+    assert isinstance(adapter, ClickHouseAdapter)
+    assert adapter.cost_guard.max_rows == 500
+    assert any(
+        isinstance(h, SqlGuardHook) and h.dialect == "clickhouse"
+        for h in rt.loop.hooks.pre_tool_hooks
+    )
+    assert any(
+        isinstance(h, PolicyRbacHook) and h.dialect == "clickhouse"
+        for h in rt.loop.hooks.pre_tool_hooks
+    )
+
+    _rec, q_fn = _fake_query_engine(est_rows=10, est_bytes=64)
+    ch_reg = ToolRegistry(
+        workspace_dir=repo,
+        storage_adapter=ClickHouseAdapter(
+            "http://default:secret@127.0.0.1:8123/prod_shop",
+            cost_guard=ClickHouseCostGuard(max_rows=500),
+            query_fn=q_fn,
+        ),
+    )
+    ok_res = ch_reg._tool_run_sql_readonly({"sql": "SELECT 1", "engine": "clickhouse"})
+    assert not ok_res.is_error
+    assert json.loads(ok_res.output)["row_count"] == 1
+
+    wrong_reg = ToolRegistry(workspace_dir=repo, storage_adapter=None)
+    err_res = wrong_reg._tool_run_sql_readonly({"sql": "SELECT 1", "engine": "clickhouse"})
+    assert err_res.is_error
+    assert "ClickHouseAdapter is not configured" in err_res.output
+
+
 @_SKIP_LIVE_CH
 def test_clickhouse_container_live_e2e(tmp_path: Path) -> None:
     repo = tmp_path / "ch_repo"

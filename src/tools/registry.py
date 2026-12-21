@@ -11,6 +11,7 @@ import duckdb
 import psycopg
 
 from src.adapters.base import LakehousePaths, LineageAdapterBase, StorageAdapter
+from src.adapters.clickhouse_adapter import ClickHouseAdapter
 from src.adapters.model_adapter import ToolDefinition
 from src.adapters.postgres_adapter import PostgresAdapter
 from src.adapters.spark_adapter import discover_java_home
@@ -330,6 +331,21 @@ class ToolRegistry:
                     tool_call_id="",
                     name="run_sql_readonly",
                     output="DuckDBAdapter is not configured.",
+                    is_error=True,
+                )
+            res = adapter.execute_readonly(sql)
+            return ToolResult(
+                tool_call_id="",
+                name="run_sql_readonly",
+                output=res.model_dump_json(indent=2),
+            )
+        if engine == "clickhouse":
+            adapter = self.storage_adapter
+            if not isinstance(adapter, ClickHouseAdapter):
+                return ToolResult(
+                    tool_call_id="",
+                    name="run_sql_readonly",
+                    output="ClickHouseAdapter is not configured.",
                     is_error=True,
                 )
             res = adapter.execute_readonly(sql)
