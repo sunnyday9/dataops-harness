@@ -410,8 +410,12 @@ def _connection_from_profile_target(
     host = str(_expand_env_vars(target_cfg.get("host") or "localhost")).strip()
     raw_secure = _expand_env_vars(target_cfg.get("secure", False))
     secure = str(raw_secure).strip().lower() in {"1", "true", "yes"}
-    raw_port = _expand_env_vars(target_cfg.get("port") or (8443 if secure else 8123))
-    port = int(str(raw_port).strip())
+    default_port = 8443 if secure else 8123
+    raw_port_cfg = target_cfg.get("port")
+    expanded_port = (
+        "" if raw_port_cfg is None else str(_expand_env_vars(raw_port_cfg)).strip()
+    )
+    port = int(expanded_port) if expanded_port else default_port
     user = str(_expand_env_vars(target_cfg.get("user") or "default")).strip() or "default"
     raw_pw = target_cfg.get("password")
     password = "" if raw_pw is None else str(_expand_env_vars(raw_pw))
@@ -441,14 +445,6 @@ def resolve_clickhouse_connection(
         isinstance(target_cfg, dict)
         and str(target_cfg.get("type") or "").strip().lower() == "clickhouse"
     )
-    fallback_db = (prod_database or "").strip()
-    if not fallback_db and is_ch_target:
-        raw_profile_db = target_cfg.get("schema") or target_cfg.get("database")
-        if raw_profile_db:
-            fallback_db = str(_expand_env_vars(raw_profile_db)).strip()
-    if not fallback_db:
-        fallback_db = "default"
-
     raw_url = url.strip() if isinstance(url, str) and url.strip() else None
     if raw_url is None and project.manifest.shadow.connection_env:
         env_var_name = project.manifest.shadow.connection_env.strip()
@@ -463,6 +459,15 @@ def resolve_clickhouse_connection(
         default_env_url = os.environ.get("DATAOPS_CLICKHOUSE_URL", "").strip()
         if default_env_url:
             raw_url = default_env_url
+
+    fallback_db = (prod_database or "").strip()
+    url_has_db = bool(raw_url and urlsplit(raw_url).path.strip("/"))
+    if not fallback_db and not url_has_db and is_ch_target:
+        raw_profile_db = target_cfg.get("schema") or target_cfg.get("database")
+        if raw_profile_db:
+            fallback_db = str(_expand_env_vars(raw_profile_db)).strip()
+    if not fallback_db:
+        fallback_db = "default"
 
     if raw_url is not None:
         info = _parse_clickhouse_url(raw_url, fallback_database=fallback_db)
@@ -879,14 +884,16 @@ def compare_clickhouse_relations(
     table_name: str,
     key_column: str,
     *,
+    shadow_table_name: str | None = None,
     timeout_seconds: float = 30.0,
 ) -> DataDiffSummary:
     """Compare prod vs. shadow ClickHouse relations using NULL-safe, multiset-exact SQL."""
+    effective_shadow_table = shadow_table_name or table_name
     prod_desc = _describe_clickhouse_relation(
         info, query_fn, prod_database, table_name, timeout_seconds=timeout_seconds
     )
     shadow_desc = _describe_clickhouse_relation(
-        info, query_fn, shadow_database, table_name, timeout_seconds=timeout_seconds
+        info, query_fn, shadow_database, effective_shadow_table, timeout_seconds=timeout_seconds
     )
     if not prod_desc or not shadow_desc:
         raise KeyError(
@@ -900,7 +907,7 @@ def compare_clickhouse_relations(
         raise KeyError(f"Key column {key_column!r} missing from table {table_name!r}")
 
     prod_ref = f"{_quote_ch_ident(prod_database)}.{_quote_ch_ident(table_name)}"
-    shadow_ref = f"{_quote_ch_ident(shadow_database)}.{_quote_ch_ident(table_name)}"
+    shadow_ref = f"{_quote_ch_ident(shadow_database)}.{_quote_ch_ident(effective_shadow_table)}"
     pkey = _quote_ch_ident(prod_key)
     skey = _quote_ch_ident(shadow_key)
     readonly_settings: dict[str, str | int] = {
@@ -951,7 +958,7 @@ def compare_clickhouse_relations(
             continue
         k_null = int(row.get("k_null") or 0)
         key_str = str(row.get("key_str") or "")
-        display = "NULL" if k_null else key_str
+        display = "<NULL>" if k_null else key_str
         hs = int(row.get("hs") or 0)
         hp = int(row.get("hp") or 0)
         if hs == 1 and hp == 0:
@@ -964,7 +971,7 @@ def compare_clickhouse_relations(
     schema_changed = prod_desc != shadow_desc
     changed_keys: list[str] = []
     if schema_changed:
-        changed_keys = sorted("NULL" if k_null else key_str for k_null, key_str in shared_keys)
+        changed_keys = sorted("<NULL>" if k_null else key_str for k_null, key_str in shared_keys)
     elif prod_cols and shared_keys:
         col_list = ", ".join(_quote_ch_ident(col) for col in prod_cols)
         row_diff_sql = (
@@ -993,9 +1000,12 @@ def compare_clickhouse_relations(
             key_pair = (int(row.get("k_null") or 0), str(row.get("key_str") or ""))
             if key_pair in shared_keys and key_pair not in seen_changed:
                 seen_changed.add(key_pair)
-                changed_keys.append("NULL" if key_pair[0] else key_pair[1])
+                changed_keys.append("<NULL>" if key_pair[0] else key_pair[1])
 
-    is_identical = not (added_keys or removed_keys or changed_keys) and prod_count == shadow_count
+    is_identical = (
+        not (schema_changed or added_keys or removed_keys or changed_keys)
+        and prod_count == shadow_count
+    )
     return DataDiffSummary(
         table_name=table_name,
         key_column=prod_key,
@@ -1836,21 +1846,28 @@ class ClickHouseShadowBackend:
                 )
                 if tbl.lower() in shared_ci
             ]
-            if not targets:
-                for _lower, tbl_name in sorted(shared_ci.items()):
-                    inferred = self._infer_shared_table_key(info, pair_prod_db, tbl_name)
-                    if inferred:
-                        targets.append((tbl_name, inferred))
+            seen_target_lower = {tbl.lower() for tbl, _key in targets}
+            for lower_name, tbl_name in sorted(shared_ci.items()):
+                if lower_name in seen_target_lower:
+                    continue
+                inferred = self._infer_shared_table_key(info, pair_prod_db, tbl_name)
+                if inferred:
+                    targets.append((tbl_name, inferred))
+                    seen_target_lower.add(lower_name)
 
             for table_name, key_col in targets:
+                lower_tbl = table_name.lower()
+                prod_tbl_name = prod_tables_ci.get(lower_tbl, table_name)
+                shadow_tbl_name = shadow_tables_ci.get(lower_tbl, table_name)
                 diffs.append(
                     compare_clickhouse_relations(
                         info,
                         self._query_fn,
                         pair_prod_db,
                         pair_shadow_db,
-                        table_name,
+                        prod_tbl_name,
                         key_col,
+                        shadow_table_name=shadow_tbl_name,
                         timeout_seconds=min(self.execution_timeout_seconds, 30.0),
                     )
                 )

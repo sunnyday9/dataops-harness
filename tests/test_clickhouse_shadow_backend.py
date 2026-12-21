@@ -1034,6 +1034,143 @@ def test_compare_clickhouse_relations_detects_schema_and_identifies_matches() ->
     assert same.is_identical
 
 
+def test_compare_and_diff_handle_empty_schema_change_null_keys_undoc_and_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.adapters import clickhouse_adapter as ch
+    from src.adapters._shadow_models import ShadowContext
+
+    info = ClickHouseConnectionInfo(host="127.0.0.1", prod_database="prod_shop")
+
+    def _q_empty_schema(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        if "FROM system.columns" in sql_text:
+            col_type = "Int64" if "prod_shop" in sql_text else "String"
+            return {"data": [{"name": "id", "type": "UInt64"}, {"name": "total", "type": col_type}]}
+        return {"data": [{"cnt": "0"}]}
+
+    schema_diff = compare_clickhouse_relations(info, _q_empty_schema, "prod_shop", "shadow_r", "t", "id")
+    assert not schema_diff.is_identical
+
+    def _q_null_vs_lit(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        if "FROM system.columns" in sql_text:
+            return {"data": [{"name": "k", "type": "Nullable(String)"}]}
+        if "count() AS cnt" in sql_text:
+            return {"data": [{"cnt": "2"}]}
+        if "max(in_shadow)" in sql_text:
+            return {
+                "data": [
+                    {"k_null": "1", "key_str": "", "hs": "1", "hp": "1"},
+                    {"k_null": "0", "key_str": "NULL", "hs": "1", "hp": "1"},
+                ]
+            }
+        return {"data": [{"k_null": "1", "key_str": ""}, {"k_null": "0", "key_str": "NULL"}]}
+
+    null_diff = compare_clickhouse_relations(info, _q_null_vs_lit, "prod_shop", "shadow_r", "t", "k")
+    assert not null_diff.is_identical
+    assert len(set(null_diff.changed_keys)) == 2
+    assert null_diff.changed_keys == ["<NULL>", "NULL"]
+
+    # diff_against_prod must include undocumented shared tables alongside documented mart targets,
+    # and handle case-mismatched table names between prod and shadow databases.
+    repo = tmp_path / "repo"
+    _write_manifest_repo(repo, backend="clickhouse")
+    proj = discover_project(repo)
+    monkeypatch.setattr(ch, "discover_mart_diff_targets", lambda _la: [("mart_doc", "id")])
+
+    def _q_undoc(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        if "FROM system.tables" in sql_text and "SORTING_KEY" in sql_text:
+            return {"data": [{"sorting_key": "id"}]}
+        if "FROM system.tables" in sql_text:
+            return {
+                "data": [
+                    {"name": "mart_doc", "engine": "MergeTree"},
+                    {"name": "mart_undoc", "engine": "MergeTree"},
+                ]
+            }
+        if "FROM system.columns" in sql_text:
+            return {"data": [{"name": "id", "type": "UInt64"}]}
+        if "count() AS cnt" in sql_text:
+            return {"data": [{"cnt": "1"}]}
+        return {"data": [{"k_null": "0", "key_str": "1", "hs": "1", "hp": "1"}]}
+
+    bd = ClickHouseShadowBackend(
+        proj,
+        url="http://u:ch-secret@127.0.0.1:8123/prod_shop",
+        lineage_adapter=object(),  # type: ignore[arg-type]
+        query_fn=_q_undoc,
+    )
+    ctx_d = ShadowContext(
+        run_id="d1",
+        backend_name="clickhouse",
+        worktree_dir=repo,
+        shadow_root=tmp_path / "srd",
+        shadow_schema="shadow_run_1",
+        metadata={"prod_database": "prod_shop"},
+    )
+    assert [d.table_name for d in bd.diff_against_prod(ctx_d)] == ["mart_doc", "mart_undoc"]
+
+    monkeypatch.setattr(ch, "discover_mart_diff_targets", lambda _la: [])
+
+    def _q_case(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        if "FROM system.tables" in sql_text and "prod_shop" in sql_text:
+            return {"data": [{"name": "Mart_Revenue", "engine": "MergeTree"}]}
+        if "FROM system.tables" in sql_text and "shadow_run_1" in sql_text:
+            return {"data": [{"name": "mart_revenue", "engine": "MergeTree"}]}
+        if "FROM system.columns" in sql_text:
+            if "database = 'shadow_run_1'" in sql_text and "table = 'Mart_Revenue'" in sql_text:
+                return {"data": []}
+            return {"data": [{"name": "id", "type": "UInt64"}]}
+        return {"data": []}
+
+    bc = ClickHouseShadowBackend(
+        proj, url="http://u:ch-secret@127.0.0.1:8123/prod_shop", query_fn=_q_case
+    )
+    case_diffs = bc.diff_against_prod(ctx_d)
+    assert [d.table_name for d in case_diffs] == ["Mart_Revenue"]
+
+
+def test_resolve_clickhouse_connection_skips_unused_profile_schema_and_empty_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r1 = tmp_path / "r1"
+    _write_manifest_repo(r1, backend="clickhouse")
+    (r1 / "profiles.yml").write_text(
+        """ch_shop:
+  target: prod
+  outputs:
+    prod:
+      type: clickhouse
+      host: h
+      schema: "{{ env_var('UNSET_CH_DB') }}"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("UNSET_CH_DB", raising=False)
+    info1 = resolve_clickhouse_connection(
+        discover_project(r1), url="http://u:p@127.0.0.1:8123/prod_shop"
+    )
+    assert info1.prod_database == "prod_shop"
+
+    r2 = tmp_path / "r2"
+    _write_manifest_repo(r2, backend="clickhouse")
+    (r2 / "profiles.yml").write_text(
+        """ch_shop:
+  target: prod
+  outputs:
+    prod:
+      type: clickhouse
+      host: h
+      port: "{{ env_var('CH_PORT', '') }}"
+      schema: prod_shop
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CH_PORT", raising=False)
+    monkeypatch.delenv("DATAOPS_CLICKHOUSE_URL", raising=False)
+    info2 = resolve_clickhouse_connection(discover_project(r2))
+    assert info2.port == 8123
+
+
 @_SKIP_LIVE_CH
 def test_clickhouse_container_live_e2e(tmp_path: Path) -> None:
     repo = tmp_path / "ch_repo"
