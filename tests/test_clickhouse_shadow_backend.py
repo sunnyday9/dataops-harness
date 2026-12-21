@@ -337,6 +337,154 @@ def test_cost_guard_skips_estimate_for_non_select_statements() -> None:
     assert all(not sql.startswith("EXPLAIN ESTIMATE") for sql, _db, _s in recorded)
 
 
+@pytest.mark.parametrize(
+    ("sql_text", "expected_explain"),
+    [
+        ("(SELECT * FROM prod_shop.orders)", "EXPLAIN ESTIMATE (SELECT * FROM prod_shop.orders)"),
+        (
+            "(SELECT * FROM prod_shop.orders LIMIT 10) UNION ALL (SELECT * FROM prod_shop.orders LIMIT 10)",
+            "EXPLAIN ESTIMATE (SELECT * FROM prod_shop.orders LIMIT 10) UNION ALL (SELECT * FROM prod_shop.orders LIMIT 10)",
+        ),
+        (
+            "/* outer /* inner */ still comment */ SELECT * FROM prod_shop.orders LIMIT 10",
+            "EXPLAIN ESTIMATE SELECT * FROM prod_shop.orders LIMIT 10",
+        ),
+        (
+            "// line comment\nSELECT * FROM prod_shop.orders",
+            "EXPLAIN ESTIMATE SELECT * FROM prod_shop.orders",
+        ),
+        (
+            "# hash comment\nSELECT * FROM prod_shop.orders",
+            "EXPLAIN ESTIMATE SELECT * FROM prod_shop.orders",
+        ),
+        (
+            "#! shebang\nSELECT * FROM prod_shop.orders",
+            "EXPLAIN ESTIMATE SELECT * FROM prod_shop.orders",
+        ),
+        (
+            "\ufeffSELECT * FROM prod_shop.orders",
+            "EXPLAIN ESTIMATE SELECT * FROM prod_shop.orders",
+        ),
+        ("TABLE prod_shop.orders", "EXPLAIN ESTIMATE SELECT * FROM prod_shop.orders"),
+        (
+            "EXPLAIN ANALYZE SELECT * FROM prod_shop.orders",
+            "EXPLAIN ESTIMATE SELECT * FROM prod_shop.orders",
+        ),
+        (
+            "SELECT sum(amount) FROM prod_shop.orders; -- trailing",
+            "EXPLAIN ESTIMATE SELECT sum(amount) FROM prod_shop.orders",
+        ),
+        (
+            "SELECT sum(amount) FROM prod_shop.orders FORMAT CSV",
+            "EXPLAIN ESTIMATE SELECT sum(amount) FROM prod_shop.orders",
+        ),
+    ],
+)
+def test_cost_guard_handles_clickhouse_comments_prefixes_and_format(
+    sql_text: str, expected_explain: str
+) -> None:
+    recorded, query_fn = _fake_query_engine(est_rows=5000, est_bytes=1024)
+    adapter = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_rows=500),
+        query_fn=query_fn,
+    )
+    with pytest.raises(ClickHouseCostGuardError, match="estimated rows 5000 exceeds limit 500"):
+        adapter.execute_readonly(sql_text)
+    assert len(recorded) == 1
+    assert recorded[0][0] == expected_explain
+
+
+def test_cost_guard_fails_closed_on_unclosed_comment_and_unknown_bytes() -> None:
+    recorded, query_fn = _fake_query_engine(est_rows=5000, est_bytes=1024)
+    adapter = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_rows=500),
+        query_fn=query_fn,
+    )
+    with pytest.raises(ClickHouseCostGuardError, match="unclosed"):
+        adapter.execute_readonly("/* unclosed SELECT * FROM prod_shop.orders")
+    assert recorded == []
+
+    def _q_numbers(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        if sql_text.startswith("EXPLAIN ESTIMATE"):
+            return {"data": [{"database": "", "table": "", "rows": "1000000"}]}
+        return {"data": []}
+
+    ad_num = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_bytes=10),
+        query_fn=_q_numbers,
+    )
+    with pytest.raises(ClickHouseCostGuardError, match="bytes"):
+        ad_num.execute_readonly("SELECT * FROM numbers(1000000)")
+
+    def _q_mem(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        if sql_text.startswith("EXPLAIN ESTIMATE"):
+            return {"data": [{"database": "prod_shop", "table": "mem_t", "rows": "5000"}]}
+        return {"data": [{"bytes": "0"}]}
+
+    ad_mem = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_bytes=10),
+        query_fn=_q_mem,
+    )
+    with pytest.raises(ClickHouseCostGuardError, match="bytes"):
+        ad_mem.execute_readonly("SELECT * FROM prod_shop.mem_t")
+
+    def _q_self_join(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        if sql_text.startswith("EXPLAIN ESTIMATE"):
+            return {
+                "data": [
+                    {"database": "prod_shop", "table": "orders", "rows": "600"},
+                    {"database": "prod_shop", "table": "orders", "rows": "600"},
+                ]
+            }
+        return {"data": [{"bytes": "1000"}]}
+
+    ad_self = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_bytes=1500),
+        query_fn=_q_self_join,
+    )
+    with pytest.raises(ClickHouseCostGuardError, match="estimated bytes 2000 exceeds limit 1500"):
+        ad_self.execute_readonly("SELECT * FROM prod_shop.orders a JOIN prod_shop.orders b ON a.id = b.id")
+
+
+def test_execute_subset_cost_guard_fails_closed_when_cloned_relations_empty(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    runs_dir = tmp_path / "runs"
+    _write_manifest_repo(repo, backend="clickhouse", max_scan_rows=10)
+    project = discover_project(repo)
+    dbt_calls: list[list[str]] = []
+
+    def _q_empty(_info: Any, _sql: str, **_kw: Any) -> dict[str, Any]:
+        return {"data": []}
+
+    backend = ClickHouseShadowBackend(
+        project,
+        url="http://default:pw@127.0.0.1:8123/prod_shop",
+        dbt_executor=lambda _d, _p, _s, args: (
+            dbt_calls.append(args) or subprocess.CompletedProcess(args, 0, "ok", "")
+        ),
+        query_fn=_q_empty,
+    )
+    ctx = backend.prepare_shadow("empty_guard", repo, runs_dir)
+    res = backend.execute_subset(
+        ctx,
+        changed_files=["models/m.sql"],
+        affected=AffectedSubgraph(
+            changed_paths=["models/m.sql"],
+            spark_jobs=[],
+            dbt_models=["m"],
+            affected_assets=["m"],
+        ),
+    )
+    assert not res.passed
+    assert any("cost guard" in r.lower() for r in res.failure_reasons)
+    assert dbt_calls == []
+
+
 def test_http_client_uses_auth_headers_and_redacts_password() -> None:
     secret = "ch/pass+word=="
     error_payload = f"Auth error echoing {secret}".encode()

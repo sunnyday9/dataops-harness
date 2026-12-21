@@ -50,8 +50,9 @@ _CH_MAX_IDENT_LEN = 63
 _CH_PROTECTED_DBS = frozenset({"default", "system", "information_schema"})
 _CH_RESPONSE_LIMIT = 32 * 1024 * 1024
 _CH_READ_CHUNK_BYTES = 16 * 1024
-_SQL_LEADING_COMMENT_RE = re.compile(r"^(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|$))+", re.DOTALL)
 _SELECT_PREFIX_RE = re.compile(r"^(?:SELECT|WITH|FROM)\b", re.IGNORECASE)
+_TABLE_PREFIX_RE = re.compile(r"^TABLE\b\s+", re.IGNORECASE)
+_EXPLAIN_ANALYZE_RE = re.compile(r"^EXPLAIN\b(?:\s+|/\*.*?\*/)+ANALYZE\b", re.IGNORECASE | re.DOTALL)
 _HARD_EXECUTION_LIMIT_SECONDS = 300.0
 _DEFAULT_EXECUTION_TIMEOUT_SECONDS = 180.0
 _DEFAULT_TEARDOWN_TIMEOUT_SECONDS = 30.0
@@ -109,15 +110,17 @@ class ClickHouseCostGuard(BaseModel):
                 f"ClickHouse cost guard rejected {label} before execution: "
                 f"estimated rows {estimate.rows} exceeds limit {self.max_rows}."
             )
-        if (
-            self.max_bytes is not None
-            and estimate.bytes is not None
-            and estimate.bytes > self.max_bytes
-        ):
-            raise ClickHouseCostGuardError(
-                f"ClickHouse cost guard rejected {label} before execution: "
-                f"estimated bytes {estimate.bytes} exceeds limit {self.max_bytes}."
-            )
+        if self.max_bytes is not None:
+            if estimate.bytes is not None and estimate.bytes > self.max_bytes:
+                raise ClickHouseCostGuardError(
+                    f"ClickHouse cost guard rejected {label} before execution: "
+                    f"estimated bytes {estimate.bytes} exceeds limit {self.max_bytes}."
+                )
+            if estimate.rows > 0 and (estimate.bytes is None or estimate.bytes <= 0):
+                raise ClickHouseCostGuardError(
+                    f"ClickHouse cost guard rejected {label} before execution: "
+                    f"unable to estimate scan bytes while max_bytes={self.max_bytes} is configured."
+                )
 
 
 def _quote_ch_ident(name: str) -> str:
@@ -494,11 +497,153 @@ def resolve_clickhouse_cost_guard(
 
 
 def _strip_leading_comments(sql_text: str) -> str:
-    return _SQL_LEADING_COMMENT_RE.sub("", sql_text, count=1)
+    idx = 0
+    length = len(sql_text)
+    while idx < length:
+        ch = sql_text[idx]
+        if ch == "\ufeff" or ch.isspace():
+            idx += 1
+            continue
+        if sql_text.startswith("--", idx) or sql_text.startswith("//", idx) or ch == "#":
+            newline = sql_text.find("\n", idx)
+            if newline == -1:
+                return ""
+            idx = newline + 1
+            continue
+        if sql_text.startswith("/*", idx):
+            depth = 1
+            idx += 2
+            while idx < length and depth > 0:
+                if sql_text.startswith("/*", idx):
+                    depth += 1
+                    idx += 2
+                elif sql_text.startswith("*/", idx):
+                    depth -= 1
+                    idx += 2
+                else:
+                    idx += 1
+            if depth > 0:
+                raise ClickHouseCostGuardError(
+                    "ClickHouse cost guard rejected query before execution: unclosed block comment."
+                )
+            continue
+        break
+    return sql_text[idx:]
+
+
+def _scan_clickhouse_tokens(sql_text: str) -> tuple[int, list[tuple[int, int, str, int]]]:
+    """Return `(last_meaningful_end, top_level_words)` ignoring comments and trailing semicolons."""
+    idx = 0
+    length = len(sql_text)
+    paren_depth = 0
+    last_end = 0
+    top_words: list[tuple[int, int, str, int]] = []
+    while idx < length:
+        ch = sql_text[idx]
+        if ch == "\ufeff" or ch.isspace():
+            idx += 1
+            continue
+        if ch == ";":
+            if paren_depth > 0:
+                last_end = idx + 1
+            idx += 1
+            continue
+        if sql_text.startswith("--", idx) or sql_text.startswith("//", idx) or ch == "#":
+            newline = sql_text.find("\n", idx)
+            idx = length if newline == -1 else newline + 1
+            continue
+        if sql_text.startswith("/*", idx):
+            depth = 1
+            idx += 2
+            while idx < length and depth > 0:
+                if sql_text.startswith("/*", idx):
+                    depth += 1
+                    idx += 2
+                elif sql_text.startswith("*/", idx):
+                    depth -= 1
+                    idx += 2
+                else:
+                    idx += 1
+            if depth > 0:
+                raise ClickHouseCostGuardError(
+                    "ClickHouse cost guard rejected query before execution: unclosed block comment."
+                )
+            continue
+        if ch in {"'", '"', "`"}:
+            quote_ch = ch
+            start = idx
+            idx += 1
+            while idx < length:
+                cur = sql_text[idx]
+                if cur == "\\" and quote_ch != "`" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if cur == quote_ch:
+                    if idx + 1 < length and sql_text[idx + 1] == quote_ch:
+                        idx += 2
+                        continue
+                    idx += 1
+                    break
+                idx += 1
+            last_end = idx
+            if paren_depth == 0:
+                top_words.append((start, idx, sql_text[start:idx], len(top_words)))
+            continue
+        if ch == "(":
+            paren_depth += 1
+            idx += 1
+            last_end = idx
+            continue
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            idx += 1
+            last_end = idx
+            continue
+        if ch.isalnum() or ch == "_":
+            start = idx
+            idx += 1
+            while idx < length and (sql_text[idx].isalnum() or sql_text[idx] == "_"):
+                idx += 1
+            last_end = idx
+            if paren_depth == 0:
+                top_words.append((start, idx, sql_text[start:idx], len(top_words)))
+            continue
+        idx += 1
+        last_end = idx
+    return last_end, top_words
+
+
+def _normalize_sql_for_explain(sql_text: str) -> str:
+    last_end, top_words = _scan_clickhouse_tokens(sql_text)
+    trimmed = sql_text[:last_end].rstrip()
+    if (
+        len(top_words) >= 2
+        and top_words[-2][2].upper() == "FORMAT"
+        and top_words[-1][1] == last_end
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top_words[-1][2])
+    ):
+        trimmed = sql_text[: top_words[-2][0]].rstrip()
+    return trimmed
+
+
+def _prepare_estimatable_sql(sql_text: str) -> str | None:
+    cleaned = _strip_leading_comments(sql_text)
+    if not cleaned:
+        return None
+    analyze_match = _EXPLAIN_ANALYZE_RE.match(cleaned)
+    if analyze_match is not None:
+        return _prepare_estimatable_sql(cleaned[analyze_match.end() :])
+    table_match = _TABLE_PREFIX_RE.match(cleaned)
+    if table_match is not None:
+        target = _normalize_sql_for_explain(cleaned[table_match.end() :])
+        return f"SELECT * FROM {target}" if target else None
+    if cleaned.startswith("(") or _SELECT_PREFIX_RE.match(cleaned):
+        return _normalize_sql_for_explain(cleaned)
+    return None
 
 
 def _is_estimatable_query(sql_text: str) -> bool:
-    return bool(_SELECT_PREFIX_RE.match(_strip_leading_comments(sql_text)))
+    return _prepare_estimatable_sql(sql_text) is not None
 
 
 def _default_http_query(
@@ -590,7 +735,8 @@ def _estimate_query_cost(
     include_bytes: bool,
     timeout_seconds: float,
 ) -> ClickHouseCostEstimate:
-    cleaned = sql_text.strip().rstrip(";")
+    prepared = _prepare_estimatable_sql(sql_text)
+    cleaned = prepared if prepared is not None else _normalize_sql_for_explain(sql_text)
     explain_resp = query_fn(
         info,
         f"EXPLAIN ESTIMATE {cleaned}",
@@ -600,35 +746,52 @@ def _estimate_query_cost(
     )
     rows_total = 0
     tables: list[tuple[str, str]] = []
-    seen_tables: set[tuple[str, str]] = set()
+    table_counts: dict[tuple[str, str], int] = {}
     for entry in explain_resp.get("data") or []:
         if not isinstance(entry, dict):
             continue
         rows_total += int(entry.get("rows") or 0)
         db_name = str(entry.get("database") or "").strip()
         tbl_name = str(entry.get("table") or "").strip()
-        if db_name and tbl_name and (db_name, tbl_name) not in seen_tables:
-            seen_tables.add((db_name, tbl_name))
-            tables.append((db_name, tbl_name))
+        if db_name and tbl_name:
+            pair = (db_name, tbl_name)
+            if pair not in table_counts:
+                tables.append(pair)
+                table_counts[pair] = 0
+            table_counts[pair] += 1
 
     bytes_total: int | None = None
     if include_bytes:
         if not tables:
-            bytes_total = 0
+            bytes_total = None if rows_total > 0 else 0
         else:
             pairs_sql = ", ".join(
                 f"({_sql_string_literal(db)}, {_sql_string_literal(tbl)})" for db, tbl in tables
             )
             parts_resp = query_fn(
                 info,
-                "SELECT coalesce(sum(data_uncompressed_bytes), 0) AS bytes "
-                f"FROM system.parts WHERE active = 1 AND (database, table) IN ({pairs_sql})",
+                "SELECT database, table, coalesce(sum(data_uncompressed_bytes), 0) AS bytes "
+                f"FROM system.parts WHERE active = 1 AND (database, table) IN ({pairs_sql}) "
+                "GROUP BY database, table",
                 database="system",
                 settings={"readonly": 1, "max_execution_time": max(1, math.ceil(timeout_seconds))},
                 timeout_seconds=timeout_seconds,
             )
-            data = parts_resp.get("data") or []
-            bytes_total = int(data[0].get("bytes") or 0) if data and isinstance(data[0], dict) else 0
+            data = [row for row in (parts_resp.get("data") or []) if isinstance(row, dict)]
+            if data and all("database" in row and "table" in row for row in data):
+                bytes_by_table = {
+                    (str(row["database"]), str(row["table"])): int(row.get("bytes") or 0)
+                    for row in data
+                }
+                bytes_total = sum(
+                    bytes_by_table.get(pair, 0) * count for pair, count in table_counts.items()
+                )
+            elif data:
+                raw_bytes = int(data[0].get("bytes") or 0)
+                multiplier = sum(table_counts.values()) if len(table_counts) == 1 else 1
+                bytes_total = raw_bytes * multiplier
+            else:
+                bytes_total = 0
 
     return ClickHouseCostEstimate(rows=rows_total, bytes=bytes_total, tables=tables)
 
@@ -1331,6 +1494,25 @@ class ClickHouseShadowBackend:
 
         if self.cost_guard.enabled:
             cloned = [str(name) for name in (ctx.metadata.get("cloned_relations") or []) if name]
+            if not cloned:
+                cloned = [
+                    name
+                    for name, _engine in _list_clickhouse_relations(
+                        info,
+                        self._query_fn,
+                        shadow_db,
+                        timeout_seconds=self._remaining_timeout(deadline, "cost guard table list"),
+                    )
+                ]
+            if not cloned:
+                return ShadowExecutionResult(
+                    failure_reasons=[
+                        (
+                            "ClickHouse cost guard rejected ClickHouse shadow execution before "
+                            "execution: no cloned relations available to estimate scan cost."
+                        )
+                    ]
+                )
             try:
                 estimate = _estimate_database_scan_cost(
                     info,
