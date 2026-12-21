@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import time
 from uuid import uuid4
 
 import pytest
 
-from src.adapters.databricks_spark import DatabricksJobsClient, DatabricksSparkBackend
+from src.adapters.databricks_spark import (
+    DatabricksJobsClient,
+    DatabricksJobsError,
+    DatabricksSparkBackend,
+)
 from src.adapters.remote_spark import RemoteSparkJobRequest, RemoteSparkJobState
 
 _CREDENTIALS = ("DATABRICKS_HOST", "DATABRICKS_TOKEN")
 _EXPECTED = {"rows": 8, "total": 28}
+_AMBIGUOUS_IMPORT = re.compile(
+    r"(?:HTTP (?:429|500|502|503|504)\.|timed out\.|HTTP transport\.)$"
+)
 _SOURCE = """\
 import json
 from pyspark.sql import SparkSession
@@ -29,6 +37,35 @@ def _credentials_available() -> bool:
     return all(os.environ.get(key, "").strip() for key in _CREDENTIALS)
 
 
+def _stage_smoke_script(client: DatabricksJobsClient, script_path: str, source: str) -> None:
+    body = {
+        "path": script_path,
+        "format": "AUTO",
+        "content": base64.b64encode(source.encode()).decode(),
+        "overwrite": False,
+    }
+    for attempt in range(3):
+        try:
+            client.request("POST", "/api/2.0/workspace/import", body=body, retry=False)
+            break
+        except DatabricksJobsError as exc:
+            if not _AMBIGUOUS_IMPORT.search(str(exc)):
+                raise
+            script = client.request(
+                "GET",
+                "/api/2.0/workspace/get-status",
+                query={"path": script_path},
+                allow_missing=True,
+            )
+            if script and script.get("object_type") == "FILE":
+                return
+            if script is not None or attempt == 2:
+                raise
+    script = client.request("GET", "/api/2.0/workspace/get-status", query={"path": script_path})
+    if not script or script.get("object_type") != "FILE":
+        raise RuntimeError("Databricks smoke requires the staged Python source to be a FILE.")
+
+
 def _run_smoke() -> dict[str, int]:
     if not _credentials_available():
         raise SystemExit("Set DATABRICKS_HOST and DATABRICKS_TOKEN to run the live smoke.")
@@ -40,19 +77,7 @@ def _run_smoke() -> dict[str, int]:
     script_name = f"dataops_harness_smoke_{nonce}.py"
     script_path = f"{workspace_root}/{script_name}"
     try:
-        client.request(
-            "POST",
-            "/api/2.0/workspace/import",
-            body={
-                "path": script_path,
-                "format": "AUTO",
-                "content": base64.b64encode(_SOURCE.encode()).decode(),
-                "overwrite": False,
-            },
-        )
-        script = client.request("GET", "/api/2.0/workspace/get-status", query={"path": script_path})
-        if not script or script.get("object_type") != "FILE":
-            raise RuntimeError("Databricks smoke requires the staged Python source to be a FILE.")
+        _stage_smoke_script(client, script_path, _SOURCE)
 
         handle = backend.submit(
             RemoteSparkJobRequest(
