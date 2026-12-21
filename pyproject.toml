@@ -28,6 +28,11 @@ dependencies = [
     "setuptools>=70.0.0",
 ]
 
+[project.optional-dependencies]
+clickhouse = [
+    "dbt-clickhouse>=1.8.0,<1.11.0",
+]
+
 [dependency-groups]
 dev = [
     "pgserver>=0.1.0; sys_platform != 'win32'",
