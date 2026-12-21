@@ -40,7 +40,8 @@ _TERMINAL = {
     "TIMEDOUT": (RemoteSparkJobState.TIMED_OUT, 124),
     "TIMED_OUT": (RemoteSparkJobState.TIMED_OUT, 124),
 }
-_DATA_URI = re.compile(r"(?:s3a?|gs|abfss?|adls)://[^/?#]+(?:/[^?#]*)?|dbfs:/[^?#]+")
+_INT32_MAX = 2**31 - 1
+_DATA_URI_SCHEMES = frozenset({"s3", "s3a", "gs", "abfs", "abfss", "adls"})
 _API_PATH = re.compile(r"/api/[0-9]+\.[0-9]+(?:/[a-zA-Z0-9_-]+)+")
 _MISSING_RUN_MESSAGE = re.compile(r"(?i)^run(?: id)?\s+\d+\s+does not exist(?:\.|$)")
 
@@ -293,6 +294,31 @@ def _path_segments(path: str) -> list[str]:
     return parts
 
 
+def _validate_data_path(data_path: str) -> None:
+    if re.search(r"[\x00-\x1f\x7f\\?#%]", data_path):
+        raise ValueError("Databricks jobs require provider-accessible data paths.")
+    for prefix in ("/Volumes/", "/Workspace/"):
+        if data_path.startswith(prefix):
+            _path_segments(data_path[len(prefix) :].removesuffix("/"))
+            return
+    if data_path.startswith("dbfs:/") and not data_path.startswith("dbfs://"):
+        _path_segments(data_path[len("dbfs:/") :].removesuffix("/"))
+        return
+    parsed = urlsplit(data_path)
+    if (
+        parsed.scheme not in _DATA_URI_SCHEMES
+        or not parsed.netloc
+        or not parsed.hostname
+        or re.search(r"\s", parsed.netloc)
+        or (parsed.scheme in {"s3", "s3a", "gs"} and "@" in parsed.netloc)
+        or parsed.password is not None
+        or ":" in (parsed.username or "")
+    ):
+        raise ValueError("Databricks jobs require provider-accessible data paths.")
+    if parsed.path and parsed.path != "/":
+        _path_segments(parsed.path[1:].removesuffix("/"))
+
+
 def _run_id(value: Any) -> int:
     if type(value) is not int or not 0 < value < 2**63:
         raise DatabricksJobsError("Databricks response must include a positive integer run ID.")
@@ -337,13 +363,14 @@ class DatabricksSparkBackend:
         if not path.endswith(".py"):
             raise ValueError("Databricks jobs require a staged .py workspace file.")
         for data_path in (request.raw_dir, request.silver_read_dir, request.silver_output_dir):
-            if data_path and not (
-                data_path.startswith(("/Volumes/", "/Workspace/")) or _DATA_URI.fullmatch(data_path)
-            ):
-                raise ValueError("Databricks jobs require provider-accessible data paths.")
+            if data_path:
+                _validate_data_path(data_path)
+        timeout_seconds = math.ceil(request.timeout_seconds)
+        if timeout_seconds > _INT32_MAX:
+            raise ValueError("Databricks timeout_seconds exceeds int32 maximum.")
         payload: dict[str, Any] = {
             "run_name": request.job_name,
-            "timeout_seconds": math.ceil(request.timeout_seconds),
+            "timeout_seconds": timeout_seconds,
             "tasks": [
                 {
                     "task_key": _TASK,
@@ -454,24 +481,29 @@ class DatabricksSparkBackend:
         if not status.is_terminal:
             raise DatabricksJobsError("Databricks task artifacts require a terminal run.")
         succeeded = status.state is RemoteSparkJobState.SUCCEEDED
-        tasks = run.get("tasks", [])
+        raw_tasks = run.get("tasks")
+        tasks = [] if raw_tasks is None else raw_tasks
         if not isinstance(tasks, list) or not all(isinstance(task, dict) for task in tasks):
             raise DatabricksJobsError("Databricks returned an invalid task list.")
-        task_ids = [task.get("run_id") for task in tasks if task.get("task_key") == _TASK]
-        if not task_ids:
+        matching_tasks = [task for task in tasks if task.get("task_key") == _TASK]
+        if not matching_tasks:
             return _TaskOutput(RemoteSparkArtifacts(), succeeded)
-        if len(task_ids) != 1:
+        if len(matching_tasks) != 1:
             raise DatabricksJobsError("Databricks returned duplicate Spark task identities.")
+        task_run_id = matching_tasks[0].get("run_id")
+        if task_run_id is None and not succeeded:
+            return _TaskOutput(RemoteSparkArtifacts(), succeeded)
         output = (
             self._client.request(
                 "GET",
                 f"{_JOBS}/get-output",
-                query={"run_id": _run_id(task_ids[0])},
+                query={"run_id": _run_id(task_run_id)},
                 allow_missing=not succeeded,
             )
             or {}
         )
-        logs = output.get("logs", "")
+        raw_logs = output.get("logs")
+        logs = "" if raw_logs is None else raw_logs
         if not isinstance(logs, str):
             raise DatabricksJobsError("Databricks returned invalid task logs.")
         regular_logs: list[str] = []
