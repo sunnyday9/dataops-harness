@@ -548,9 +548,11 @@ models:
     ):
         probe_tag = f"cost_guard_{label}_{uuid4().hex}"
         guarded_adapter = ClickHouseAdapter(_LIVE_URL, cost_guard=guard)
+        # Use sum(amount) rather than count() because ClickHouse optimize_trivial_count_query=1
+        # serves MergeTree count() from metadata with 0 estimated scanned rows.
         with pytest.raises(ClickHouseCostGuardError, match=match):
             guarded_adapter.execute_readonly(
-                f"SELECT /* {probe_tag} */ count() FROM `{prod_db}`.`raw_orders`"
+                f"SELECT /* {probe_tag} */ sum(amount) FROM `{prod_db}`.`raw_orders`"
             )
         _exec("SYSTEM FLUSH LOGS", database="system")
         qlog = _exec(

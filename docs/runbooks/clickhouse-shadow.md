@@ -23,6 +23,7 @@ shadow:
 ## Pre-Execution Cost Guard
 
 - `ClickHouseAdapter.execute_readonly(sql)` runs `EXPLAIN ESTIMATE` before executing `SELECT`/`WITH`/`FROM` queries (and queries `system.parts` for `data_uncompressed_bytes` when `max_scan_bytes` is configured). Queries exceeding `max_scan_rows` or `max_scan_bytes` raise `ClickHouseCostGuardError` before the query is sent to ClickHouse.
+- `EXPLAIN ESTIMATE` reflects ClickHouse's planned reads, including metadata optimizations such as `optimize_trivial_count_query=1` (a trivial `SELECT count()` on `MergeTree` estimates `0` scanned rows because ClickHouse answers it from part metadata rather than reading row data).
 - Server-side `max_rows_to_read`, `max_bytes_to_read`, `read_overflow_mode=throw`, and `readonly=1` settings are also sent on read-only probes as defense in depth.
 - `ClickHouseShadowBackend.execute_subset()` checks `system.parts` for the Run's cloned shadow tables before launching `dbt run` and passes `max_rows_to_read` / `max_bytes_to_read` via `custom_settings` in the isolated shadow `profiles.yml`.
 
