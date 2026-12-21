@@ -137,7 +137,7 @@ jobs:
         run: uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000
 
       - name: Build approval daemon image
-        run: docker build --tag dataops-harness:0.3.1 .
+        run: docker build --tag dataops-harness:0.3.2 .
 
       - name: Create kind cluster
         uses: helm/kind-action@v1.15.2
@@ -147,13 +147,13 @@ jobs:
           wait: 120s
 
       - name: Load approval daemon image into kind
-        run: kind load docker-image dataops-harness:0.3.1 --name dataops-approval
+        run: kind load docker-image dataops-harness:0.3.2 --name dataops-approval
 
       - name: Deploy approval daemon and approve a real paused Run
         run: |
           uv run python tests/kind_approval_e2e.py \
             --cluster dataops-approval \
-            --image dataops-harness:0.3.1 \
+            --image dataops-harness:0.3.2 \
             --manifest deploy/k8s/daemon.yaml \
             --emulator-manifest deploy/k8s/kind/feishu-emulator.yaml \
             --fixture-dir "$RUNNER_TEMP/dataops-kind-e2e" \
@@ -224,7 +224,7 @@ jobs:
         run: uv sync --locked --python 3.12
 
       - name: Build Kubernetes Spark runtime image
-        run: docker build --tag dataops-harness:0.3.1 .
+        run: docker build --tag dataops-harness:0.3.2 .
 
       - name: Create kind cluster
         uses: helm/kind-action@v1.15.2
@@ -234,13 +234,13 @@ jobs:
           wait: 120s
 
       - name: Load Kubernetes Spark runtime image into kind
-        run: kind load docker-image dataops-harness:0.3.1 --name dataops-kubernetes-spark
+        run: kind load docker-image dataops-harness:0.3.2 --name dataops-kubernetes-spark
 
       - name: Run Kubernetes Spark kind live gate
         run: |
           uv run python tests/kind_kubernetes_spark_e2e.py \
             --cluster dataops-kubernetes-spark \
-            --image dataops-harness:0.3.1 \
+            --image dataops-harness:0.3.2 \
             --rbac-manifest deploy/k8s/spark-rbac.yaml \
             --fixture-dir deploy/k8s/kind/kubernetes-spark-fixture \
             --artifact-dir "$RUNNER_TEMP/dataops-kind-kubernetes-spark" \

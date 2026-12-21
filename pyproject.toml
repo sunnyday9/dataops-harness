@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dataops-harness"
-version = "0.3.1"
+version = "0.3.2"
 description = "Runtime Agent Harness for troubleshooting and self-healing heterogeneous PySpark, Delta, and dbt-duckdb data pipelines."
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
