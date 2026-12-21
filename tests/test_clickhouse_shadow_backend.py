@@ -300,6 +300,41 @@ def test_cost_guard_rejects_over_budget_rows_and_bytes_before_execution() -> Non
     assert exec_settings["read_overflow_mode"] == "throw"
 
 
+@pytest.mark.parametrize(
+    "sql_text",
+    [
+        "SELECT /* inline */ sum(amount) FROM prod_shop.orders",
+        "SELECT\n  sum(amount)\nFROM prod_shop.orders",
+        "SELECT -- line comment\n  sum(amount) FROM prod_shop.orders",
+        "  /* leading */\n-- another\nSELECT /* inner */ sum(amount) FROM prod_shop.orders",
+        "WITH cte AS (SELECT amount FROM prod_shop.orders)\nSELECT sum(amount) FROM cte",
+    ],
+)
+def test_cost_guard_estimates_select_with_comments_and_newlines(sql_text: str) -> None:
+    recorded, query_fn = _fake_query_engine(est_rows=5000, est_bytes=1024)
+    adapter = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_rows=500),
+        query_fn=query_fn,
+    )
+    with pytest.raises(ClickHouseCostGuardError, match="estimated rows 5000 exceeds limit 500"):
+        adapter.execute_readonly(sql_text)
+    assert len(recorded) == 1
+    assert recorded[0][0].startswith("EXPLAIN ESTIMATE")
+
+
+def test_cost_guard_skips_estimate_for_non_select_statements() -> None:
+    recorded, query_fn = _fake_query_engine(est_rows=5000, est_bytes=1024)
+    adapter = ClickHouseAdapter(
+        "http://default:secret@127.0.0.1:8123/prod_shop",
+        cost_guard=ClickHouseCostGuard(max_rows=500),
+        query_fn=query_fn,
+    )
+    adapter.execute_readonly("/* lead */ SHOW TABLES")
+    adapter.execute_readonly("INSERT INTO prod_shop.t SELECT 1")
+    assert all(not sql.startswith("EXPLAIN ESTIMATE") for sql, _db, _s in recorded)
+
+
 def test_http_client_uses_auth_headers_and_redacts_password() -> None:
     secret = "ch/pass+word=="
     error_payload = f"Auth error echoing {secret}".encode()
