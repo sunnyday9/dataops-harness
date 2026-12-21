@@ -276,7 +276,7 @@ def test_daemon_kubernetes_manifest_contract() -> None:
     containers = pod_spec["containers"]
     assert len(containers) == 1
     container = containers[0]
-    assert container["image"] == "dataops-harness:0.3.1"
+    assert container["image"] == "dataops-harness:0.3.2"
     assert container["imagePullPolicy"] == "IfNotPresent"
     assert container["args"] == [
         "serve",
@@ -370,7 +370,7 @@ def test_kind_emulator_manifest_and_configmap_match_script() -> None:
     assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
 
     container = pod_spec["containers"][0]
-    assert container["image"] == "dataops-harness:0.3.1"
+    assert container["image"] == "dataops-harness:0.3.2"
     assert container["command"] == [
         "/app/.venv/bin/python",
         "/opt/emulator/feishu_emulator.py",
@@ -427,8 +427,8 @@ def test_kind_approval_ci_job_contract() -> None:
         "uv python install 3.12",
         "uv sync --locked --python 3.12",
         "uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000",
-        "docker build --tag dataops-harness:0.3.1 .",
-        "kind load docker-image dataops-harness:0.3.1 --name dataops-approval",
+        "docker build --tag dataops-harness:0.3.2 .",
+        "kind load docker-image dataops-harness:0.3.2 --name dataops-approval",
     ):
         assert command in run_script
 
@@ -443,7 +443,7 @@ def test_kind_approval_ci_job_contract() -> None:
     e2e_command = e2e_step["run"]
     for argument in (
         "--cluster dataops-approval",
-        "--image dataops-harness:0.3.1",
+        "--image dataops-harness:0.3.2",
         "--manifest deploy/k8s/daemon.yaml",
         "--emulator-manifest deploy/k8s/kind/feishu-emulator.yaml",
         '--fixture-dir "$RUNNER_TEMP/dataops-kind-e2e"',
@@ -583,7 +583,7 @@ def test_e2e_helpers_build_signed_card_action_and_validate_health_budget() -> No
 
     args = _E2E.build_parser().parse_args([])
     assert args.cluster == "dataops-approval"
-    assert args.image == "dataops-harness:0.3.1"
+    assert args.image == "dataops-harness:0.3.2"
     assert args.manifest == Path("deploy/k8s/daemon.yaml")
     assert args.emulator_manifest == Path("deploy/k8s/kind/feishu-emulator.yaml")
     assert args.emulator_script == Path("deploy/k8s/kind/feishu_emulator.py")
@@ -732,7 +732,7 @@ def test_approval_plane_adr_and_container_runbook_contract() -> None:
         "docker build",
         "docker run",
         "kubectl apply -f deploy/k8s/daemon.yaml",
-        "dataops-harness:0.3.1",
+        "dataops-harness:0.3.2",
         "kind",
         "healthz",
         "dataops-harness-approval-secrets",
@@ -759,7 +759,8 @@ def test_readme_release_notes_and_version_metadata() -> None:
         "docs/runbooks/kubernetes-spark.md",
         "docs/releases/v0.3.0.md",
         "docs/releases/v0.3.1.md",
-        "docker build --tag dataops-harness:0.3.1 .",
+        "docs/releases/v0.3.2.md",
+        "docker build --tag dataops-harness:0.3.2 .",
         "kubectl apply -f deploy/k8s/daemon.yaml",
         "deploy/k8s/spark-rbac.yaml",
         "kind-kubernetes-spark",
@@ -808,13 +809,13 @@ def test_readme_release_notes_and_version_metadata() -> None:
             assert f"resolves #{issue_number}" not in normalized
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.3.1"
+    assert pyproject["project"]["version"] == "0.3.2"
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     project_packages = [
         package for package in lock["package"] if package.get("name") == "dataops-harness"
     ]
     assert len(project_packages) == 1
-    assert project_packages[0]["version"] == "0.3.1"
+    assert project_packages[0]["version"] == "0.3.2"
 
 
 def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
@@ -857,7 +858,7 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
     for term in (
         "kubernetes remote spark backend runbook",
         "## setup",
-        "docker build --tag dataops-harness:0.3.1 .",
+        "docker build --tag dataops-harness:0.3.2 .",
         "deploy/k8s/spark-rbac.yaml",
         "namespace-scoped rbac",
         "dataops-harness-spark-controller",
@@ -865,7 +866,7 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
         "no `clusterrole`",
         "pods/exec",
         "kind create cluster --name dataops-kubernetes-spark",
-        "kind load docker-image dataops-harness:0.3.1 --name dataops-kubernetes-spark",
+        "kind load docker-image dataops-harness:0.3.2 --name dataops-kubernetes-spark",
         "tests/kind_kubernetes_spark_e2e.py",
         "kind-kubernetes-spark",
         "kubectl auth can-i",
@@ -886,6 +887,7 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
         "docs/adr/0008-remote-spark-backends.md",
         "docs/runbooks/kubernetes-spark.md",
         "docs/releases/v0.3.1.md",
+        "docs/releases/v0.3.2.md",
     ):
         assert term in readme, f"README Remote Spark coverage missing: {term}"
 
@@ -931,6 +933,7 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
         "src/adapters/remote_spark.py",
         "src/adapters/kubernetes_spark.py",
         "src/adapters/kubernetes_spark_runner.py",
+        "src/adapters/databricks_spark.py",
     ):
         assert watched_path in formal_md
         assert (REPO_ROOT / watched_path).is_file()
@@ -946,3 +949,46 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
         check=False,
     )
     assert ancestor.returncode == 0, f"Sync commit {sync_sha} must descend from dfd8d03."
+
+
+def test_databricks_release_gate_docs_and_workflow() -> None:
+    workflow_path = REPO_ROOT / ".github/workflows/databricks-live.yml"
+    assert workflow_path.is_file()
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    triggers = workflow.get("on", workflow.get(True, {}))
+    assert "workflow_dispatch" in triggers
+    assert triggers["push"]["tags"] == ["v0.3.2"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+    job = workflow["jobs"]["databricks-live"]
+    assert job["timeout-minutes"] == 30
+    steps = job["steps"]
+    secret_check = next(
+        step for step in steps if step.get("name") == "Verify Databricks secrets are configured"
+    )
+    assert "DATABRICKS_HOST" in secret_check["run"]
+    assert "DATABRICKS_TOKEN" in secret_check["run"]
+    assert "exit 1" in secret_check["run"]
+    upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v7")
+    assert upload["if"] == "always()"
+    assert upload["with"]["name"] == "databricks-live-evidence"
+
+    adr_text = (REPO_ROOT / "docs/adr/0008-remote-spark-backends.md").read_text(encoding="utf-8")
+    assert "## Databricks Free Edition Backend" in adr_text
+    assert "databricks-live.yml" in adr_text
+    assert "databricks_spark.py" in adr_text
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for term in (
+        "### Databricks Free Edition",
+        "DATABRICKS_HOST",
+        "DATABRICKS_TOKEN",
+        "databricks-live.yml",
+        "docs/releases/v0.3.2.md",
+        "docs/spikes/databricks-free-edition.md",
+    ):
+        assert term in readme_text
+
+    release_text = (REPO_ROOT / "docs/releases/v0.3.2.md").read_text(encoding="utf-8")
+    for term in ("v0.3.2", "databricks-live.yml", "databricks-live-evidence", "#51", "#40"):
+        assert term in release_text
