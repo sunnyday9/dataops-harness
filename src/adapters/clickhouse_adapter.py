@@ -171,6 +171,13 @@ def _reject_non_finite_json(value: str) -> Any:
     raise ValueError(f"Non-finite JSON constant is not allowed: {value}")
 
 
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float is not allowed: {raw}")
+    return value
+
+
 class _DeadlineRawIO(io.RawIOBase):
     def __init__(self, owner: _DeadlineSocket) -> None:
         self._owner = owner
@@ -630,7 +637,17 @@ def _normalize_sql_for_explain(sql_text: str) -> str:
         and top_words[-1][1] == last_end
         and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top_words[-1][2])
     ):
-        trimmed = sql_text[: top_words[-2][0]].rstrip()
+        between = sql_text[top_words[-2][1] : top_words[-1][0]]
+        prev_gap = sql_text[top_words[-3][1] : top_words[-2][0]] if len(top_words) >= 3 else ""
+        prev_word = top_words[-3][2].upper() if len(top_words) >= 3 else ""
+        disallowed_prev = {"BY", "SELECT", "GROUP", "ORDER", "HAVING", "WHERE", "ON", "AS", "FROM"}
+        if (
+            "," not in between
+            and _strip_leading_comments(between) == ""
+            and "," not in prev_gap
+            and prev_word not in disallowed_prev
+        ):
+            trimmed = sql_text[: top_words[-2][0]].rstrip()
     return trimmed
 
 
@@ -726,7 +743,11 @@ def _default_http_query(
     if not raw.strip():
         return {"meta": [], "data": [], "rows": 0}
     try:
-        payload = json.loads(raw, parse_constant=_reject_non_finite_json)
+        payload = json.loads(
+            raw,
+            parse_constant=_reject_non_finite_json,
+            parse_float=_parse_finite_float,
+        )
     except ValueError as exc:
         raise ClickHouseError("ClickHouse returned invalid JSON.") from exc
     if not isinstance(payload, dict):
@@ -1191,11 +1212,20 @@ def _collect_dbt_child_databases(target_dir: Path, shadow_db: str) -> list[str]:
     for node in nodes.values():
         if not isinstance(node, dict):
             continue
+        if node.get("resource_type") == "operation":
+            continue
+        cfg = node.get("config")
+        if isinstance(cfg, dict) and cfg.get("enabled") is False:
+            continue
         raw_schema = str(node.get("schema") or "").strip()
         if raw_schema.startswith(prefix) and raw_schema not in seen:
             seen.add(raw_schema)
             found.append(raw_schema)
     return found
+
+
+_HOOK_COMMENT_RE = re.compile(r"/\*.*?\*/|--[^\n]*|//[^\n]*|#[^\n]*", re.DOTALL)
+_MACRO_CALL_RE = re.compile(r"\{\{[-+\s]*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 
 
 def _extract_hook_sqls(cfg: dict[str, Any]) -> list[str]:
@@ -1215,14 +1245,61 @@ def _extract_hook_sqls(cfg: dict[str, Any]) -> list[str]:
     return sqls
 
 
-def _hook_targets_protected_or_prod(hook_sql: str, prod_db: str) -> str | None:
-    if not _HOOK_MUTATION_RE.search(hook_sql):
-        return None
-    for candidate in sorted({prod_db, *_CH_PROTECTED_DBS}):
-        if not candidate:
+def _expand_direct_macro_sqls(payload: dict[str, Any], seed_sql: str) -> list[str]:
+    macros = payload.get("macros")
+    if not isinstance(macros, dict) or not seed_sql:
+        return [seed_sql]
+    by_name: dict[str, list[str]] = {}
+    for macro_obj in macros.values():
+        if not isinstance(macro_obj, dict):
             continue
+        name = str(macro_obj.get("name") or "").strip()
+        body = macro_obj.get("macro_sql")
+        if name and isinstance(body, str) and body.strip():
+            by_name.setdefault(name, []).append(body)
+    expanded: list[str] = [seed_sql]
+    visited: set[str] = set()
+    queue: list[str] = [seed_sql]
+    while queue:
+        current = queue.pop()
+        for match in _MACRO_CALL_RE.finditer(current):
+            macro_name = match.group(1)
+            if macro_name in visited:
+                continue
+            visited.add(macro_name)
+            for body in by_name.get(macro_name, []):
+                expanded.append(body)
+                queue.append(body)
+    return expanded
+
+
+def _hook_targets_protected_or_prod(hook_sql: str, prod_db: str) -> str | None:
+    stripped = _HOOK_COMMENT_RE.sub(" ", hook_sql)
+    if not _HOOK_MUTATION_RE.search(stripped):
+        return None
+    normalized = re.sub(r"\s*\.\s*", ".", stripped)
+    prod_escaped = re.escape(prod_db) if prod_db else ""
+    if prod_escaped:
+        # Match prod_db or prod_db_<suffix>, bare or backtick/double-quoted, with dot or DATABASE DDL.
+        prod_ident = rf'(?:`({prod_escaped}(?:_[^`]+)?)`|"({prod_escaped}(?:_[^"]+)?)"|\b({prod_escaped}(?:_[A-Za-z0-9_]+)?)\b)'
+        dot_match = re.search(rf"{prod_ident}\.", normalized, re.IGNORECASE)
+        if dot_match is not None:
+            return next(g for g in dot_match.groups() if g)
+        db_match = re.search(
+            rf"\bDATABASE\s+(?:IF\s+EXISTS\s+)?{prod_ident}",
+            normalized,
+            re.IGNORECASE,
+        )
+        if db_match is not None:
+            return next(g for g in db_match.groups() if g)
+    for candidate in sorted(_CH_PROTECTED_DBS):
         escaped = re.escape(candidate)
-        if re.search(rf"(?:`{escaped}`|\b{escaped})\s*\.", hook_sql, re.IGNORECASE):
+        cand_ident = rf'(?:`{escaped}`|"{escaped}"|\b{escaped}\b)'
+        if re.search(rf"{cand_ident}\.", normalized, re.IGNORECASE) or re.search(
+            rf"\bDATABASE\s+(?:IF\s+EXISTS\s+)?{cand_ident}",
+            normalized,
+            re.IGNORECASE,
+        ):
             return candidate
     return None
 
@@ -1281,13 +1358,20 @@ def _validate_dbt_manifest_isolation(
                     f"non-shadow database {compiled_db!r} "
                     f"(expected {shadow_db!r} or '{shadow_db}_*')."
                 )
-        for hook_sql in _extract_hook_sqls(cfg):
-            hit_db = _hook_targets_protected_or_prod(hook_sql, prod_db)
-            if hit_db is not None:
-                violations.append(
-                    f"Shadow isolation violation: dbt {resource_type} {label!r} hook mutates "
-                    f"protected/production database {hit_db!r}."
-                )
+        hook_candidates = _extract_hook_sqls(cfg)
+        if resource_type == "operation":
+            raw_code = node.get("raw_code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                hook_candidates.append(raw_code)
+        for hook_sql in hook_candidates:
+            for expanded_sql in _expand_direct_macro_sqls(payload, hook_sql):
+                hit_db = _hook_targets_protected_or_prod(expanded_sql, prod_db)
+                if hit_db is not None:
+                    violations.append(
+                        f"Shadow isolation violation: dbt {resource_type} {label!r} hook mutates "
+                        f"protected/production database {hit_db!r}."
+                    )
+                    break
     return violations
 
 
@@ -1585,6 +1669,7 @@ class ClickHouseShadowBackend:
         metadata: dict[str, Any] = {
             "cloned_relations": cloned_relations,
             "cloned_schema_pairs": cloned_schema_pairs,
+            "dbt_started": False,
             **_sanitize_connection_metadata(info),
         }
         if child_databases:
@@ -1618,35 +1703,78 @@ class ClickHouseShadowBackend:
         deadline = time.monotonic() + self.execution_timeout_seconds
 
         if self.cost_guard.enabled:
-            cloned = [str(name) for name in (ctx.metadata.get("cloned_relations") or []) if name]
-            if not cloned:
-                cloned = [
-                    name
-                    for name, _engine in _list_clickhouse_relations(
+            dbs_to_estimate: list[str] = [shadow_db]
+            for pair in ctx.metadata.get("cloned_schema_pairs") or []:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[1]:
+                    cand = str(pair[1])
+                    if cand not in dbs_to_estimate:
+                        dbs_to_estimate.append(cand)
+            for child in ctx.metadata.get("child_databases") or []:
+                if child:
+                    cand = str(child)
+                    if cand not in dbs_to_estimate:
+                        dbs_to_estimate.append(cand)
+
+            total_rows = 0
+            total_bytes = 0
+            all_tables: list[tuple[str, str]] = []
+            try:
+                for db_name in dbs_to_estimate:
+                    if db_name == shadow_db:
+                        db_tables = [
+                            str(name) for name in (ctx.metadata.get("cloned_relations") or []) if name
+                        ]
+                        if not db_tables:
+                            db_tables = [
+                                name
+                                for name, _engine in _list_clickhouse_relations(
+                                    info,
+                                    self._query_fn,
+                                    db_name,
+                                    timeout_seconds=self._remaining_timeout(
+                                        deadline, "cost guard table list"
+                                    ),
+                                )
+                            ]
+                    else:
+                        db_tables = [
+                            name
+                            for name, _engine in _list_clickhouse_relations(
+                                info,
+                                self._query_fn,
+                                db_name,
+                                timeout_seconds=self._remaining_timeout(
+                                    deadline, "cost guard table list"
+                                ),
+                            )
+                        ]
+                    if not db_tables:
+                        continue
+                    db_est = _estimate_database_scan_cost(
                         info,
                         self._query_fn,
-                        shadow_db,
-                        timeout_seconds=self._remaining_timeout(deadline, "cost guard table list"),
+                        db_name,
+                        db_tables,
+                        timeout_seconds=self._remaining_timeout(deadline, "cost guard estimate"),
                     )
-                ]
-            if not cloned:
-                return ShadowExecutionResult(
-                    failure_reasons=[
-                        (
-                            "ClickHouse cost guard rejected ClickHouse shadow execution before "
-                            "execution: no cloned relations available to estimate scan cost."
-                        )
-                    ]
+                    total_rows += db_est.rows
+                    total_bytes += db_est.bytes or 0
+                    all_tables.extend(db_est.tables)
+                if not all_tables:
+                    return ShadowExecutionResult(
+                        failure_reasons=[
+                            (
+                                "ClickHouse cost guard rejected ClickHouse shadow execution before "
+                                "execution: no cloned relations available to estimate scan cost."
+                            )
+                        ]
+                    )
+                combined_estimate = ClickHouseCostEstimate(
+                    rows=total_rows,
+                    bytes=total_bytes,
+                    tables=all_tables,
                 )
-            try:
-                estimate = _estimate_database_scan_cost(
-                    info,
-                    self._query_fn,
-                    shadow_db,
-                    cloned,
-                    timeout_seconds=self._remaining_timeout(deadline, "cost guard estimate"),
-                )
-                self.cost_guard.check(estimate, label="ClickHouse shadow execution")
+                self.cost_guard.check(combined_estimate, label="ClickHouse shadow execution")
             except ClickHouseCostGuardError as exc:
                 return ShadowExecutionResult(failure_reasons=[str(exc)])
 
@@ -1656,6 +1784,7 @@ class ClickHouseShadowBackend:
         log_dir = ctx.shadow_root / "_dbt_logs"
         target_dir.mkdir(parents=True, exist_ok=True)
         log_dir.mkdir(parents=True, exist_ok=True)
+        dbt_started = False
 
         try:
             if (
@@ -1695,6 +1824,8 @@ class ClickHouseShadowBackend:
                 if violations:
                     return ShadowExecutionResult(failure_reasons=violations)
 
+            dbt_started = True
+            ctx.metadata["dbt_started"] = True
             outcome = run_dbt_subset_commands(
                 code_workspace=ctx.worktree_dir,
                 changed_files=changed_files,
@@ -1720,13 +1851,14 @@ class ClickHouseShadowBackend:
                 failure_reasons=[_redact_secret(str(exc), info.password)]
             )
         finally:
-            existing_children = [
-                str(item) for item in (ctx.metadata.get("child_databases") or []) if item
-            ]
-            discovered_children = _collect_dbt_child_databases(target_dir, shadow_db)
-            merged_children = list(dict.fromkeys([*existing_children, *discovered_children]))
-            if merged_children:
-                ctx.metadata["child_databases"] = merged_children
+            if dbt_started:
+                existing_children = [
+                    str(item) for item in (ctx.metadata.get("child_databases") or []) if item
+                ]
+                discovered_children = _collect_dbt_child_databases(target_dir, shadow_db)
+                merged_children = list(dict.fromkeys([*existing_children, *discovered_children]))
+                if merged_children:
+                    ctx.metadata["child_databases"] = merged_children
 
         assert outcome is not None
         _ran, dbt_run_ok, dbt_test_ok, stdout, stderr, failure_reasons = outcome
@@ -1882,8 +2014,10 @@ class ClickHouseShadowBackend:
             recorded_children = [
                 str(item) for item in (ctx.metadata.get("child_databases") or []) if item
             ]
-            manifest_children = _collect_dbt_child_databases(
-                ctx.shadow_root / "_dbt_target", target_db
+            manifest_children = (
+                []
+                if ctx.metadata.get("dbt_started") is False
+                else _collect_dbt_child_databases(ctx.shadow_root / "_dbt_target", target_db)
             )
             dbs_to_drop = list(
                 dict.fromkeys([target_db, *recorded_children, *manifest_children])
@@ -1905,7 +2039,7 @@ class ClickHouseShadowBackend:
                         f"DROP DATABASE IF EXISTS {_quote_ch_ident(db_name)} SYNC",
                         timeout_seconds=remaining,
                     )
-                except ClickHouseError as exc:
+                except (ClickHouseError, ValueError) as exc:
                     drop_errors.append(f"{db_name}: {_redact_secret(str(exc), info.password)}")
             if not drop_errors and time.monotonic() >= deadline:
                 drop_errors.append(

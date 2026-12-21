@@ -1228,6 +1228,236 @@ def test_runner_and_tool_registry_wire_clickhouse_adapter_and_dialect(
     assert "ClickHouseAdapter is not configured" in err_res.output
 
 
+def test_r2_selected_fixes_red_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.adapters import clickhouse_adapter as ch
+    from src.adapters._shadow_models import ShadowContext
+    from src.core.runner import RunRuntimeConfig, assemble_run_runtime
+    from src.hooks.policy_rbac import PolicyRbacHook
+    from src.hooks.sql_guard import SqlGuardHook
+    from src.tools.registry import ToolRegistry
+
+    # #6: ORDER BY format, csv must NOT be truncated.
+    assert (
+        ch._prepare_estimatable_sql("SELECT sum(amount) FROM orders ORDER BY format, csv")
+        == "SELECT sum(amount) FROM orders ORDER BY format, csv"
+    )
+
+    # #9: JSON exponent overflow 1e999 must be rejected as invalid JSON.
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _serve_overflow() -> None:
+        conn, _ = srv.accept()
+        conn.recv(4096)
+        body = b'{"meta":[{"name":"x"}],"data":[{"x":1e999}],"rows":1}'
+        conn.sendall(
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        conn.close()
+        srv.close()
+
+    Thread(target=_serve_overflow, daemon=True).start()
+    with pytest.raises(ClickHouseError, match="invalid JSON"):
+        _default_http_query(
+            ClickHouseConnectionInfo(host="127.0.0.1", port=port, prod_database="prod_shop"),
+            "SELECT 1",
+            timeout_seconds=1.0,
+        )
+
+    # #1: hook lexical forms, operation raw_code (on-run-start/end), and direct macro body.
+    assert ch._hook_targets_protected_or_prod("DROP DATABASE prod_shop", "prod_shop") == "prod_shop"
+    assert ch._hook_targets_protected_or_prod('DROP TABLE "prod_shop"."orders"', "prod_shop") == "prod_shop"
+    assert ch._hook_targets_protected_or_prod("DROP TABLE prod_shop/*c*/.orders", "prod_shop") == "prod_shop"
+    assert ch._hook_targets_protected_or_prod("INSERT INTO prod_shop_metrics.t SELECT 1", "prod_shop") is not None
+
+    manifest_dir = tmp_path / "m_op"
+    manifest_dir.mkdir()
+    (manifest_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "operation.demo.on_run_start": {
+                        "name": "on_run_start",
+                        "resource_type": "operation",
+                        "schema": "shadow_r1",
+                        "raw_code": "INSERT INTO prod_shop.t SELECT 1",
+                        "config": {},
+                    },
+                    "model.demo.m": {
+                        "name": "m",
+                        "resource_type": "model",
+                        "schema": "shadow_r1",
+                        "config": {
+                            "materialized": "table",
+                            "pre-hook": [{"sql": "{{ drop_it() }}"}],
+                        },
+                    },
+                },
+                "macros": {
+                    "macro.demo.drop_it": {
+                        "name": "drop_it",
+                        "macro_sql": "{% macro drop_it() %}DROP TABLE prod_shop.orders{% endmacro %}",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    op_violations = _validate_dbt_manifest_isolation(manifest_dir, "shadow_r1", "prod_shop")
+    assert len(op_violations) == 2
+
+    # #2: Failed manifest validation must NOT populate child_databases or DROP unowned DBs.
+    repo = tmp_path / "repo"
+    _write_manifest_repo(repo, backend="clickhouse", max_scan_rows=1000)
+    proj = discover_project(repo)
+    drops: list[str] = []
+
+    def _q_inj(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        if sql_text.startswith("DROP DATABASE"):
+            drops.append(sql_text)
+        return {"data": []}
+
+    b_inj = ClickHouseShadowBackend(
+        proj,
+        url="http://u:ch-pw@127.0.0.1:8123/prod_shop",
+        dbt_executor=lambda _d, _p, _s, args: subprocess.CompletedProcess(args, 0, "ok", ""),
+        query_fn=_q_inj,
+    )
+    ctx_inj = ShadowContext(
+        run_id="inj",
+        backend_name="clickhouse",
+        worktree_dir=repo,
+        shadow_root=tmp_path / "sr_inj",
+        shadow_schema="shadow_inj",
+        metadata={"cloned_relations": ["raw_orders"], "prod_database": "prod_shop", "dbt_started": False},
+    )
+    tgt_inj = ctx_inj.shadow_root / "_dbt_target"
+    tgt_inj.mkdir(parents=True)
+    (tgt_inj / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.ch.leak": {"name": "leak", "resource_type": "model", "schema": "prod_shop", "config": {"materialized": "table"}},
+                    "model.ch.victim": {"name": "victim", "resource_type": "model", "schema": "shadow_inj_victim", "config": {"materialized": "table"}},
+                    "model.ch.dis": {"name": "dis", "resource_type": "model", "schema": "shadow_inj_disabled", "config": {"enabled": False, "materialized": "table"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_inj = b_inj.execute_subset(
+        ctx_inj,
+        changed_files=["models/m.sql"],
+        affected=AffectedSubgraph(changed_paths=[], spark_jobs=[], dbt_models=["m"], affected_assets=["m"]),
+    )
+    assert not res_inj.passed
+    assert not ctx_inj.metadata.get("child_databases")
+    b_inj.teardown(ctx_inj)
+    assert drops == ["DROP DATABASE IF EXISTS `shadow_inj` SYNC"]
+
+    # #5: execute_subset cost guard must include cloned child DB tables.
+    def _q_cg(_info: Any, sql_text: str, **_kw: Any) -> dict[str, Any]:
+        upper = sql_text.upper()
+        if "FROM SYSTEM.TABLES" in upper and "'shadow_cg_metrics'" in sql_text:
+            return {"data": [{"name": "big_metrics", "engine": "MergeTree"}]}
+        if "FROM SYSTEM.PARTS" in upper:
+            if "'shadow_cg_metrics'" in sql_text:
+                return {"data": [{"rows": "1000000", "bytes": "4096"}]}
+            return {"data": [{"rows": "10", "bytes": "100"}]}
+        return {"data": []}
+
+    b_cg = ClickHouseShadowBackend(
+        proj,
+        url="http://u:ch-pw@127.0.0.1:8123/prod_shop",
+        dbt_executor=lambda _d, _p, _s, args: subprocess.CompletedProcess(args, 0, "ok", ""),
+        query_fn=_q_cg,
+    )
+    ctx_cg = ShadowContext(
+        run_id="cg",
+        backend_name="clickhouse",
+        worktree_dir=repo,
+        shadow_root=tmp_path / "sr_cg",
+        shadow_schema="shadow_cg",
+        metadata={
+            "cloned_relations": ["raw_orders"],
+            "cloned_schema_pairs": [["prod_shop", "shadow_cg"], ["prod_shop_metrics", "shadow_cg_metrics"]],
+            "child_databases": ["shadow_cg_metrics"],
+            "prod_database": "prod_shop",
+        },
+    )
+    ctx_cg.shadow_root.mkdir()
+    res_cg = b_cg.execute_subset(
+        ctx_cg,
+        changed_files=["models/m.sql"],
+        affected=AffectedSubgraph(changed_paths=[], spark_jobs=[], dbt_models=["m"], affected_assets=["m"]),
+    )
+    assert not res_cg.passed
+    assert any("cost guard" in r.lower() for r in res_cg.failure_reasons)
+
+    # #8: teardown must continue dropping remaining DBs even if one child DB name is invalid.
+    td_drops: list[str] = []
+    b_td = ClickHouseShadowBackend(
+        proj,
+        url="http://u:ch-pw@127.0.0.1:8123/prod_shop",
+        query_fn=lambda _i, s, **_k: td_drops.append(s) or {"data": []},
+    )
+    ctx_td = ShadowContext(
+        run_id="td",
+        backend_name="clickhouse",
+        worktree_dir=repo,
+        shadow_root=tmp_path / "sr_td",
+        shadow_schema="shadow_td",
+        metadata={
+            "prod_database": "prod_shop",
+            "child_databases": ["shadow_td_bad\nname", "shadow_td_good"],
+        },
+    )
+    ctx_td.shadow_root.mkdir()
+    with pytest.raises(ClickHouseError, match="Invalid ClickHouse identifier"):
+        b_td.teardown(ctx_td)
+    assert td_drops == [
+        "DROP DATABASE IF EXISTS `shadow_td` SYNC",
+        "DROP DATABASE IF EXISTS `shadow_td_good` SYNC",
+    ]
+    assert ctx_td.shadow_root.exists()
+
+    # #7: backend=duckdb forces duckdb dialect; explicit engine=duckdb rejects ClickHouseAdapter.
+    dk_repo = tmp_path / "dk_repo"
+    _write_manifest_repo(dk_repo, backend="duckdb", sql_dialect="clickhouse")
+    replay = tmp_path / "replay.json"
+    replay.write_text(json.dumps([{"text": "ok", "tool_calls": []}]), encoding="utf-8")
+    monkeypatch.delenv("DATAOPS_CLICKHOUSE_URL", raising=False)
+    rt_dk = assemble_run_runtime(
+        RunRuntimeConfig(
+            workspace=dk_repo,
+            runs_dir=tmp_path / "runs_dk",
+            provider="fake_replay",
+            role="de",
+            resolution_mode="diagnosis_only",
+            replay_script_path=replay,
+        ),
+        run_id="dk_1",
+    )
+    assert any(isinstance(h, SqlGuardHook) and h.dialect == "duckdb" for h in rt_dk.loop.hooks.pre_tool_hooks)
+    assert any(isinstance(h, PolicyRbacHook) and h.dialect == "duckdb" for h in rt_dk.loop.hooks.pre_tool_hooks)
+
+    ch_reg = ToolRegistry(
+        workspace_dir=repo,
+        storage_adapter=ClickHouseAdapter(
+            "http://u:ch-pw@127.0.0.1:8123/prod_shop",
+            query_fn=lambda *_a, **_k: {"data": [{"v": 1}]},
+        ),
+    )
+    dk_err = ch_reg._tool_run_sql_readonly({"sql": "SELECT 1", "engine": "duckdb"})
+    assert dk_err.is_error
+    assert "DuckDBAdapter is not configured" in dk_err.output
+
+
 @_SKIP_LIVE_CH
 def test_clickhouse_container_live_e2e(tmp_path: Path) -> None:
     repo = tmp_path / "ch_repo"
