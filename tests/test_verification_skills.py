@@ -25,6 +25,7 @@ REMOTE_SPARK_WATCHED_PATHS = (
     "src/adapters/remote_spark.py",
     "src/adapters/kubernetes_spark.py",
     "src/adapters/kubernetes_spark_runner.py",
+    "src/adapters/databricks_spark.py",
 )
 FORMAL_WATCHED_PATHS = (
     "src/core/context.py",
