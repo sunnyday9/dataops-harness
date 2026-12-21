@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import ipaddress
 import json
 import math
@@ -26,6 +27,7 @@ from src.adapters.remote_spark import (
 )
 
 _JOBS = "/api/2.2/jobs/runs"
+_RUN_ENDPOINTS = frozenset({f"{_JOBS}/get", f"{_JOBS}/get-output", f"{_JOBS}/cancel", f"{_JOBS}/delete"})
 _TASK = "spark"
 _METRICS = "DATAOPS_SPARK_METRICS="
 _RESPONSE_LIMIT = 32 * 1024 * 1024
@@ -43,7 +45,7 @@ _TERMINAL = {
 _INT32_MAX = 2**31 - 1
 _DATA_URI_SCHEMES = frozenset({"s3", "s3a", "gs", "abfs", "abfss", "adls"})
 _API_PATH = re.compile(r"/api/[0-9]+\.[0-9]+(?:/[a-zA-Z0-9_-]+)+")
-_MISSING_RUN_MESSAGE = re.compile(r"(?i)^run(?: id)?\s+\d+\s+does not exist(?:\.|$)")
+_MISSING_RUN_MESSAGE = re.compile(r"(?i)^run(?: id)?\s+(\d+)\s+does not exist(?:\.|$)")
 
 
 class DatabricksJobsError(RemoteSparkTransportError):
@@ -108,20 +110,103 @@ def _object(raw: bytes | str) -> dict[str, Any]:
 
 
 def _build_redaction_pattern(token: str) -> re.Pattern[str]:
-    json_escaped = "".join(
-        r"\\?/" if ch == "/" else re.escape(json.dumps(ch)[1:-1]) for ch in token
-    )
-    quoted = re.sub(
-        r"%([0-9A-Fa-f]{2})",
-        lambda match: f"(?i:%{match.group(1)})",
-        re.escape(quote(token, safe="")),
-    )
-    variants = dict.fromkeys((quoted, json_escaped, re.escape(token)))
-    return re.compile("|".join(variants))
+    parts: list[str] = []
+    for ch in token:
+        options = [re.escape(ch)]
+        json_char = json.dumps(ch)[1:-1]
+        if json_char != ch:
+            options.append(re.escape(json_char))
+        if ch == "/":
+            options.extend((r"\\/", r"(?i:\\u002f)"))
+        encoded = quote(ch, safe="")
+        if encoded != ch:
+            options.append(
+                re.sub(r"%([0-9A-Fa-f]{2})", lambda m: f"(?i:%{m.group(1)})", re.escape(encoded))
+            )
+        parts.append(options[0] if len(options) == 1 else "(?:" + "|".join(options) + ")")
+    return re.compile("".join(parts))
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    def __init__(self, owner: _DeadlineSocket) -> None:
+        self._owner = owner
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        return self._owner.recv_into(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self._owner.close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._refs = 1
+        self._closed = False
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Databricks HTTP request exceeded deadline.")
+        self._sock.settimeout(remaining)
+        return remaining
+
+    def _check_after(self) -> None:
+        if time.monotonic() >= self._deadline:
+            raise TimeoutError("Databricks HTTP request exceeded deadline.")
+
+    def recv_into(self, buffer: Any) -> int:
+        self._remaining()
+        received = self._sock.recv_into(buffer)
+        self._check_after()
+        return received
+
+    def sendall(self, data: Any) -> None:
+        view = memoryview(data)
+        while view:
+            self._remaining()
+            sent = self._sock.send(view)
+            self._check_after()
+            if sent == 0:
+                raise OSError("Socket connection broken while sending request.")
+            view = view[sent:]
+
+    def send(self, data: Any) -> int:
+        self._remaining()
+        sent = self._sock.send(data)
+        self._check_after()
+        return sent
+
+    def makefile(self, mode: str = "rb", buffering: int = -1) -> io.BufferedReader:
+        if mode != "rb":
+            raise ValueError(f"Unsupported makefile mode: {mode!r}")
+        self._refs += 1
+        return io.BufferedReader(
+            _DeadlineRawIO(self), buffering if buffering > 0 else io.DEFAULT_BUFFER_SIZE
+        )
+
+    def close(self) -> None:
+        if self._closed or self._refs <= 0:
+            return
+        self._refs -= 1
+        if self._refs == 0:
+            self._closed = True
+            self._sock.close()
+
+    def force_close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._refs = 0
+            self._sock.close()
 
 
 def _read_bounded(
-    connection: http.client.HTTPConnection,
     response: http.client.HTTPResponse,
     *,
     limit: int,
@@ -130,14 +215,9 @@ def _read_bounded(
 ) -> bytes:
     chunks: list[bytes] = []
     total = 0
-    raw_stream = getattr(getattr(response, "fp", None), "raw", None)
-    sock = getattr(raw_stream, "_sock", None) or connection.sock
     while not response.isclosed():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if time.monotonic() >= deadline:
             raise TimeoutError("Databricks response body exceeded deadline.")
-        if sock is not None and sock.fileno() != -1:
-            sock.settimeout(remaining)
         want = min(_READ_CHUNK_BYTES, limit + 1 - total)
         chunk = response.read1(want)
         if not chunk:
@@ -217,14 +297,17 @@ class DatabricksJobsClient:
             if timeout <= 0:
                 raise DatabricksJobsError(f"Databricks {method} {path} timed out.")
             connection = connect(self._host, self._port, timeout=timeout)
+            deadline_sock: _DeadlineSocket | None = None
             retry_after = 0.0
             try:
+                connection.connect()
+                deadline_sock = _DeadlineSocket(connection.sock, attempt_deadline)
+                connection.sock = deadline_sock
                 connection.request(method, endpoint, body=raw_body, headers=headers)
                 with connection.getresponse() as response:
                     status = response.status
                     if 200 <= status < 300:
                         raw = _read_bounded(
-                            connection,
                             response,
                             limit=_RESPONSE_LIMIT,
                             deadline=attempt_deadline,
@@ -232,7 +315,12 @@ class DatabricksJobsClient:
                         )
                         return _object(raw) if raw else {}
                     if allow_missing and self._is_missing(
-                        connection, response, deadline=attempt_deadline
+                        response,
+                        method=method,
+                        path=path,
+                        query=query,
+                        body=body,
+                        deadline=attempt_deadline,
                     ):
                         return None
                     error = f"Databricks {method} {path} returned HTTP {status}."
@@ -247,6 +335,8 @@ class DatabricksJobsClient:
                 error = f"Databricks {method} {path} failed at the HTTP transport."
             finally:
                 connection.close()
+                if deadline_sock is not None:
+                    deadline_sock.force_close()
             # Submit has an idempotency token, and cancellation and deletion target one run ID.
             if attempt + 1 < attempts:
                 remaining = max(0.0, deadline - time.monotonic())
@@ -256,32 +346,47 @@ class DatabricksJobsClient:
 
     @staticmethod
     def _is_missing(
-        connection: http.client.HTTPConnection,
         response: http.client.HTTPResponse,
         *,
+        method: str,
+        path: str,
+        query: dict[str, int | str] | None,
+        body: dict[str, Any] | None,
         deadline: float,
     ) -> bool:
         if response.status not in (400, 404):
             return False
         try:
             raw = _read_bounded(
-                connection,
                 response,
                 limit=_ERROR_BODY_LIMIT,
                 deadline=deadline,
                 limit_message="Databricks error response exceeded 16 KiB.",
             )
             payload = _object(raw)
-        except (DatabricksJobsError, http.client.HTTPException):
+        except DatabricksJobsError:
             return False
         code = payload.get("error_code")
-        if code in ("RESOURCE_DOES_NOT_EXIST", "RUN_NOT_FOUND"):
-            return True
         message = payload.get("message")
+        expected_run_id = (
+            (query or {}).get("run_id") if method == "GET" else (body or {}).get("run_id")
+        )
+        match = (
+            _MISSING_RUN_MESSAGE.match(message.strip()) if isinstance(message, str) else None
+        )
+        if code in ("RESOURCE_DOES_NOT_EXIST", "RUN_NOT_FOUND"):
+            return not (
+                path in _RUN_ENDPOINTS
+                and type(expected_run_id) is int
+                and match is not None
+                and match.group(1) != str(expected_run_id)
+            )
         return (
-            code == "INVALID_PARAMETER_VALUE"
-            and isinstance(message, str)
-            and bool(_MISSING_RUN_MESSAGE.match(message.strip()))
+            path in _RUN_ENDPOINTS
+            and type(expected_run_id) is int
+            and code == "INVALID_PARAMETER_VALUE"
+            and match is not None
+            and match.group(1) == str(expected_run_id)
         )
 
 
@@ -294,29 +399,44 @@ def _path_segments(path: str) -> list[str]:
     return parts
 
 
+def _validate_data_segments(path: str) -> None:
+    if any(part in {"", ".", ".."} for part in path.split("/")):
+        raise ValueError("Databricks jobs require provider-accessible data paths.")
+
+
 def _validate_data_path(data_path: str) -> None:
     if re.search(r"[\x00-\x1f\x7f\\?#%]", data_path):
         raise ValueError("Databricks jobs require provider-accessible data paths.")
     for prefix in ("/Volumes/", "/Workspace/"):
         if data_path.startswith(prefix):
-            _path_segments(data_path[len(prefix) :].removesuffix("/"))
+            _validate_data_segments(data_path[len(prefix) :].removesuffix("/"))
             return
     if data_path.startswith("dbfs:/") and not data_path.startswith("dbfs://"):
-        _path_segments(data_path[len("dbfs:/") :].removesuffix("/"))
+        _validate_data_segments(data_path[len("dbfs:/") :].removesuffix("/"))
         return
     parsed = urlsplit(data_path)
-    if (
-        parsed.scheme not in _DATA_URI_SCHEMES
-        or not parsed.netloc
-        or not parsed.hostname
-        or re.search(r"\s", parsed.netloc)
-        or (parsed.scheme in {"s3", "s3a", "gs"} and "@" in parsed.netloc)
+    if parsed.scheme not in _DATA_URI_SCHEMES or not parsed.netloc or re.search(r"\s", parsed.netloc):
+        raise ValueError("Databricks jobs require provider-accessible data paths.")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Databricks jobs require provider-accessible data paths.") from None
+    if port == 0:
+        raise ValueError("Databricks jobs require provider-accessible data paths.")
+    if parsed.scheme in {"s3", "s3a", "gs"}:
+        if "@" in parsed.netloc:
+            raise ValueError("Databricks jobs require provider-accessible data paths.")
+    elif (
+        parsed.netloc.count("@") > 1
         or parsed.password is not None
         or ":" in (parsed.username or "")
+        or ("@" in parsed.netloc and not parsed.username)
     ):
         raise ValueError("Databricks jobs require provider-accessible data paths.")
+    if not parsed.hostname or parsed.hostname in {".", ".."}:
+        raise ValueError("Databricks jobs require provider-accessible data paths.")
     if parsed.path and parsed.path != "/":
-        _path_segments(parsed.path[1:].removesuffix("/"))
+        _validate_data_segments(parsed.path[1:].removesuffix("/"))
 
 
 def _run_id(value: Any) -> int:
