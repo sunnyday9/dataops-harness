@@ -1,0 +1,88 @@
+name: Databricks Free Edition Live Gate
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v0.3.2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: databricks-live-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  databricks-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --locked --python 3.12
+
+      - name: Verify Databricks secrets are configured
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: |
+          missing=()
+          if [ -z "${DATABRICKS_HOST//[[:space:]]/}" ]; then
+            missing+=("DATABRICKS_HOST")
+          fi
+          if [ -z "${DATABRICKS_TOKEN//[[:space:]]/}" ]; then
+            missing+=("DATABRICKS_TOKEN")
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required Databricks repository secrets: ${missing[*]}. Configure both secrets before running the Databricks Free Edition live gate."
+            exit 1
+          fi
+
+      - name: Run remote Spark and Databricks contract tests
+        run: uv run --no-sync pytest tests/test_databricks_spark.py tests/test_remote_spark_protocol.py -q -rs
+
+      - name: Run Databricks Free Edition live smoke gate
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: |
+          uv run --no-sync python tests/databricks_live_gate.py \
+            --workspace-root /Shared \
+            --artifact-dir "$RUNNER_TEMP/databricks-live-artifacts" \
+            --evidence-file "$RUNNER_TEMP/databricks-live-evidence.json"
+
+      - name: Record sanitized summary
+        if: always()
+        run: |
+          evidence="$RUNNER_TEMP/databricks-live-evidence.json"
+          if [ -f "$evidence" ]; then
+            {
+              echo "### Databricks Free Edition Live Gate"
+              echo '```json'
+              cat "$evidence"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Databricks live gate evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: databricks-live-evidence
+          path: |
+            ${{ runner.temp }}/databricks-live-evidence.json
+            ${{ runner.temp }}/databricks-live-artifacts
+          if-no-files-found: ignore

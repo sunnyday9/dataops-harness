@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -1121,3 +1122,171 @@ def test_stage_smoke_script_reconciles_invalid_json_and_retry_conflict() -> None
         client = DatabricksJobsClient(host, _TOKEN, request_timeout=0.5, max_attempts=1)
         _stage_smoke_script(client, "/Shared/smoke_bad_json.py", "print(1)\n")
     assert json_calls == ["import:bad-json", "get-status:FILE"]
+
+
+def test_databricks_live_gate_missing_secrets_fails_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests import databricks_live_gate as gate
+
+    evidence_path = tmp_path / "evidence.json"
+    artifact_dir = tmp_path / "artifacts"
+
+    code = gate.main(
+        ["--artifact-dir", str(artifact_dir), "--evidence-file", str(evidence_path)],
+        env={},
+    )
+    captured = capsys.readouterr()
+    assert code == gate.MISSING_SECRET_EXIT_CODE
+    assert "DATABRICKS_HOST" in captured.err
+    assert "DATABRICKS_TOKEN" in captured.err
+    assert not evidence_path.exists()
+
+    secret = "super-secret-value-not-logged"
+    code = gate.main(
+        ["--artifact-dir", str(artifact_dir), "--evidence-file", str(evidence_path)],
+        env={"DATABRICKS_HOST": "   ", "DATABRICKS_TOKEN": secret},
+    )
+    captured = capsys.readouterr()
+    assert code == gate.MISSING_SECRET_EXIT_CODE
+    assert "DATABRICKS_HOST" in captured.err
+    assert "DATABRICKS_TOKEN" not in captured.err
+    assert secret not in captured.err
+    assert secret not in captured.out
+
+
+def test_databricks_live_gate_collects_sanitized_evidence_and_cleans_up(tmp_path: Path) -> None:
+    from tests import databricks_live_gate as gate
+
+    token = "dapiLiveGateSecret123"
+    calls: list[tuple[str, str]] = []
+    state = {"staged_path": "", "deleted_path": "", "run_deleted": False, "run_name": ""}
+
+    def serve(method: str, path: str, params: dict, req: BaseHTTPRequestHandler) -> None:
+        calls.append((method, path))
+        if path == "/api/2.0/workspace/import":
+            state["staged_path"] = params["path"]
+            _send_bytes(req, 200, b"{}")
+            return
+        if path == "/api/2.0/workspace/get-status":
+            _send_bytes(req, 200, json.dumps({"object_type": "FILE"}).encode())
+            return
+        if path == "/api/2.2/jobs/runs/submit":
+            state["run_name"] = params["run_name"]
+            _send_bytes(req, 200, json.dumps({"run_id": 777}).encode())
+            return
+        if path == "/api/2.2/jobs/runs/get":
+            _send_bytes(
+                req,
+                200,
+                json.dumps(
+                    {
+                        "run_id": 777,
+                        "run_name": state["run_name"],
+                        "state": {"life_cycle_state": "TERMINATED", "result_state": "SUCCESS"},
+                        "tasks": [{"task_key": "spark", "run_id": 778}],
+                    }
+                ).encode(),
+            )
+            return
+        if path == "/api/2.2/jobs/runs/get-output":
+            _send_bytes(
+                req,
+                200,
+                json.dumps(
+                    {
+                        "logs": (
+                            f"echo {token}\n"
+                            "dataops smoke query completed\n"
+                            'DATAOPS_SPARK_METRICS={"rows": 8, "total": 28}\n'
+                        )
+                    }
+                ).encode(),
+            )
+            return
+        if path == "/api/2.2/jobs/runs/delete":
+            state["run_deleted"] = True
+            _send_bytes(req, 200, b"{}")
+            return
+        if path == "/api/2.0/workspace/delete":
+            state["deleted_path"] = params["path"]
+            _send_bytes(req, 200, b"{}")
+            return
+        _send_bytes(req, 404, b"{}")
+
+    with _custom_server(serve) as host:
+        artifact_dir = tmp_path / "artifacts"
+        evidence_path = tmp_path / "evidence.json"
+        code = gate.main(
+            [
+                "--workspace-root",
+                "/Shared",
+                "--artifact-dir",
+                str(artifact_dir),
+                "--evidence-file",
+                str(evidence_path),
+                "--poll-timeout",
+                "10",
+                "--poll-interval",
+                "0.01",
+            ],
+            env={"DATABRICKS_HOST": host, "DATABRICKS_TOKEN": token},
+        )
+    assert code == 0
+    assert state["staged_path"].startswith("/Shared/dataops_harness_smoke_")
+    assert state["deleted_path"] == state["staged_path"]
+    assert state["run_deleted"] is True
+
+    raw_evidence = evidence_path.read_text(encoding="utf-8")
+    assert token not in raw_evidence
+    assert host not in raw_evidence
+    evidence = json.loads(raw_evidence)
+    assert evidence["passed"] is True
+    assert evidence["metrics"] == {"rows": 8, "total": 28}
+    assert evidence["teardown_completed"] is True
+    assert evidence["script_deleted"] is True
+    assert evidence["cleanup_errors"] == []
+    assert evidence["timings"]["total_seconds"] is not None
+
+    smoke_log = (artifact_dir / "smoke.log").read_text(encoding="utf-8")
+    assert token not in smoke_log
+    assert "[REDACTED]" in smoke_log
+    assert "dataops smoke query completed" in smoke_log
+    assert json.loads((artifact_dir / "metrics.json").read_text(encoding="utf-8")) == {
+        "rows": 8,
+        "total": 28,
+    }
+
+
+def test_databricks_live_gate_cleans_up_on_ambiguous_stage_and_fails_closed_on_cleanup_error(
+    tmp_path: Path,
+) -> None:
+    from tests import databricks_live_gate as gate
+
+    delete_calls: list[str] = []
+
+    def serve(_method: str, path: str, params: dict, req: BaseHTTPRequestHandler) -> None:
+        if path == "/api/2.0/workspace/import":
+            _send_bytes(req, 403, json.dumps({"message": "permission denied"}).encode())
+            return
+        if path == "/api/2.0/workspace/delete":
+            delete_calls.append(params["path"])
+            _send_bytes(req, 500, json.dumps({"message": "cleanup failed"}).encode())
+            return
+        _send_bytes(req, 404, b"{}")
+
+    with _custom_server(serve) as host:
+        evidence = gate.run_gate(
+            host=host,
+            token="dapiStageFailToken",
+            artifact_dir=tmp_path / "artifacts",
+            evidence_file=tmp_path / "evidence.json",
+            poll_timeout=5.0,
+            poll_interval=0.01,
+        )
+    assert len(delete_calls) == 3
+    assert evidence["passed"] is False
+    assert evidence["script_deleted"] is False
+    assert evidence["error"] is not None
+    assert len(evidence["cleanup_errors"]) == 1
+    assert "dapiStageFailToken" not in json.dumps(evidence)
