@@ -185,7 +185,7 @@ The local signed emulator tests in [tests/test_feishu_adapter.py](tests/test_fei
 The approval daemon ships as a single image defined by [Dockerfile](Dockerfile) and a Kubernetes Deployment plus Service in [deploy/k8s/daemon.yaml](deploy/k8s/daemon.yaml). The image runs as non-root UID/GID `10001` and expects `/data/runs` and `/data/workspace` from PersistentVolumeClaims; the Kubernetes Deployment runs it with a read-only root filesystem and dropped capabilities, and probes both readiness and liveness through `GET /healthz`.
 
 ```bash
-docker build --tag dataops-harness:0.3.1 .
+docker build --tag dataops-harness:0.3.2 .
 docker run --rm -p 8787:8787 \
   -v "$PWD/runs:/data/runs" \
   -v "$PWD/workspace:/data/workspace" \
@@ -195,7 +195,7 @@ docker run --rm -p 8787:8787 \
   --env FEISHU_VERIFICATION_TOKEN \
   --env FEISHU_ENCRYPT_KEY \
   --env FEISHU_APPROVAL_CHAT_ID \
-  dataops-harness:0.3.1
+  dataops-harness:0.3.2
 ```
 
 For Kubernetes, create the Secret `dataops-harness-approval-secrets` and the PersistentVolumeClaims `dataops-harness-runs` and `dataops-harness-workspace`, optionally set `FEISHU_API_BASE_URL` through ConfigMap `dataops-harness-approval-config`, then deploy:
@@ -221,7 +221,7 @@ For Spark workloads that should run outside the local worktree, [remote_spark.py
 Build the image and apply the namespace-scoped RBAC manifest:
 
 ```bash
-docker build --tag dataops-harness:0.3.1 .
+docker build --tag dataops-harness:0.3.2 .
 kubectl apply -f deploy/k8s/spark-rbac.yaml
 ```
 
@@ -240,10 +240,10 @@ Create a kind cluster, load the runtime image, and run the live gate (requires `
 
 ```bash
 kind create cluster --name dataops-kubernetes-spark
-kind load docker-image dataops-harness:0.3.1 --name dataops-kubernetes-spark
+kind load docker-image dataops-harness:0.3.2 --name dataops-kubernetes-spark
 uv run python tests/kind_kubernetes_spark_e2e.py \
   --cluster dataops-kubernetes-spark \
-  --image dataops-harness:0.3.1 \
+  --image dataops-harness:0.3.2 \
   --rbac-manifest deploy/k8s/spark-rbac.yaml \
   --fixture-dir deploy/k8s/kind/kubernetes-spark-fixture \
   --artifact-dir .kind-kubernetes-spark-evidence \
@@ -252,7 +252,23 @@ uv run python tests/kind_kubernetes_spark_e2e.py \
 
 The `kind-kubernetes-spark` CI job builds and loads the image, runs real `success`, `explicit_cancel`, and `timeout` Spark scenarios, verifies RBAC positive and negative checks with `kubectl auth can-i`, asserts exact raw metrics and cleanup, and uploads `kind-kubernetes-spark-evidence`. Each scenario measures `submit -> Pod Running` and cleanup to absent: the target is under 30s and values above 60s fail the gate.
 
-See [ADR-0008](docs/adr/0008-remote-spark-backends.md) for the remote Spark boundary and cleanup semantics, the [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md) for full setup and troubleshooting, and the [v0.3.1 release notes](docs/releases/v0.3.1.md) for the release checklist.
+### Databricks Free Edition
+
+[databricks_spark.py](src/adapters/databricks_spark.py) implements the same `RemoteSparkBackend` lifecycle against Databricks Jobs API 2.2 using serverless-first `spark_python_task` execution (`source: WORKSPACE`). The contract suite runs locally against a fake HTTP server and verifies retries, wall-clock deadlines, credential redaction, cleanup, and 500 loopback polls in under 5 seconds:
+
+```bash
+uv run pytest tests/test_databricks_spark.py tests/test_remote_spark_protocol.py -q -rs
+```
+
+For live acceptance, configure two GitHub Actions repository secrets (`DATABRICKS_HOST` as the HTTPS workspace origin without path, query, or fragment; `DATABRICKS_TOKEN` as a PAT scoped only to `jobs` and `workspace` read/write APIs). Never paste either value into chat or commit them. Trigger the 30-minute release gate workflow (`.github/workflows/databricks-live.yml`, `workflow_dispatch` and `v0.3.2` tag):
+
+```bash
+gh workflow run databricks-live.yml --repo sunnyday9/dataops-harness --ref main
+```
+
+The workflow fails closed before contacting Databricks if either secret is missing (listing only missing variable names), runs [databricks_live_gate.py](tests/databricks_live_gate.py) to stage `/Shared/dataops_harness_smoke_<nonce>.py`, verify `{"rows": 8, "total": 28}`, tear down the run, delete the temporary script even on failure, and upload sanitized `databricks-live-evidence` artifacts (`databricks-live-evidence.json`, `smoke.log`, `metrics.json`) with no raw host URL or token stored.
+
+See [ADR-0008](docs/adr/0008-remote-spark-backends.md) for the remote Spark boundary and cleanup semantics, the [Databricks Free Edition compute spike](docs/spikes/databricks-free-edition.md) for platform quotas and API details, the [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md) for Kubernetes setup and troubleshooting, the [v0.3.2 release notes](docs/releases/v0.3.2.md), and the [v0.3.1 release notes](docs/releases/v0.3.1.md) for the release checklists.
 
 ## Formal state-machine verification
 
@@ -363,7 +379,7 @@ uv run python -m benchmarks.ablation_runner \
 - [`benchmarks/`](benchmarks/) holds synthetic environment reset scripts ([reset script](benchmarks/reset_env.py)), Fault Scenarios, and the 3-arm ablation benchmark runner ([ablation runner](benchmarks/ablation_runner.py)).
 - [`configs/`](configs/) defines LLM provider settings ([models configuration](configs/models.yaml)) and governance bounds ([policies configuration](configs/policies.yaml)).
 - [`skills/`](skills/) holds read-only operational playbooks ([global playbook](skills/GLOBAL_PLAYBOOK.md), [Spark troubleshooting](skills/spark_troubleshooting.md), [dbt troubleshooting](skills/dbt_troubleshooting.md)).
-- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/), including [ADR-0007 approval plane](docs/adr/0007-approval-plane.md) and [ADR-0008 remote Spark backends](docs/adr/0008-remote-spark-backends.md)), operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md) and [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md)), and release notes ([v0.3.1 release notes](docs/releases/v0.3.1.md) and [v0.3.0 release notes](docs/releases/v0.3.0.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
+- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/), including [ADR-0007 approval plane](docs/adr/0007-approval-plane.md) and [ADR-0008 remote Spark backends](docs/adr/0008-remote-spark-backends.md)), operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md) and [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md)), compute spikes ([Databricks Free Edition spike](docs/spikes/databricks-free-edition.md)), and release notes ([v0.3.2 release notes](docs/releases/v0.3.2.md), [v0.3.1 release notes](docs/releases/v0.3.1.md), and [v0.3.0 release notes](docs/releases/v0.3.0.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
 - [`Dockerfile`](Dockerfile) and [`.dockerignore`](.dockerignore) build the runtime image; [`deploy/k8s/`](deploy/k8s/) holds the approval Deployment and Service ([daemon manifest](deploy/k8s/daemon.yaml)), the [namespace-scoped Spark RBAC manifest](deploy/k8s/spark-rbac.yaml), the kind Feishu emulator ([emulator manifest](deploy/k8s/kind/feishu-emulator.yaml)), and the [Spark kind fixture](deploy/k8s/kind/kubernetes-spark-fixture). The live gates are [kind_approval_e2e.py](tests/kind_approval_e2e.py) and [kind_kubernetes_spark_e2e.py](tests/kind_kubernetes_spark_e2e.py).
 - [`.agents/skills/`](.agents/skills/) holds runnable verification and formal state-machine checking skills.
 - [`tests/`](tests/) contains 34 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, Feishu approval cards, remote Spark protocols and Kubernetes adapters, container and Kubernetes release contracts, fault scenarios, verification skills, and security hardening.

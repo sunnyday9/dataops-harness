@@ -29,7 +29,7 @@ available to the cluster. Use a registry image if the nodes need to pull it.
 
 ```bash
 export SPARK_CONTEXT="your-cluster-context"
-export SPARK_IMAGE="registry.example.com/dataops-harness:0.3.1"
+export SPARK_IMAGE="registry.example.com/dataops-harness:0.3.2"
 kubectl --context "$SPARK_CONTEXT" config view --minify -o jsonpath='{.clusters[0].cluster.server}{"\n"}'
 kubectl --context "$SPARK_CONTEXT" apply -f deploy/k8s/spark-rbac.yaml
 ```
@@ -312,14 +312,14 @@ value) fail closed; use small summaries in `spark_metrics.json` and keep large d
 
 ## Build and load the image
 
-The v0.3.1 image tag is `dataops-harness:0.3.1`.
+The v0.3.2 image tag is `dataops-harness:0.3.2`.
 
 ```bash
-docker build --tag dataops-harness:0.3.1 .
+docker build --tag dataops-harness:0.3.2 .
 kind create cluster --name dataops-kubernetes-spark --wait 120s
-kind load docker-image dataops-harness:0.3.1 --name dataops-kubernetes-spark
+kind load docker-image dataops-harness:0.3.2 --name dataops-kubernetes-spark
 export SPARK_CONTEXT=kind-dataops-kubernetes-spark
-export SPARK_IMAGE=dataops-harness:0.3.1
+export SPARK_IMAGE=dataops-harness:0.3.2
 ```
 
 The gate requires `kind` (tested with v0.33.0), `kubectl`, `docker`, and `uv` on `PATH`. It
@@ -334,7 +334,7 @@ cluster, applies RBAC, and creates its own fixture ConfigMap and controller kube
 ```bash
 uv run python tests/kind_kubernetes_spark_e2e.py \
   --cluster dataops-kubernetes-spark \
-  --image dataops-harness:0.3.1 \
+  --image dataops-harness:0.3.2 \
   --rbac-manifest deploy/k8s/spark-rbac.yaml \
   --fixture-dir deploy/k8s/kind/kubernetes-spark-fixture \
   --artifact-dir "$PWD/.kind-kubernetes-spark-evidence" \
@@ -379,7 +379,7 @@ deletes the source ConfigMap, and still writes evidence with `status: "failed"`.
 The `kind-kubernetes-spark` job in [.github/workflows/ci.yml](../../.github/workflows/ci.yml)
 follows the `kind-approval` conventions:
 
-1. Builds `dataops-harness:0.3.1`.
+1. Builds `dataops-harness:0.3.2`.
 2. Creates the `dataops-kubernetes-spark` kind cluster (`helm/kind-action@v1.15.2`, kind
    `v0.33.0`, 120s wait) and loads the image into kind.
 3. Runs `tests/kind_kubernetes_spark_e2e.py` with artifacts and evidence under `$RUNNER_TEMP`.
@@ -394,7 +394,7 @@ The job does not weaken or replace any existing `verify`, `ablation`, or `kind-a
 | Symptom | Likely cause | Action |
 | --- | --- | --- |
 | Gate fails with `kind cluster ... returned no nodes` or command not found | `kind` is not on `PATH` or the cluster name is wrong. | Install kind v0.33.0, confirm `kind get clusters`, and pass `--cluster`. |
-| Gate fails `not preloaded on kind nodes` | Image tag differs or `kind load docker-image` was skipped after a rebuild. | Rebuild `dataops-harness:0.3.1`, run `kind load docker-image dataops-harness:0.3.1 --name <cluster>`, and rerun. A `Never` pull policy fails closed. |
+| Gate fails `not preloaded on kind nodes` | Image tag differs or `kind load docker-image` was skipped after a rebuild. | Rebuild `dataops-harness:0.3.2`, run `kind load docker-image dataops-harness:0.3.2 --name <cluster>`, and rerun. A `Never` pull policy fails closed. |
 | `kubectl auth can-i` check fails | RBAC manifest was edited, applied to another namespace, or a ClusterRole was added. | Re-apply `deploy/k8s/spark-rbac.yaml`; keep rules equal to the least-privilege expectations in the table above and namespace `dataops-spark`. |
 | Pod stays `Pending` | Namespace/service account missing, resource requests exceed kind node capacity, or image tag not loaded. | Run `kubectl -n dataops-spark describe pod -l dataops-harness/remote-spark-job`; check ServiceAccount, events, and image preload. |
 | Pod exits before the action (`KUBERNETES_SPARK_ERROR`) | Script hash mismatch, job path escaped the working directory, Spark/JVM failure, or read-only path used for writes. | Read `kubectl -n dataops-spark logs <pod> -c spark`; keep script relative to the mounted ConfigMap, keep writes under `/tmp` or an emptyDir, and verify `script_sha256`. |
