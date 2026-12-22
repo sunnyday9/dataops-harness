@@ -49,7 +49,7 @@ from src.hooks.stop_gate import StopGateHook
 from src.tools.registry import ToolRegistry
 
 DEFAULT_CLUSTER = "dataops-approval"
-DEFAULT_IMAGE = "dataops-harness:0.3.2"
+DEFAULT_IMAGE = "dataops-harness:0.3.3"
 DEFAULT_MANIFEST = "deploy/k8s/daemon.yaml"
 DEFAULT_EMULATOR_MANIFEST = "deploy/k8s/kind/feishu-emulator.yaml"
 DEFAULT_EMULATOR_SCRIPT = "deploy/k8s/kind/feishu_emulator.py"

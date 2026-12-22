@@ -355,7 +355,12 @@ def test_adr0004_tool_contract_invariant_and_adapter_boundary_errors(tmp_path: P
         "apply_patch",
     ]
     sql_tool = next(tool for tool in pg_reg.definitions() if tool.name == "run_sql_readonly")
-    assert sql_tool.input_schema["properties"]["engine"]["enum"] == ["duckdb", "spark"]
+    assert sql_tool.input_schema["properties"]["engine"]["enum"] == [
+        "duckdb",
+        "postgres",
+        "clickhouse",
+        "spark",
+    ]
     assert sql_tool.input_schema["properties"]["engine"]["default"] == "duckdb"
 
     res = duck_reg.execute(

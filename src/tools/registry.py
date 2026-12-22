@@ -149,8 +149,9 @@ class ToolRegistry:
             ToolDefinition(
                 name="run_sql_readonly",
                 description=(
-                    "Execute read-only SQL against the lakehouse (duckdb by default; "
-                    "spark for EXPLAIN FORMATTED or DESCRIBE HISTORY)."
+                    "Execute read-only SQL against the lakehouse (configured storage adapter "
+                    "by default: duckdb, postgres, or clickhouse; spark for EXPLAIN FORMATTED "
+                    "or DESCRIBE HISTORY)."
                 ),
                 input_schema={
                     "type": "object",
@@ -158,7 +159,7 @@ class ToolRegistry:
                         "sql": {"type": "string"},
                         "engine": {
                             "type": "string",
-                            "enum": ["duckdb", "spark"],
+                            "enum": ["duckdb", "postgres", "clickhouse", "spark"],
                             "default": "duckdb",
                         },
                     },

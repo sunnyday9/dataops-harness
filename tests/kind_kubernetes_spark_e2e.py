@@ -55,7 +55,7 @@ from src.adapters.remote_spark import (
 from src.core.project import ResolvedProject
 
 DEFAULT_CLUSTER = "dataops-kubernetes-spark"
-DEFAULT_IMAGE = "dataops-harness:0.3.2"
+DEFAULT_IMAGE = "dataops-harness:0.3.3"
 DEFAULT_NAMESPACE = "dataops-spark"
 DEFAULT_RBAC_MANIFEST = "deploy/k8s/spark-rbac.yaml"
 DEFAULT_FIXTURE_DIR = "deploy/k8s/kind/kubernetes-spark-fixture"
