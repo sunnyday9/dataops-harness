@@ -1,6 +1,6 @@
 ---
 name: verify-run-state-machine
-description: Formally verify the DataOps-Harness Run lifecycle state machine, crash/resume checkpoints, bounded HiTL rejections, closed-loop rejection resume, signed approval callback semantics (duplicate, late, and expired callbacks), and Promotion safety invariants (local replay and GitHub PR) using exhaustive BFS model checking and live Python conformance checks. Use whenever modifying src/core/context.py, src/core/loop.py, src/core/promotion.py, src/core/runner.py, src/core/shadow_verifier.py, src/hooks/stop_gate.py, src/hooks/compactor.py, src/hooks/anti_thrash.py, src/adapters/github_pr.py, src/adapters/shadow_backend.py, src/adapters/remote_spark.py, src/adapters/kubernetes_spark.py, src/adapters/kubernetes_spark_runner.py, src/adapters/databricks_spark.py, src/adapters/approval_http.py, src/adapters/feishu_approval.py, src/core/approval_decisions.py, src/core/approval_tokens.py, src/core/approval_store.py, or configs/policies.yaml - and audit/update the spec and conformance checks when transition, rollback, guard, or callback rules change (never rely solely on rerunning an un-updated script).
+description: Formally verify the DataOps-Harness Run lifecycle state machine, crash/resume checkpoints, bounded HiTL rejections, closed-loop rejection resume, signed approval callback semantics (duplicate, late, and expired callbacks), and Promotion safety invariants (local replay and GitHub PR) using exhaustive BFS model checking and live Python conformance checks. Use whenever modifying src/core/context.py, src/core/loop.py, src/core/promotion.py, src/core/runner.py, src/core/shadow_verifier.py, src/hooks/stop_gate.py, src/hooks/compactor.py, src/hooks/anti_thrash.py, src/adapters/github_pr.py, src/adapters/shadow_backend.py, src/adapters/remote_spark.py, src/adapters/kubernetes_spark.py, src/adapters/kubernetes_spark_runner.py, src/adapters/databricks_spark.py, src/adapters/clickhouse_adapter.py, src/adapters/approval_http.py, src/adapters/feishu_approval.py, src/core/approval_decisions.py, src/core/approval_tokens.py, src/core/approval_store.py, or configs/policies.yaml - and audit/update the spec and conformance checks when transition, rollback, guard, or callback rules change (never rely solely on rerunning an un-updated script).
 ---
 
 # Verify Run State Machine & Promotion Invariants
@@ -56,6 +56,19 @@ Use the dedicated tests for Remote Spark behavior.
 
 ```bash
 uv run pytest tests/test_remote_spark_protocol.py tests/test_kubernetes_spark.py tests/test_kubernetes_spark_gate.py tests/test_databricks_spark.py
+```
+
+## ClickHouse Shadow Backend verification
+
+The drift watch also tracks `src/adapters/clickhouse_adapter.py` alongside the Shadow Backend and
+Remote Spark modules listed in the skill description. Run the contract suite locally or with a
+`clickhouse/clickhouse-server:24.8` container (as in the CI `clickhouse-shadow` job) to verify
+per-Run `shadow_<run_id>` isolation, cost-guard rejection with zero `QueryFinish` rows,
+NULL-safe schema-aware diffing, and bounded teardown (`< 180 s` total, `< 30 s` teardown):
+
+```bash
+uv sync --locked --extra clickhouse
+uv run --extra clickhouse pytest tests/test_clickhouse_shadow_backend.py -q -rs
 ```
 
 ## Run Verification
