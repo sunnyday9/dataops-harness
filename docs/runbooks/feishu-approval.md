@@ -153,7 +153,7 @@ capabilities. See
 Build the image from the repository root:
 
 ```bash
-docker build --tag dataops-harness:0.3.2 .
+docker build --tag dataops-harness:0.3.3 .
 ```
 
 Prepare writable host directories and run the daemon with both volumes mounted. Export
@@ -173,7 +173,7 @@ docker run --rm --name dataops-harness-approval \
   --env FEISHU_VERIFICATION_TOKEN \
   --env FEISHU_ENCRYPT_KEY \
   --env FEISHU_APPROVAL_CHAT_ID \
-  dataops-harness:0.3.2
+  dataops-harness:0.3.3
 ```
 
 If the host directories are owned by a different UID, make them writable by `10001:10001`
@@ -263,7 +263,7 @@ ingress or tunnel, and keep the public callback window short.
 ### Kind CI gate
 
 GitHub Actions job `kind-approval` in [.github/workflows/ci.yml](../../.github/workflows/ci.yml)
-is the live container gate. It builds `dataops-harness:0.3.2`, loads it into a kind cluster,
+is the live container gate. It builds `dataops-harness:0.3.3`, loads it into a kind cluster,
 creates runtime-only Secret, ConfigMap, PersistentVolume, and PersistentVolumeClaim support
 objects, deploys `deploy/k8s/kind/feishu-emulator.yaml`, applies `deploy/k8s/daemon.yaml`
 unmodified, requires the pod to become ready in under 10 seconds, and drives a signed encrypted
@@ -277,7 +277,7 @@ Run the same harness locally when Docker, kind, and kubectl are available:
 uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000
 uv run python tests/kind_approval_e2e.py \
   --cluster dataops-approval \
-  --image dataops-harness:0.3.2 \
+  --image dataops-harness:0.3.3 \
   --manifest deploy/k8s/daemon.yaml \
   --emulator-manifest deploy/k8s/kind/feishu-emulator.yaml \
   --fixture-dir /tmp/dataops-kind-e2e \
@@ -463,7 +463,7 @@ credentials.
 | Clicking a button returns rejected with chat mismatch | Card action was submitted from a chat other than `FEISHU_APPROVAL_CHAT_ID`. | Click in the configured approval chat and verify the chat ID. |
 | Clicking a button returns rejected with decision conflict | Run is no longer `AWAITING_APPROVAL` or nonce state conflicts with an existing decision. | Inspect Run status and `approval_decisions.jsonl`; start a new Run if needed. |
 | Public callback URL is unreachable from Feishu | Codespaces port is private, daemon bound to `127.0.0.1`, or Codespace is stopped. | Verify public `GET /healthz`, check port visibility, bind `--host 0.0.0.0`, and keep the Codespace running during the smoke. |
-| `ImagePullBackOff` or `ErrImagePull` | Image `dataops-harness:0.3.2` is not present in the cluster or cannot be pulled. | For kind, run `kind load docker-image dataops-harness:0.3.2 --name dataops-approval`. For a remote registry, push the image, update `image`, and configure `imagePullSecrets`. |
+| `ImagePullBackOff` or `ErrImagePull` | Image `dataops-harness:0.3.3` is not present in the cluster or cannot be pulled. | For kind, run `kind load docker-image dataops-harness:0.3.3 --name dataops-approval`. For a remote registry, push the image, update `image`, and configure `imagePullSecrets`. |
 | `CreateContainerConfigError` or `CrashLoopBackOff` at startup | Secret `dataops-harness-approval-secrets` is missing (configuration error), or only a partial set of `FEISHU_*` variables is injected so the daemon fails closed. | Inspect `kubectl logs deployment/dataops-harness-approval` and `kubectl describe pod`. Create or update the Secret with all required variable names and restart the Deployment. |
 | Pod stays `Pending` | PersistentVolumeClaims `dataops-harness-runs` or `dataops-harness-workspace` are unbound, or no PersistentVolume or storage class matches. | Check `kubectl get pvc` and `kubectl describe pvc`. Create PVCs and a matching PersistentVolume or storage class before applying the Deployment. |
 | `Permission denied` on `/data/runs`, `/data/workspace`, or `/tmp` | Volume ownership is not UID/GID `10001`, or a process tried to write to the read-only root filesystem. | Make the PVC or hostPath writable by `10001:10001` (for example `chown -R 10001:10001`) and keep all writes under `/data/runs`, `/data/workspace`, or `/tmp`. |

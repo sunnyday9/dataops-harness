@@ -13,14 +13,14 @@ A single generic loop runs all diagnosis and remediation work while deterministi
 - **Alert convergence and budget control.** [AlertStormAggregator](src/core/aggregator.py) groups cascading downstream alerts into one root Incident by lowest common ancestor, [ContextCompactorHook](src/hooks/compactor.py) spills large outputs into workspace scratch storage and tracks active budgets excluding human review pauses, and [AntiThrashHook](src/hooks/anti_thrash.py) trips after repeated calls or error stagnation.
 - **Shadow Overlay verification and Promotion.** [RunWorktreeManager](src/core/worktree.py) isolates candidate patches in detached git worktrees, [StopGateHook](src/hooks/stop_gate.py) runs affected Spark jobs and dbt models through [ShadowOverlayVerifier](src/core/shadow_verifier.py) against the `ShadowBackend` the Project Manifest declares, and [PromotionService](src/core/promotion.py) either replays the fix into a sandbox or pushes an incident branch and opens a GitHub pull request.
 
-Read [domain glossary](GLOSSARY.md) and the architectural decision records starting at [single-loop architecture](docs/adr/0001-single-loop-harness-over-workflow-graph.md), [dual-engine isolation](docs/adr/0002-subprocess-spark-and-duckdb-dual-engine.md), [stateless local checkpoints](docs/adr/0003-local-stateless-checkpoint-across-llm-apis.md), [orthogonal tools with stop hooks](docs/adr/0004-six-orthogonal-tools-with-stop-hook-hitl.md), [open protocols behind the six-tool boundary](docs/adr/0005-open-protocols-behind-six-tool-boundary.md), [pluggable Shadow Backends with pull-request Promotion](docs/adr/0006-pluggable-shadow-backend-and-pr-promotion.md), the [approval plane](docs/adr/0007-approval-plane.md), and [remote Spark backends](docs/adr/0008-remote-spark-backends.md) for rationale and constraints.
+Read [domain glossary](GLOSSARY.md) and the architectural decision records starting at [single-loop architecture](docs/adr/0001-single-loop-harness-over-workflow-graph.md), [dual-engine isolation](docs/adr/0002-subprocess-spark-and-duckdb-dual-engine.md), [stateless local checkpoints](docs/adr/0003-local-stateless-checkpoint-across-llm-apis.md), [orthogonal tools with stop hooks](docs/adr/0004-six-orthogonal-tools-with-stop-hook-hitl.md), [open protocols behind the six-tool boundary](docs/adr/0005-open-protocols-behind-six-tool-boundary.md), [pluggable Shadow Backends with pull-request Promotion](docs/adr/0006-pluggable-shadow-backend-and-pr-promotion.md), the [approval plane](docs/adr/0007-approval-plane.md), and [remote Spark backends](docs/adr/0008-remote-spark-backends.md), and the [ClickHouse shadow backend](docs/adr/0009-clickhouse-shadow-backend.md) for rationale and constraints.
 
 ## External repository onboarding (`Project Manifest`)
 
 [ProjectManifest](src/core/project.py) loads `dataops-harness.yaml` or `dataops-harness.yml` from the target repository root. The manifest declares the metadata that OpenLineage events and dbt artifacts cannot supply, and every key is optional. Unknown keys fail validation because each model sets `extra="forbid"`.
 
 - Top level: `version`, `name`, `sql_dialect`, `dbt_project_dir`, `dbt_manifest_path`, `dbt_run_results_path`, `openlineage_paths`, `spark_jobs_dir`, `spark_lineage_path`, and `lakehouse_dir`.
-- `shadow`: `backend` (`duckdb`, `postgres`, `spark`, or `none`), `connection_env`, `duckdb_path`, and `schema_prefix`.
+- `shadow`: `backend` (`duckdb`, `postgres`, `clickhouse`, `spark`, or `none`), `connection_env`, `duckdb_path`, `schema_prefix`, `max_scan_rows`, and `max_scan_bytes`.
 - `promotion`: `strategy` (`auto`, `local_replay`, or `github_pr`), `remote`, `base_branch`, `branch_prefix`, `github_repo`, `draft`, `labels`, and `lock_timeout_seconds`.
 - `governance`: `default_resolution_mode`, `sql_dialect`, `pii_columns`, `partitioned_tables`, `mart_tables`, `max_limit`, `blocked_functions`, and `role_overrides`. A `role_overrides` entry is keyed by `de`, `da`, or `sre` and accepts `resolution_mode`, `allow_patch_paths`, `allow_read_spark_event_logs`, `sql_scope`, `allowed_tables`, and `sql_mode`.
 
@@ -185,7 +185,7 @@ The local signed emulator tests in [tests/test_feishu_adapter.py](tests/test_fei
 The approval daemon ships as a single image defined by [Dockerfile](Dockerfile) and a Kubernetes Deployment plus Service in [deploy/k8s/daemon.yaml](deploy/k8s/daemon.yaml). The image runs as non-root UID/GID `10001` and expects `/data/runs` and `/data/workspace` from PersistentVolumeClaims; the Kubernetes Deployment runs it with a read-only root filesystem and dropped capabilities, and probes both readiness and liveness through `GET /healthz`.
 
 ```bash
-docker build --tag dataops-harness:0.3.2 .
+docker build --tag dataops-harness:0.3.3 .
 docker run --rm -p 8787:8787 \
   -v "$PWD/runs:/data/runs" \
   -v "$PWD/workspace:/data/workspace" \
@@ -195,7 +195,7 @@ docker run --rm -p 8787:8787 \
   --env FEISHU_VERIFICATION_TOKEN \
   --env FEISHU_ENCRYPT_KEY \
   --env FEISHU_APPROVAL_CHAT_ID \
-  dataops-harness:0.3.2
+  dataops-harness:0.3.3
 ```
 
 For Kubernetes, create the Secret `dataops-harness-approval-secrets` and the PersistentVolumeClaims `dataops-harness-runs` and `dataops-harness-workspace`, optionally set `FEISHU_API_BASE_URL` through ConfigMap `dataops-harness-approval-config`, then deploy:
@@ -221,7 +221,7 @@ For Spark workloads that should run outside the local worktree, [remote_spark.py
 Build the image and apply the namespace-scoped RBAC manifest:
 
 ```bash
-docker build --tag dataops-harness:0.3.2 .
+docker build --tag dataops-harness:0.3.3 .
 kubectl apply -f deploy/k8s/spark-rbac.yaml
 ```
 
@@ -240,10 +240,10 @@ Create a kind cluster, load the runtime image, and run the live gate (requires `
 
 ```bash
 kind create cluster --name dataops-kubernetes-spark
-kind load docker-image dataops-harness:0.3.2 --name dataops-kubernetes-spark
+kind load docker-image dataops-harness:0.3.3 --name dataops-kubernetes-spark
 uv run python tests/kind_kubernetes_spark_e2e.py \
   --cluster dataops-kubernetes-spark \
-  --image dataops-harness:0.3.2 \
+  --image dataops-harness:0.3.3 \
   --rbac-manifest deploy/k8s/spark-rbac.yaml \
   --fixture-dir deploy/k8s/kind/kubernetes-spark-fixture \
   --artifact-dir .kind-kubernetes-spark-evidence \
@@ -269,6 +269,17 @@ gh workflow run databricks-live.yml --repo sunnyday9/dataops-harness --ref main
 The workflow fails closed before contacting Databricks if either secret is missing (listing only missing variable names), runs [databricks_live_gate.py](tests/databricks_live_gate.py) to stage `/Shared/dataops_harness_smoke_<nonce>.py`, verify `{"rows": 8, "total": 28}`, tear down the run, delete the temporary script even on failure, and upload sanitized `databricks-live-evidence` artifacts (`databricks-live-evidence.json`, `smoke.log`, `metrics.json`) with no raw host URL or token stored.
 
 See [ADR-0008](docs/adr/0008-remote-spark-backends.md) for the remote Spark boundary and cleanup semantics, the [Databricks Free Edition compute spike](docs/spikes/databricks-free-edition.md) for platform quotas and API details, the [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md) for Kubernetes setup and troubleshooting, the [v0.3.2 release notes](docs/releases/v0.3.2.md), and the [v0.3.1 release notes](docs/releases/v0.3.1.md) for the release checklists.
+
+## ClickHouse shadow backend
+
+For `dbt-clickhouse` repositories, install the optional extra (`uv sync --locked --extra clickhouse`) and configure `shadow.backend: clickhouse` in `dataops-harness.yaml` (`shadow.connection_env` or `DATAOPS_CLICKHOUSE_URL` or a `type: clickhouse` target in `profiles.yml`, `shadow.schema_prefix` defaulting to `shadow_`, plus optional `shadow.max_scan_rows` and `shadow.max_scan_bytes`).
+
+- **Isolation and teardown.** [ClickHouseShadowBackend](src/adapters/clickhouse_adapter.py) creates per-Run `shadow_<run_id>` databases (and cloned child databases) under `ENGINE = Atomic`, validates compiled dbt targets, hooks, `operation` `raw_code`, and direct macro bodies before `dbt run`, gates child-database collection on `metadata["dbt_started"]`, sends credentials solely via HTTP headers (`X-ClickHouse-User` / `X-ClickHouse-Key`) and `DATAOPS_CLICKHOUSE_PASSWORD`, and drops all shadow databases with a `30 s` default timeout on teardown.
+- **Cost guard.** `ClickHouseAdapter.execute_readonly` and `execute_subset` run `EXPLAIN ESTIMATE` and `system.parts` checks before execution (raising `ClickHouseCostGuardError` over budget) alongside server-side `readonly=1`, `max_rows_to_read`, `max_bytes_to_read`, and `read_overflow_mode=throw`.
+- **Promotion caveats.** Prefer `promotion.strategy: github_pr` for shared ClickHouse clusters; `local_replay` updates git files only and never executes ClickHouse DDL/DML backfills; `shadow_<run_id>` databases are dropped on teardown rather than swapped in place; plan explicit migrations for schema diffs; start with `Diagnosis-Only Mode`.
+- **Container live E2E.** The `clickhouse-shadow` CI job runs [test_clickhouse_shadow_backend.py](tests/test_clickhouse_shadow_backend.py) against `clickhouse/clickhouse-server:24.8` and asserts zero production mutation, zero `QueryFinish` rows on the rejected over-budget query, build+diff+teardown under `180 s` (`300 s` hard limit), and teardown under `30 s`.
+
+See [ADR-0009](docs/adr/0009-clickhouse-shadow-backend.md), the [ClickHouse shadow runbook](docs/runbooks/clickhouse-shadow.md), and the [v0.3.3 release notes](docs/releases/v0.3.3.md).
 
 ## Formal state-machine verification
 
@@ -379,7 +390,7 @@ uv run python -m benchmarks.ablation_runner \
 - [`benchmarks/`](benchmarks/) holds synthetic environment reset scripts ([reset script](benchmarks/reset_env.py)), Fault Scenarios, and the 3-arm ablation benchmark runner ([ablation runner](benchmarks/ablation_runner.py)).
 - [`configs/`](configs/) defines LLM provider settings ([models configuration](configs/models.yaml)) and governance bounds ([policies configuration](configs/policies.yaml)).
 - [`skills/`](skills/) holds read-only operational playbooks ([global playbook](skills/GLOBAL_PLAYBOOK.md), [Spark troubleshooting](skills/spark_troubleshooting.md), [dbt troubleshooting](skills/dbt_troubleshooting.md)).
-- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/), including [ADR-0007 approval plane](docs/adr/0007-approval-plane.md) and [ADR-0008 remote Spark backends](docs/adr/0008-remote-spark-backends.md)), operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md) and [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md)), compute spikes ([Databricks Free Edition spike](docs/spikes/databricks-free-edition.md)), and release notes ([v0.3.2 release notes](docs/releases/v0.3.2.md), [v0.3.1 release notes](docs/releases/v0.3.1.md), and [v0.3.0 release notes](docs/releases/v0.3.0.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
+- [`docs/`](docs/) holds architectural decision records ([ADR directory](docs/adr/), including [ADR-0007 approval plane](docs/adr/0007-approval-plane.md), [ADR-0008 remote Spark backends](docs/adr/0008-remote-spark-backends.md), and [ADR-0009 ClickHouse shadow backend](docs/adr/0009-clickhouse-shadow-backend.md)), operational runbooks ([Feishu approval runbook](docs/runbooks/feishu-approval.md), [Kubernetes Remote Spark runbook](docs/runbooks/kubernetes-spark.md), and [ClickHouse shadow runbook](docs/runbooks/clickhouse-shadow.md)), compute spikes ([Databricks Free Edition spike](docs/spikes/databricks-free-edition.md)), and release notes ([v0.3.3 release notes](docs/releases/v0.3.3.md), [v0.3.2 release notes](docs/releases/v0.3.2.md), [v0.3.1 release notes](docs/releases/v0.3.1.md), and [v0.3.0 release notes](docs/releases/v0.3.0.md)). Root documentation files include [domain glossary](GLOSSARY.md) and [agents guide](AGENTS.md).
 - [`Dockerfile`](Dockerfile) and [`.dockerignore`](.dockerignore) build the runtime image; [`deploy/k8s/`](deploy/k8s/) holds the approval Deployment and Service ([daemon manifest](deploy/k8s/daemon.yaml)), the [namespace-scoped Spark RBAC manifest](deploy/k8s/spark-rbac.yaml), the kind Feishu emulator ([emulator manifest](deploy/k8s/kind/feishu-emulator.yaml)), and the [Spark kind fixture](deploy/k8s/kind/kubernetes-spark-fixture). The live gates are [kind_approval_e2e.py](tests/kind_approval_e2e.py) and [kind_kubernetes_spark_e2e.py](tests/kind_kubernetes_spark_e2e.py).
 - [`.agents/skills/`](.agents/skills/) holds runnable verification and formal state-machine checking skills.
 - [`tests/`](tests/) contains 34 pytest modules covering core runtime, governance hooks, shadow isolation, PostgreSQL integration, Feishu approval cards, remote Spark protocols and Kubernetes adapters, container and Kubernetes release contracts, fault scenarios, verification skills, and security hardening.
