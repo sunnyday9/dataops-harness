@@ -276,7 +276,7 @@ def test_daemon_kubernetes_manifest_contract() -> None:
     containers = pod_spec["containers"]
     assert len(containers) == 1
     container = containers[0]
-    assert container["image"] == "dataops-harness:0.3.2"
+    assert container["image"] == "dataops-harness:0.3.3"
     assert container["imagePullPolicy"] == "IfNotPresent"
     assert container["args"] == [
         "serve",
@@ -370,7 +370,7 @@ def test_kind_emulator_manifest_and_configmap_match_script() -> None:
     assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
 
     container = pod_spec["containers"][0]
-    assert container["image"] == "dataops-harness:0.3.2"
+    assert container["image"] == "dataops-harness:0.3.3"
     assert container["command"] == [
         "/app/.venv/bin/python",
         "/opt/emulator/feishu_emulator.py",
@@ -427,8 +427,8 @@ def test_kind_approval_ci_job_contract() -> None:
         "uv python install 3.12",
         "uv sync --locked --python 3.12",
         "uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000",
-        "docker build --tag dataops-harness:0.3.2 .",
-        "kind load docker-image dataops-harness:0.3.2 --name dataops-approval",
+        "docker build --tag dataops-harness:0.3.3 .",
+        "kind load docker-image dataops-harness:0.3.3 --name dataops-approval",
     ):
         assert command in run_script
 
@@ -443,7 +443,7 @@ def test_kind_approval_ci_job_contract() -> None:
     e2e_command = e2e_step["run"]
     for argument in (
         "--cluster dataops-approval",
-        "--image dataops-harness:0.3.2",
+        "--image dataops-harness:0.3.3",
         "--manifest deploy/k8s/daemon.yaml",
         "--emulator-manifest deploy/k8s/kind/feishu-emulator.yaml",
         '--fixture-dir "$RUNNER_TEMP/dataops-kind-e2e"',
@@ -583,7 +583,7 @@ def test_e2e_helpers_build_signed_card_action_and_validate_health_budget() -> No
 
     args = _E2E.build_parser().parse_args([])
     assert args.cluster == "dataops-approval"
-    assert args.image == "dataops-harness:0.3.2"
+    assert args.image == "dataops-harness:0.3.3"
     assert args.manifest == Path("deploy/k8s/daemon.yaml")
     assert args.emulator_manifest == Path("deploy/k8s/kind/feishu-emulator.yaml")
     assert args.emulator_script == Path("deploy/k8s/kind/feishu_emulator.py")
@@ -732,7 +732,7 @@ def test_approval_plane_adr_and_container_runbook_contract() -> None:
         "docker build",
         "docker run",
         "kubectl apply -f deploy/k8s/daemon.yaml",
-        "dataops-harness:0.3.2",
+        "dataops-harness:0.3.3",
         "kind",
         "healthz",
         "dataops-harness-approval-secrets",
@@ -760,7 +760,8 @@ def test_readme_release_notes_and_version_metadata() -> None:
         "docs/releases/v0.3.0.md",
         "docs/releases/v0.3.1.md",
         "docs/releases/v0.3.2.md",
-        "docker build --tag dataops-harness:0.3.2 .",
+        "docs/releases/v0.3.3.md",
+        "docker build --tag dataops-harness:0.3.3 .",
         "kubectl apply -f deploy/k8s/daemon.yaml",
         "deploy/k8s/spark-rbac.yaml",
         "kind-kubernetes-spark",
@@ -809,13 +810,13 @@ def test_readme_release_notes_and_version_metadata() -> None:
             assert f"resolves #{issue_number}" not in normalized
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.3.2"
+    assert pyproject["project"]["version"] == "0.3.3"
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     project_packages = [
         package for package in lock["package"] if package.get("name") == "dataops-harness"
     ]
     assert len(project_packages) == 1
-    assert project_packages[0]["version"] == "0.3.2"
+    assert project_packages[0]["version"] == "0.3.3"
 
 
 def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
@@ -858,7 +859,7 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
     for term in (
         "kubernetes remote spark backend runbook",
         "## setup",
-        "docker build --tag dataops-harness:0.3.2 .",
+        "docker build --tag dataops-harness:0.3.3 .",
         "deploy/k8s/spark-rbac.yaml",
         "namespace-scoped rbac",
         "dataops-harness-spark-controller",
@@ -866,7 +867,7 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
         "no `clusterrole`",
         "pods/exec",
         "kind create cluster --name dataops-kubernetes-spark",
-        "kind load docker-image dataops-harness:0.3.2 --name dataops-kubernetes-spark",
+        "kind load docker-image dataops-harness:0.3.3 --name dataops-kubernetes-spark",
         "tests/kind_kubernetes_spark_e2e.py",
         "kind-kubernetes-spark",
         "kubectl auth can-i",
@@ -888,6 +889,7 @@ def test_remote_spark_adr_runbook_release_notes_and_drift_watch() -> None:
         "docs/runbooks/kubernetes-spark.md",
         "docs/releases/v0.3.1.md",
         "docs/releases/v0.3.2.md",
+        "docs/releases/v0.3.3.md",
     ):
         assert term in readme, f"README Remote Spark coverage missing: {term}"
 
@@ -992,3 +994,63 @@ def test_databricks_release_gate_docs_and_workflow() -> None:
     release_text = (REPO_ROOT / "docs/releases/v0.3.2.md").read_text(encoding="utf-8")
     for term in ("v0.3.2", "databricks-live.yml", "databricks-live-evidence", "#51", "#40"):
         assert term in release_text
+
+
+def test_clickhouse_adr_runbook_release_notes_and_drift_watch() -> None:
+    adr_path = REPO_ROOT / "docs/adr/0009-clickhouse-shadow-backend.md"
+    assert adr_path.is_file()
+    adr_text = adr_path.read_text(encoding="utf-8")
+    assert _frontmatter(adr_text).get("status") == "accepted"
+    lower_adr = adr_text.lower()
+    for term in (
+        "shadow.connection_env",
+        "shadow.schema_prefix",
+        "shadow.max_scan_rows",
+        "shadow.max_scan_bytes",
+        "dbt_started",
+        "explain estimate",
+        "system.parts",
+        "read_overflow_mode=throw",
+        "x-clickhouse-key",
+        "promotion caveats",
+        "github_pr",
+        "local_replay",
+        "diagnosis-only mode",
+        "clickhouse/clickhouse-server:24.8",
+        "180 s",
+        "30 s",
+    ):
+        assert term in lower_adr, f"ADR-0009 missing required coverage: {term}"
+
+    runbook_text = (REPO_ROOT / "docs/runbooks/clickhouse-shadow.md").read_text(encoding="utf-8").lower()
+    for term in (
+        "shadow.max_scan_rows",
+        "shadow.max_scan_bytes",
+        "## isolation and teardown",
+        "## promotion caveats",
+        "dbt_started",
+        "local_replay",
+        "../adr/0009-clickhouse-shadow-backend.md",
+    ):
+        assert term in runbook_text, f"ClickHouse runbook missing: {term}"
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8").lower()
+    for term in (
+        "## clickhouse shadow backend",
+        "docs/adr/0009-clickhouse-shadow-backend.md",
+        "docs/runbooks/clickhouse-shadow.md",
+        "docs/releases/v0.3.3.md",
+        "max_scan_rows",
+        "max_scan_bytes",
+        "promotion caveats",
+    ):
+        assert term in readme_text, f"README missing ClickHouse coverage: {term}"
+
+    release_text = (REPO_ROOT / "docs/releases/v0.3.3.md").read_text(encoding="utf-8")
+    for term in ("v0.3.3", "ADR-0009", "clickhouse-shadow", "#53", "#41", "#36"):
+        assert term in release_text
+
+    formal_md = (REPO_ROOT / ".agents/skills/verify-run-state-machine/SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "src/adapters/clickhouse_adapter.py" in formal_md
