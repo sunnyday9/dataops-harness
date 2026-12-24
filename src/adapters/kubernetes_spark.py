@@ -329,6 +329,12 @@ def artifact_configmap_name(job_name: str) -> str:
     return f"{job_name}-metrics"
 
 
+def artifact_role_name(job_name: str) -> str:
+    """Return the deterministic per-Job Role/RoleBinding name for metrics access."""
+
+    return f"{job_name}-metrics-writer"
+
+
 class KubernetesSparkBackend:
     """`RemoteSparkBackend` implementation using namespace-scoped Kubernetes Jobs."""
 
@@ -600,6 +606,40 @@ class KubernetesSparkBackend:
             )
         return loaded
 
+    def _get_role(self, role_name: str) -> dict[str, Any] | None:
+        result = self._ok(
+            "get",
+            "role",
+            role_name,
+            "-o",
+            "json",
+            "--ignore-not-found",
+        )
+        loaded = self._parse_json(result.stdout, f"Role {role_name}")
+        if loaded is None:
+            return None
+        if not isinstance(loaded, dict):
+            raise RemoteSparkTransportError(f"Unexpected Kubernetes Role payload for {role_name}.")
+        return loaded
+
+    def _get_rolebinding(self, rolebinding_name: str) -> dict[str, Any] | None:
+        result = self._ok(
+            "get",
+            "rolebinding",
+            rolebinding_name,
+            "-o",
+            "json",
+            "--ignore-not-found",
+        )
+        loaded = self._parse_json(result.stdout, f"RoleBinding {rolebinding_name}")
+        if loaded is None:
+            return None
+        if not isinstance(loaded, dict):
+            raise RemoteSparkTransportError(
+                f"Unexpected Kubernetes RoleBinding payload for {rolebinding_name}."
+            )
+        return loaded
+
     def _list_job_pods(self, job_name: str) -> list[dict[str, Any]]:
         result = self._ok(
             "get",
@@ -668,6 +708,229 @@ class KubernetesSparkBackend:
             provider=KUBERNETES_PROVIDER_NAME,
         )
 
+    def _job_scope_metadata(
+        self,
+        handle: RemoteSparkJobHandle,
+        *,
+        name: str,
+    ) -> dict[str, Any]:
+        return {
+            "name": name,
+            "namespace": self.namespace,
+            "labels": {**self._common_labels, POD_JOB_LABEL: handle.job_name},
+            "annotations": {
+                MANAGED_ANNOTATION: "true",
+                PAYLOAD_HASH_ANNOTATION: handle.payload_hash,
+                JOB_UID_ANNOTATION: handle.job_id,
+            },
+        }
+
+    def _build_metrics_role_manifest(self, handle: RemoteSparkJobHandle) -> dict[str, Any]:
+        return {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": self._job_scope_metadata(
+                handle,
+                name=artifact_role_name(handle.job_name),
+            ),
+            "rules": [
+                {
+                    "apiGroups": [""],
+                    "resources": ["configmaps"],
+                    "resourceNames": [artifact_configmap_name(handle.job_name)],
+                    "verbs": ["get", "update"],
+                }
+            ],
+        }
+
+    def _build_metrics_rolebinding_manifest(
+        self,
+        handle: RemoteSparkJobHandle,
+    ) -> dict[str, Any]:
+        role_name = artifact_role_name(handle.job_name)
+        return {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": self._job_scope_metadata(handle, name=role_name),
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "Role",
+                "name": role_name,
+            },
+            "subjects": [
+                {
+                    "kind": "ServiceAccount",
+                    "name": self.spec.service_account_name,
+                    "namespace": self.namespace,
+                }
+            ],
+        }
+
+    def _build_empty_metrics_configmap(self, handle: RemoteSparkJobHandle) -> dict[str, Any]:
+        return {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": self._job_scope_metadata(
+                handle,
+                name=artifact_configmap_name(handle.job_name),
+            ),
+            "data": {},
+        }
+
+    @staticmethod
+    def _managed_metadata_matches(
+        handle: RemoteSparkJobHandle,
+        resource: Mapping[str, Any],
+    ) -> bool:
+        metadata = resource.get("metadata") or {}
+        if not isinstance(metadata, Mapping):
+            return False
+        labels = metadata.get("labels")
+        labels = labels if isinstance(labels, Mapping) else {}
+        annotations = metadata.get("annotations")
+        annotations = annotations if isinstance(annotations, Mapping) else {}
+        return (
+            labels.get(POD_JOB_LABEL) == handle.job_name
+            and annotations.get(MANAGED_ANNOTATION) == "true"
+            and annotations.get(PAYLOAD_HASH_ANNOTATION) == handle.payload_hash
+            and annotations.get(JOB_UID_ANNOTATION) == handle.job_id
+        )
+
+    def _assert_role_matches(
+        self,
+        handle: RemoteSparkJobHandle,
+        role: Mapping[str, Any],
+    ) -> None:
+        name = artifact_role_name(handle.job_name)
+        if not self._managed_metadata_matches(handle, role):
+            raise RemoteSparkTransportError(
+                f"Kubernetes Role {name!r} belongs to a different Job payload or UID."
+            )
+        rules = role.get("rules")
+        expected = self._build_metrics_role_manifest(handle)["rules"]
+        if not isinstance(rules, list) or len(rules) != len(expected):
+            raise RemoteSparkTransportError(
+                f"Kubernetes Role {name!r} does not match the metrics-only rule."
+            )
+        rule = rules[0]
+        expected_rule = expected[0]
+        if (
+            not isinstance(rule, Mapping)
+            or list(rule.get("apiGroups") or []) != expected_rule["apiGroups"]
+            or list(rule.get("resources") or []) != expected_rule["resources"]
+            or list(rule.get("resourceNames") or []) != expected_rule["resourceNames"]
+            or set(rule.get("verbs") or []) != set(expected_rule["verbs"])
+        ):
+            raise RemoteSparkTransportError(
+                f"Kubernetes Role {name!r} does not match the metrics-only rule."
+            )
+
+    def _assert_rolebinding_matches(
+        self,
+        handle: RemoteSparkJobHandle,
+        binding: Mapping[str, Any],
+    ) -> None:
+        name = artifact_role_name(handle.job_name)
+        if not self._managed_metadata_matches(handle, binding):
+            raise RemoteSparkTransportError(
+                f"Kubernetes RoleBinding {name!r} belongs to a different Job payload or UID."
+            )
+        expected = self._build_metrics_rolebinding_manifest(handle)
+        if binding.get("roleRef") != expected["roleRef"]:
+            raise RemoteSparkTransportError(
+                f"Kubernetes RoleBinding {name!r} has an unexpected roleRef."
+            )
+        subjects = binding.get("subjects")
+        if not isinstance(subjects, list) or len(subjects) != 1:
+            raise RemoteSparkTransportError(
+                f"Kubernetes RoleBinding {name!r} has unexpected subjects."
+            )
+        subject = subjects[0]
+        expected_subject = expected["subjects"][0]
+        if (
+            not isinstance(subject, Mapping)
+            or subject.get("kind") != expected_subject["kind"]
+            or subject.get("name") != expected_subject["name"]
+            or subject.get("namespace") != expected_subject["namespace"]
+        ):
+            raise RemoteSparkTransportError(
+                f"Kubernetes RoleBinding {name!r} has unexpected subjects."
+            )
+
+    def _create_scoped_resource(
+        self,
+        kind: str,
+        manifest: Mapping[str, Any],
+        *,
+        getter: Callable[[str], dict[str, Any] | None],
+        validator: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        name = str((manifest.get("metadata") or {}).get("name") or "")
+        result = self._invoke(
+            "create",
+            "-f",
+            "-",
+            "-o",
+            "json",
+            input_text=json.dumps(manifest, sort_keys=True),
+        )
+        if result.returncode != 0:
+            detail = self._error_detail(result)
+            if "already exists" not in detail.lower():
+                raise RemoteSparkTransportError(
+                    f"kubectl create {kind} {name} failed (rc={result.returncode}): {detail}"
+                )
+            existing = getter(name)
+            if existing is None:
+                raise RemoteSparkTransportError(
+                    f"kubectl create {kind} {name} reported already exists but it was not found."
+                )
+            validator(existing)
+            return existing
+        created = self._parse_json(result.stdout, f"created {kind} {name}")
+        if not isinstance(created, dict):
+            raise RemoteSparkTransportError(
+                f"Kubernetes did not return the created {kind} object for {name}."
+            )
+        validator(created)
+        return created
+
+    def _ensure_metrics_scope(self, handle: RemoteSparkJobHandle) -> None:
+        role_name = artifact_role_name(handle.job_name)
+        role = self._get_role(role_name)
+        if role is None:
+            self._create_scoped_resource(
+                "Role",
+                self._build_metrics_role_manifest(handle),
+                getter=self._get_role,
+                validator=lambda item: self._assert_role_matches(handle, item),
+            )
+        else:
+            self._assert_role_matches(handle, role)
+
+        binding = self._get_rolebinding(role_name)
+        if binding is None:
+            self._create_scoped_resource(
+                "RoleBinding",
+                self._build_metrics_rolebinding_manifest(handle),
+                getter=self._get_rolebinding,
+                validator=lambda item: self._assert_rolebinding_matches(handle, item),
+            )
+        else:
+            self._assert_rolebinding_matches(handle, binding)
+
+        artifact_name = artifact_configmap_name(handle.job_name)
+        configmap = self._get_configmap(artifact_name)
+        if configmap is None:
+            self._create_scoped_resource(
+                "ConfigMap",
+                self._build_empty_metrics_configmap(handle),
+                getter=self._get_configmap,
+                validator=lambda item: self._assert_metrics_configmap_matches(handle, item),
+            )
+        else:
+            self._assert_metrics_configmap_matches(handle, configmap)
+
     def _lookup_submitted_job(
         self,
         job_name: str,
@@ -705,17 +968,21 @@ class KubernetesSparkBackend:
                 f"{cause}; recovery identity check failed: {identity_error}"
             ) from cause
 
+    def _submit_handle(self, handle: RemoteSparkJobHandle) -> RemoteSparkJobHandle:
+        self._ensure_metrics_scope(handle)
+        return handle
+
     def submit(self, request: RemoteSparkJobRequest) -> RemoteSparkJobHandle:
         job_name = request.job_name
         existing = self._get_job(job_name)
         if existing is not None:
-            return self._handle_for_existing_job(request, existing)
+            return self._submit_handle(self._handle_for_existing_job(request, existing))
 
         artifact_name = artifact_configmap_name(job_name)
         if self._get_configmap(artifact_name) is not None:
             raced = self._get_job(job_name)
             if raced is not None:
-                return self._handle_for_existing_job(request, raced)
+                return self._submit_handle(self._handle_for_existing_job(request, raced))
             raise RemoteSparkTransportError(
                 f"Metrics ConfigMap {artifact_name!r} already exists without its Job."
             )
@@ -730,26 +997,26 @@ class KubernetesSparkBackend:
                 input_text=json.dumps(manifest, sort_keys=True),
             )
         except RemoteSparkTransportError as exc:
-            return self._recover_submitted_job(request, exc)
+            return self._submit_handle(self._recover_submitted_job(request, exc))
         if create_result.returncode != 0:
             detail = self._error_detail(create_result)
             if "already exists" in detail.lower():
                 raced = self._get_job(job_name)
                 if raced is not None:
-                    return self._handle_for_existing_job(request, raced)
+                    return self._submit_handle(self._handle_for_existing_job(request, raced))
             cause = RemoteSparkTransportError(
                 f"kubectl create Job {job_name} failed (rc={create_result.returncode}): {detail}"
             )
-            return self._recover_submitted_job(request, cause)
+            return self._submit_handle(self._recover_submitted_job(request, cause))
         try:
             created = self._parse_json(create_result.stdout, f"created Job {job_name}")
             if not isinstance(created, dict):
                 raise RemoteSparkTransportError(
                     f"Kubernetes did not return the created Job object for {job_name}."
                 )
-            return self._handle_for_existing_job(request, created)
+            return self._submit_handle(self._handle_for_existing_job(request, created))
         except RemoteSparkTransportError as exc:
-            return self._recover_submitted_job(request, exc)
+            return self._submit_handle(self._recover_submitted_job(request, exc))
 
     @staticmethod
     def _parse_timestamp(value: Any) -> datetime | None:
@@ -949,6 +1216,17 @@ class KubernetesSparkBackend:
             and annotations.get(JOB_UID_ANNOTATION) == handle.job_id
         )
 
+    def _assert_metrics_configmap_matches(
+        self,
+        handle: RemoteSparkJobHandle,
+        configmap: Mapping[str, Any],
+    ) -> None:
+        if not self._metrics_configmap_matches(handle, configmap):
+            artifact_name = artifact_configmap_name(handle.job_name)
+            raise RemoteSparkTransportError(
+                f"Spark metrics ConfigMap {artifact_name!r} belongs to a different Job payload or UID."
+            )
+
     def _get_owned_metrics(self, handle: RemoteSparkJobHandle) -> dict[str, Any] | None:
         artifact_name = artifact_configmap_name(handle.job_name)
         configmap = self._get_configmap(artifact_name)
@@ -990,6 +1268,27 @@ class KubernetesSparkBackend:
                 f"Spark metrics ConfigMap {artifact_name!r} is still present after teardown."
             )
 
+    def _delete_metrics_access_if_present(self, handle: RemoteSparkJobHandle) -> None:
+        name = artifact_role_name(handle.job_name)
+        binding = self._get_rolebinding(name)
+        if binding is not None:
+            metadata = binding.get("metadata") or {}
+            annotations = metadata.get("annotations") if isinstance(metadata, Mapping) else None
+            annotations = annotations if isinstance(annotations, Mapping) else {}
+            owner_uid = annotations.get(JOB_UID_ANNOTATION)
+            if not isinstance(owner_uid, str) or owner_uid == handle.job_id:
+                self._assert_rolebinding_matches(handle, binding)
+                self._delete_by_uid("rolebindings", binding)
+        role = self._get_role(name)
+        if role is not None:
+            metadata = role.get("metadata") or {}
+            annotations = metadata.get("annotations") if isinstance(metadata, Mapping) else None
+            annotations = annotations if isinstance(annotations, Mapping) else {}
+            owner_uid = annotations.get(JOB_UID_ANNOTATION)
+            if not isinstance(owner_uid, str) or owner_uid == handle.job_id:
+                self._assert_role_matches(handle, role)
+                self._delete_by_uid("roles", role)
+
     @staticmethod
     def _parse_metrics_artifact(
         artifact_name: str,
@@ -1017,6 +1316,9 @@ class KubernetesSparkBackend:
             return None
         data = configmap.get("data") or {}
         raw = data.get(METRICS_CONFIGMAP_KEY) if isinstance(data, Mapping) else None
+        if raw is None and isinstance(data, Mapping) and not data:
+            # Controller pre-creates the empty owned ConfigMap before the runner uploads.
+            return None
         if not isinstance(raw, str):
             raise RemoteSparkTransportError(
                 f"Spark metrics ConfigMap {artifact_name!r} is missing {METRICS_CONFIGMAP_KEY!r}."
@@ -1093,7 +1395,12 @@ class KubernetesSparkBackend:
                 f"Kubernetes {resource} deletion requires name and UID."
             )
         _validate_dns_subdomain(name, "resource name")
-        api = "/apis/batch/v1" if resource == "jobs" else "/api/v1"
+        if resource == "jobs":
+            api = "/apis/batch/v1"
+        elif resource in {"roles", "rolebindings"}:
+            api = "/apis/rbac.authorization.k8s.io/v1"
+        else:
+            api = "/api/v1"
         endpoint = f"{api}/namespaces/{self.namespace}/{resource}/{name}"
         options = {
             "apiVersion": "v1",
@@ -1172,6 +1479,10 @@ class KubernetesSparkBackend:
             self._delete_metrics_configmap_if_present(handle)
         except RemoteSparkTransportError as exc:
             errors.append(str(exc))
+        try:
+            self._delete_metrics_access_if_present(handle)
+        except RemoteSparkTransportError as exc:
+            errors.append(str(exc))
         if errors:
             raise RemoteSparkTransportError("; ".join(errors))
         self._log_cache.pop(key, None)
@@ -1203,4 +1514,5 @@ __all__ = [
     "KubernetesVolumeMountConfig",
     "SubprocessKubectlTransport",
     "artifact_configmap_name",
+    "artifact_role_name",
 ]

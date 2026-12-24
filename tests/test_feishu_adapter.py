@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import os
 import shutil
@@ -93,6 +94,7 @@ ENCRYPTED_FIXTURE = (
     "MDEyMzQ1Njc4OWFiY2RlZki1OghnJiRRfxtNXE1F2Rv7glKXsp2OwDQByrxvmrEp"
 )
 FIXED_IV = b"0123456789abcdef"
+_REQUEST_NONCE_SEQUENCE = itertools.count(1)
 
 
 def _make_feishu_config(**overrides: Any) -> FeishuConfig:
@@ -798,17 +800,22 @@ def _post_signed_payload(
     route: str = "/feishu/card",
     encrypt: bool = True,
     timestamp: str = "1700000000",
-    nonce: str = "nonce-request-1",
+    nonce: str | None = None,
     iv: bytes = FIXED_IV,
     encrypt_key: str = ENCRYPT_KEY,
     include_signature_headers: bool = True,
 ) -> Any:
+    resolved_nonce = (
+        nonce
+        if nonce is not None
+        else f"nonce-request-{next(_REQUEST_NONCE_SEQUENCE)}"
+    )
     raw_body, headers = build_signed_feishu_request(
         payload,
         encrypt_key,
         encrypt=encrypt,
         timestamp=timestamp,
-        nonce=nonce,
+        nonce=resolved_nonce,
         iv=iv,
     )
     if not include_signature_headers:
@@ -822,15 +829,18 @@ def _post_feishu_http(
     *,
     route: str = "/feishu/card",
     encrypt: bool = True,
-    timestamp: str = "1700000000",
+    timestamp: str | None = None,
     nonce: str = "nonce-http-1",
     iv: bytes = FIXED_IV,
 ) -> tuple[int, dict[str, Any], dict[str, str]]:
+    resolved_timestamp = (
+        timestamp if timestamp is not None else str(int(time.time()))
+    )
     raw_body, headers = build_signed_feishu_request(
         payload,
         ENCRYPT_KEY,
         encrypt=encrypt,
-        timestamp=timestamp,
+        timestamp=resolved_timestamp,
         nonce=nonce,
         iv=iv,
     )
@@ -976,12 +986,22 @@ def test_feishu_signature_encryption_and_url_verification_fixtures(
         "X-Lark-Request-Nonce": "nonce-123",
         "X-Lark-Signature": signature,
     }
-    verify_feishu_request_signature(headers, raw_body, fixture_key)
+    verify_feishu_request_signature(
+        headers,
+        raw_body,
+        fixture_key,
+        now=1700000000.0,
+    )
     assert has_feishu_signature_headers(headers)
     assert not has_feishu_signature_headers({"Content-Type": "application/json"})
 
     with pytest.raises(FeishuProtocolError) as exc:
-        verify_feishu_request_signature(headers, raw_body + b" ", fixture_key)
+        verify_feishu_request_signature(
+            headers,
+            raw_body + b" ",
+            fixture_key,
+            now=1700000000.0,
+        )
     assert exc.value.status == 401
     assert exc.value.code == "invalid_signature"
     with pytest.raises(FeishuProtocolError) as exc:
@@ -1020,7 +1040,11 @@ def test_feishu_signature_encryption_and_url_verification_fixtures(
         assert exc.value.code == "invalid_encrypted_payload"
 
     workspace, runs_dir, _ = _create_paused_run(tmp_path)
-    app = _make_feishu_daemon_app(workspace, runs_dir)
+    app = _make_feishu_daemon_app(
+        workspace,
+        runs_dir,
+        feishu_clock=lambda: 1700000000.0,
+    )
     adapter = _feishu_adapter_for(app)
 
     v1_plain, _ = build_signed_feishu_request(
@@ -1054,6 +1078,10 @@ def test_feishu_signature_encryption_and_url_verification_fixtures(
         iv=FIXED_IV,
     )
     response = adapter.handle("/feishu/events", {}, v2_raw)
+    assert response.status == 401
+    assert response.payload["code"] == "missing_signature_headers"
+
+    response = adapter.handle("/feishu/events", v2_headers, v2_raw)
     assert response.status == 200
     assert response.payload == {"challenge": "v2-challenge"}
 
@@ -1436,7 +1464,11 @@ def test_feishu_adapter_reject_replay_expiry_and_state_conflicts(
     assert audits[-1]["channel"] == "feishu"
 
     clock[0] += 3600
-    replay = _post_signed_payload(adapter, _card_action_event(reject_value))
+    replay = _post_signed_payload(
+        adapter,
+        _card_action_event(reject_value),
+        timestamp="1700003600",
+    )
     assert replay.status == 200
     assert replay.payload["toast"]["type"] == "info"
     assert "already" in replay.payload["toast"]["content"].lower()
@@ -2151,7 +2183,11 @@ def test_feishu_http_routes_methods_limits_and_unconfigured_behavior(
         )
         assert status == 401
 
-    configured = _make_feishu_daemon_app(workspace, runs_dir)
+    configured = _make_feishu_daemon_app(
+        workspace,
+        runs_dir,
+        feishu_clock=lambda: 1700000000.0,
+    )
     with _running_server(configured) as base_url:
         status, _, headers = _http_json("GET", f"{base_url}/feishu/card")
         assert status == 405
@@ -2177,6 +2213,7 @@ def test_feishu_http_routes_methods_limits_and_unconfigured_behavior(
             base_url,
             challenge_payload,
             route="/feishu/events",
+            timestamp="1700000000",
             nonce="nonce-http-challenge",
         )
         assert status == 200
@@ -2376,6 +2413,7 @@ def test_feishu_card_callback_perf_probe_200_sequential_requests(
             status, payload, _ = _post_feishu_http(
                 base_url,
                 event,
+                timestamp="1700000000",
                 nonce=f"nonce-perf-{index}",
             )
             latencies_ms.append((time.perf_counter() - started) * 1000.0)
@@ -2403,3 +2441,164 @@ def test_feishu_card_callback_perf_probe_200_sequential_requests(
     assert len(audits) == 200
     assert audits[0]["outcome"] == "applied"
     assert all(audit["outcome"] == "replayed" for audit in audits[1:])
+
+
+def test_p1_1_stale_timestamp_and_replayed_nonce_are_rejected(
+    tmp_path: Path,
+) -> None:
+    import src.adapters.feishu_approval as feishu_module
+
+    verify_payload = {
+        "schema": "2.0",
+        "header": {
+            "event_type": "url_verification",
+            "token": VERIFICATION_TOKEN,
+        },
+        "challenge": "direct-challenge",
+    }
+    body, headers = build_signed_feishu_request(
+        verify_payload,
+        ENCRYPT_KEY,
+        timestamp="1700000000",
+        nonce="nonce-direct-replay",
+    )
+    cache = feishu_module._FeishuSignatureReplayCache()
+    verify_feishu_request_signature(
+        headers,
+        body,
+        ENCRYPT_KEY,
+        now=1700000000.0,
+        replay_cache=cache,
+    )
+    with pytest.raises(FeishuProtocolError) as replay_exc:
+        verify_feishu_request_signature(
+            headers,
+            body,
+            ENCRYPT_KEY,
+            now=1700000000.0,
+            replay_cache=cache,
+        )
+    assert replay_exc.value.code == "replayed_signature"
+    with pytest.raises(FeishuProtocolError) as stale_exc:
+        verify_feishu_request_signature(
+            headers,
+            body,
+            ENCRYPT_KEY,
+            now=1700000301.0,
+            replay_cache=feishu_module._FeishuSignatureReplayCache(),
+        )
+    assert stale_exc.value.code == "invalid_signature_timestamp"
+
+    workspace, runs_dir, _ = _create_paused_run(tmp_path)
+    app = _make_feishu_daemon_app(
+        workspace,
+        runs_dir,
+        feishu_clock=lambda: 1700000000.0,
+    )
+    adapter = _feishu_adapter_for(app)
+    stale_body, stale_headers = build_signed_feishu_request(
+        verify_payload,
+        ENCRYPT_KEY,
+        timestamp="1699999000",
+        nonce="nonce-adapter-stale",
+    )
+    stale = adapter.handle("/feishu/events", stale_headers, stale_body)
+    assert stale.status == 401
+    assert stale.payload["code"] == "invalid_signature_timestamp"
+
+    adapter_body, adapter_headers = build_signed_feishu_request(
+        verify_payload,
+        ENCRYPT_KEY,
+        timestamp="1700000000",
+        nonce="nonce-adapter-replay",
+    )
+    first = adapter.handle("/feishu/events", adapter_headers, adapter_body)
+    assert first.status == 200
+    replayed = adapter.handle("/feishu/events", adapter_headers, adapter_body)
+    assert replayed.status == 401
+    assert replayed.payload["code"] == "replayed_signature"
+
+
+def test_p1_1_unsigned_ciphertext_rejected_without_decrypt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.adapters.feishu_approval as feishu_module
+
+    workspace, runs_dir, _ = _create_paused_run(tmp_path)
+    app = _make_feishu_daemon_app(
+        workspace,
+        runs_dir,
+        feishu_clock=lambda: 1700000000.0,
+    )
+    adapter = _feishu_adapter_for(app)
+    payload = _card_action_event(
+        {
+            "version": "v1",
+            "run_id": "run-feishu",
+            "incident_id": "INC-FEISHU",
+            "approval_packet_hash": "a" * 64,
+            "decision": "approve",
+            "nonce": "nonce-unsigned",
+            "issued_at": 1700000000,
+            "expires_at": 1700000600,
+            "signature": "0" * 64,
+        },
+        event_id="evt-unsigned-ciphertext",
+    )
+    raw_body, headers = build_signed_feishu_request(
+        payload,
+        ENCRYPT_KEY,
+        timestamp="1700000000",
+        nonce="nonce-unsigned-valid",
+        iv=FIXED_IV,
+    )
+    calls: list[str] = []
+
+    def spy_decrypt(encrypted: str, encrypt_key: str) -> dict[str, Any]:
+        del encrypt_key
+        calls.append(encrypted)
+        raise AssertionError("decrypt must not run")
+
+    monkeypatch.setattr(feishu_module, "decrypt_feishu_payload", spy_decrypt)
+    unsigned = adapter.handle("/feishu/card", {}, raw_body)
+    assert unsigned.status == 401
+    assert unsigned.payload["code"] == "missing_signature_headers"
+
+    partial = adapter.handle(
+        "/feishu/card",
+        {"X-Lark-Signature": headers["X-Lark-Signature"]},
+        raw_body,
+    )
+    assert partial.status == 401
+    assert partial.payload["code"] == "missing_signature_headers"
+
+    bad_headers = {**headers, "X-Lark-Signature": "0" * 64}
+    tampered = adapter.handle("/feishu/card", bad_headers, raw_body)
+    assert tampered.status == 401
+    assert tampered.payload["code"] == "invalid_signature"
+    assert calls == []
+
+
+def test_p1_1_missing_or_blank_verification_token_is_rejected(
+    tmp_path: Path,
+) -> None:
+    workspace, runs_dir, _ = _create_paused_run(tmp_path)
+    app = _make_feishu_daemon_app(
+        workspace,
+        runs_dir,
+        feishu_clock=lambda: 1700000000.0,
+    )
+    adapter = _feishu_adapter_for(app)
+    for label, token in (("missing", None), ("blank", "   ")):
+        header: dict[str, Any] = {"event_type": "card.action.trigger"}
+        if token is not None:
+            header["token"] = token
+        payload = {"schema": "2.0", "header": header, "event": {}}
+        response = _post_signed_payload(
+            adapter,
+            payload,
+            nonce=f"nonce-token-{label}",
+        )
+        assert response.status == 401, label
+        assert response.payload["code"] == "invalid_verification_token", label

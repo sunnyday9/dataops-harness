@@ -214,7 +214,7 @@ See [ADR-0007](docs/adr/0007-approval-plane.md) for the threat model and token l
 
 For Spark workloads that should run outside the local worktree, [remote_spark.py](src/adapters/remote_spark.py) defines the provider-neutral `RemoteSparkBackend` protocol (`submit`, `poll`, `fetch_logs`, `fetch_metrics`, `cancel`, `teardown`) and `RemoteSparkShadowBackend`, which plugs into `ShadowOverlayVerifier`. Job names are deterministic from `run_id` and the canonical payload hash (`dsh-<run>-<hash>`, at most 63 characters), so a retried submission adopts the same Job and a payload collision fails closed.
 
-[kubernetes_spark.py](src/adapters/kubernetes_spark.py) and [kubernetes_spark_runner.py](src/adapters/kubernetes_spark_runner.py) implement the contract with one namespace-scoped Kubernetes Job per Spark action. The Pod runs as non-root UID `10001` with a read-only root filesystem, no privilege escalation, dropped capabilities, and `RuntimeDefault` seccomp; the operator owns the image, ServiceAccount, command, and volume configuration while request metadata only contributes to the identity hash. Logs are collected with `kubectl logs` and metrics are uploaded to a per-Job `<job_name>-metrics` ConfigMap; there is no `pods/exec`.
+[kubernetes_spark.py](src/adapters/kubernetes_spark.py) and [kubernetes_spark_runner.py](src/adapters/kubernetes_spark_runner.py) implement the contract with one namespace-scoped Kubernetes Job per Spark action. The Pod runs as non-root UID `10001` with a read-only root filesystem, no privilege escalation, dropped capabilities, and `RuntimeDefault` seccomp; the operator owns the image, ServiceAccount, command, and volume configuration while request metadata only contributes to the identity hash. The runner executes the untrusted Spark script in an isolated subprocess with a minimal environment allowlist so Kubernetes API variables and secrets from the Pod environment never reach the script. The controller pre-creates an owned per-Job `<job_name>-metrics` ConfigMap and per-Job `Role`/`RoleBinding` scoped by `resourceNames` to that ConfigMap; logs are collected with `kubectl logs` and there is no `pods/exec`.
 
 ### Setup and RBAC
 
@@ -229,8 +229,8 @@ kubectl apply -f deploy/k8s/spark-rbac.yaml
 
 | ServiceAccount | Namespace-scoped permissions |
 | --- | --- |
-| `dataops-harness-spark-controller` | `batch/jobs` `create/get/delete`, `pods` `get/list/delete`, `pods/log` `get`, `configmaps` `get/delete` |
-| `dataops-harness-spark-runner` | `configmaps` `create/get/update` |
+| `dataops-harness-spark-controller` | `batch/jobs` `create/get/delete`, `pods` `get/list/delete`, `pods/log` `get`, `configmaps` `create/get/delete`, `roles`/`rolebindings` `create/get/delete` |
+| `dataops-harness-spark-runner` | no static permission; the controller binds a per-Job `Role` granting `configmaps` `get/update` only for `<job_name>-metrics` |
 
 Configure `KubernetesSparkPodConfig` with the trusted image, runner ServiceAccount, working directory, and read-only source/emptyDir mounts, then pass `KubernetesSparkBackend(namespace="dataops-spark", spec=...)` to `RemoteSparkShadowBackend`. Keep the metrics path under `/tmp` and keep `spark_metrics.json` as a compact JSON object (900,000-byte cap). Exact metrics bytes, including CRLF line endings, are preserved into lifecycle `.metrics.json` evidence.
 

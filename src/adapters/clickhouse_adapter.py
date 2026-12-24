@@ -1545,6 +1545,35 @@ class ClickHouseShadowBackend:
         )
         return profiles_dir
 
+    def execute_readonly_sql(self, ctx: ShadowContext, sql_text: str) -> list[list[Any]]:
+        """Execute one read-only query against the Run's shadow ClickHouse database."""
+        if not ctx.shadow_schema:
+            raise ValueError("ClickHouseShadowBackend context is missing shadow_schema.")
+        info = self._connection_info()
+        try:
+            resp = self._query_fn(
+                info,
+                sql_text,
+                database=ctx.shadow_schema,
+                settings={
+                    "readonly": 1,
+                    "max_execution_time": max(1, math.ceil(self.execution_timeout_seconds)),
+                },
+                timeout_seconds=self.execution_timeout_seconds,
+            )
+        except ClickHouseError as exc:
+            detail = str(exc).lower()
+            if (
+                "unknown_table" in detail
+                or "unknown table" in detail
+                or "doesn't exist" in detail
+                or "does not exist" in detail
+            ):
+                raise LookupError(_redact_secret(str(exc), info.password)) from exc
+            raise
+        _columns, rows = _extract_rows_from_json(resp)
+        return rows
+
     def prepare_shadow(self, run_id: str, worktree_dir: Path, runs_dir: Path) -> ShadowContext:
         info = self._connection_info()
         shadow_db = build_shadow_database_name(run_id, prefix=self.schema_prefix)

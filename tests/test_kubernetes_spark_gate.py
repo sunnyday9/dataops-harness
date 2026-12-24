@@ -60,11 +60,17 @@ def test_validate_rbac_manifest_enforces_namespace_least_privilege(
         "delete",
         "get",
     ]
-    assert summary["rules"][gate.RUNNER_SERVICE_ACCOUNT]["core/configmaps"] == [
+    assert summary["rules"][gate.CONTROLLER_SERVICE_ACCOUNT]["core/configmaps"] == [
         "create",
+        "delete",
         "get",
-        "update",
     ]
+    assert summary["rules"][gate.CONTROLLER_SERVICE_ACCOUNT]["rbac.authorization.k8s.io/roles"] == [
+        "create",
+        "delete",
+        "get",
+    ]
+    assert summary["rules"][gate.RUNNER_SERVICE_ACCOUNT] == {}
 
     documents = [doc for doc in yaml.safe_load_all(manifest.read_text(encoding="utf-8")) if doc]
 
@@ -91,12 +97,12 @@ def test_validate_rbac_manifest_enforces_namespace_least_privilege(
         gate.validate_rbac_manifest(_write_manifest(tmp_path, broadened))
 
     cross_namespace = copy.deepcopy(documents)
-    runner_role = next(
+    controller_role = next(
         doc
         for doc in cross_namespace
-        if doc["kind"] == "Role" and doc["metadata"]["name"] == gate.RUNNER_SERVICE_ACCOUNT
+        if doc["kind"] == "Role" and doc["metadata"]["name"] == gate.CONTROLLER_SERVICE_ACCOUNT
     )
-    runner_role["metadata"]["namespace"] = "default"
+    controller_role["metadata"]["namespace"] = "default"
     with pytest.raises(AssertionError, match="not scoped to namespace"):
         gate.validate_rbac_manifest(_write_manifest(tmp_path, cross_namespace))
 
@@ -266,11 +272,15 @@ def _fake_rbac_auth_exec(gate: ModuleType, *, flip: str | None = None):
         (gate.CONTROLLER_SERVICE_ACCOUNT, "list", "pods", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "pods", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "pods/log", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "configmaps", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "configmaps", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "configmaps", gate.DEFAULT_NAMESPACE),
-        (gate.RUNNER_SERVICE_ACCOUNT, "create", "configmaps", gate.DEFAULT_NAMESPACE),
-        (gate.RUNNER_SERVICE_ACCOUNT, "get", "configmaps", gate.DEFAULT_NAMESPACE),
-        (gate.RUNNER_SERVICE_ACCOUNT, "update", "configmaps", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "roles", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "roles", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "roles", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "rolebindings", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "rolebindings", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "rolebindings", gate.DEFAULT_NAMESPACE),
     }
 
     def exec_fn(argv, input_text, timeout):  # type: ignore[no-untyped-def]
@@ -285,7 +295,11 @@ def _fake_rbac_auth_exec(gate: ModuleType, *, flip: str | None = None):
             if flip == f"{account}:{verb}:{resource}:{namespace}":
                 result = not result
         else:
-            result = verb == "create" and resource == "jobs" and namespace == gate.DEFAULT_NAMESPACE
+            result = (
+                verb == "create"
+                and resource in {"jobs", "configmaps", "roles", "rolebindings"}
+                and namespace == gate.DEFAULT_NAMESPACE
+            )
             if flip == "controller-create-jobs":
                 result = not result
         return _command(gate, stdout="yes\n" if result else "no\n")
@@ -567,7 +581,13 @@ def _valid_evidence(gate: ModuleType) -> dict[str, Any]:
         },
         "namespace_clean": {
             "ok": True,
-            "counts": {"jobs": 0, "pods": 0, "configmaps": 0},
+            "counts": {
+                "jobs": 0,
+                "pods": 0,
+                "configmaps": 0,
+                "roles": 0,
+                "rolebindings": 0,
+            },
         },
         "scenarios": scenarios,
         "baseline": {

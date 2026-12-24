@@ -3,8 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import runpy
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -34,6 +34,30 @@ SA_CA_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
 HTTP_TIMEOUT_SECONDS = 15.0
 METRICS_POLL_INTERVAL_SECONDS = 0.1
 
+_SCRIPT_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "JAVA_HOME",
+        "PYSPARK_PYTHON",
+        "PYSPARK_DRIVER_PYTHON",
+        "PYTHONPATH",
+        "HADOOP_CONF_DIR",
+        "HADOOP_HOME",
+    }
+)
+_SCRIPT_ENV_PREFIX_ALLOWLIST = ("SPARK_", "REMOTE_SPARK_")
+
 Sender = Callable[[str, str, str | None, Mapping[str, str]], tuple[int, bytes]]
 
 
@@ -51,6 +75,18 @@ def _read_metrics_text(path: Path) -> str:
         raise KubernetesArtifactUploadError(
             f"spark_metrics.json is not valid UTF-8: {exc}"
         ) from exc
+
+
+def _script_subprocess_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a minimal environment for the untrusted Spark job script."""
+
+    resolved: dict[str, str] = {}
+    for key, value in env.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        if key in _SCRIPT_ENV_ALLOWLIST or key.startswith(_SCRIPT_ENV_PREFIX_ALLOWLIST):
+            resolved[key] = value
+    return resolved
 
 
 class _MetricsArtifactMonitor:
@@ -294,26 +330,12 @@ def upload_metrics_artifact(
     base = api_base_url.rstrip("/")
     safe_namespace = urllib.parse.quote(namespace, safe="")
     safe_name = urllib.parse.quote(configmap_name, safe="")
-    collection = f"{base}/api/v1/namespaces/{safe_namespace}/configmaps"
-    item = f"{collection}/{safe_name}"
-
-    status, response = resolved_sender(
-        "POST",
-        collection,
-        json.dumps(body, sort_keys=True),
-        headers,
-    )
-    if status in (200, 201, 202):
-        return
-    if status != 409:
-        raise KubernetesArtifactUploadError(
-            f"POST {collection} returned {status}: {_response_detail(response)}"
-        )
+    item = f"{base}/api/v1/namespaces/{safe_namespace}/configmaps/{safe_name}"
 
     get_status, existing_payload = resolved_sender("GET", item, None, headers)
     if get_status != 200:
         raise KubernetesArtifactUploadError(
-            f"GET {item} after ConfigMap conflict returned {get_status}: "
+            f"GET pre-created metrics ConfigMap returned {get_status}: "
             f"{_response_detail(existing_payload)}"
         )
     try:
@@ -333,7 +355,7 @@ def upload_metrics_artifact(
         or existing_annotations.get(JOB_UID_ANNOTATION) != job_uid
     ):
         raise KubernetesArtifactUploadError(
-            f"ConfigMap {configmap_name!r} already exists for a different Spark job or payload."
+            f"ConfigMap {configmap_name!r} is not owned by Spark job {job_name!r}."
         )
     body["metadata"]["resourceVersion"] = resource_version
     put_status, put_payload = resolved_sender(
@@ -432,27 +454,20 @@ def run_kubernetes_spark_job(
     job_name = resolved_env.get("REMOTE_SPARK_JOB_NAME", "")
     print(f"KUBERNETES_SPARK_START job={job_name} script={job_path}", flush=True)
     monitor = _MetricsArtifactMonitor(metrics_path, resolved_env)
-    old_environment = os.environ.copy()
-    old_argv = list(sys.argv)
-    old_path = list(sys.path)
-    os.environ.clear()
-    os.environ.update(resolved_env)
-    sys.argv = [str(script), *(job_args or [])]
-    sys.path.insert(0, str(script.parent))
+    child_env = _script_subprocess_env(resolved_env)
     monitor.start()
     try:
         try:
-            try:
-                try:
-                    runpy.run_path(str(script), run_name="__main__")
-                except SystemExit as exc:
-                    if exc.code not in (None, 0):
-                        raise RuntimeError(f"Spark job script exited with code {exc.code}") from exc
-            finally:
-                os.environ.clear()
-                os.environ.update(old_environment)
-                sys.argv = old_argv
-                sys.path[:] = old_path
+            completed = subprocess.run(
+                [sys.executable, str(script), *(job_args or [])],
+                env=child_env,
+                cwd=str(Path.cwd()),
+                check=False,
+            )
+            if completed.returncode != 0:
+                raise RuntimeError(
+                    f"Spark job script exited with code {completed.returncode}"
+                )
         except BaseException:
             try:
                 monitor.finalize()

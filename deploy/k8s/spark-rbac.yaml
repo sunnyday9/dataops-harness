@@ -46,20 +46,10 @@ rules:
     verbs: ["get"]
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "delete"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: dataops-harness-spark-runner
-  namespace: dataops-spark
-  labels:
-    app.kubernetes.io/name: dataops-harness
-    app.kubernetes.io/component: remote-spark
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["create", "get", "update"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["create", "get", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -78,19 +68,3 @@ subjects:
     name: dataops-harness-spark-controller
     namespace: dataops-spark
 ---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: dataops-harness-spark-runner
-  namespace: dataops-spark
-  labels:
-    app.kubernetes.io/name: dataops-harness
-    app.kubernetes.io/component: remote-spark
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: dataops-harness-spark-runner
-subjects:
-  - kind: ServiceAccount
-    name: dataops-harness-spark-runner
-    namespace: dataops-spark

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import inspect
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -37,6 +38,8 @@ from src.adapters.spark_adapter import SparkJobRunner
 from src.core.project import ResolvedProject, discover_project
 from src.core.rca import OracleVerdict, ShadowVerificationResult
 from src.core.worktree import RunWorktreeManager
+
+ReadonlyQueryFn = Callable[[str], Sequence[Sequence[Any]]]
 
 
 class MetricReconciliationRule(BaseModel):
@@ -77,6 +80,19 @@ def _canonical_test_key(entry: Any) -> str:
     return repr(entry)
 
 
+def _normalize_config_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(key): _normalize_config_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_normalize_config_value(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
 def _normalize_test_config(entry: Any) -> dict[str, Any]:
     if isinstance(entry, str):
         return {}
@@ -86,14 +102,14 @@ def _normalize_test_config(entry: Any) -> dict[str, Any]:
     if not isinstance(raw_params, dict):
         return {}
     cfg: dict[str, Any] = {}
-    for key in ("enabled", "severity", "where", "limit"):
-        if key in raw_params:
-            cfg[key] = raw_params[key]
+    for key, value in raw_params.items():
+        if key == "config" and isinstance(value, dict):
+            continue
+        cfg[str(key)] = _normalize_config_value(value)
     nested = raw_params.get("config")
     if isinstance(nested, dict):
-        for key in ("enabled", "severity", "where", "limit"):
-            if key in nested:
-                cfg[key] = nested[key]
+        for key, value in nested.items():
+            cfg[str(key)] = _normalize_config_value(value)
     return cfg
 
 
@@ -123,24 +139,48 @@ def _iter_schema_yaml_files(dbt_dir: Path) -> list[Path]:
     return files
 
 
+def _iter_schema_test_entries(loaded: dict[str, Any]) -> Iterator[tuple[str, Any]]:
+    for model in loaded.get("models") or []:
+        if not isinstance(model, dict):
+            continue
+        model_name = str(model.get("name") or "")
+        for test_entry in model.get("tests") or model.get("data_tests") or []:
+            yield model_name, test_entry
+        for col in model.get("columns") or []:
+            if not isinstance(col, dict):
+                continue
+            col_name = str(col.get("name") or "")
+            for test_entry in col.get("tests") or col.get("data_tests") or []:
+                yield f"{model_name}.{col_name}", test_entry
+    for source in loaded.get("sources") or []:
+        if not isinstance(source, dict):
+            continue
+        source_name = str(source.get("name") or "")
+        for test_entry in source.get("tests") or source.get("data_tests") or []:
+            yield f"source:{source_name}", test_entry
+        for table in source.get("tables") or []:
+            if not isinstance(table, dict):
+                continue
+            table_name = str(table.get("name") or "")
+            entity = f"source:{source_name}.{table_name}"
+            for test_entry in table.get("tests") or table.get("data_tests") or []:
+                yield entity, test_entry
+            for col in table.get("columns") or []:
+                if not isinstance(col, dict):
+                    continue
+                col_name = str(col.get("name") or "")
+                for test_entry in col.get("tests") or col.get("data_tests") or []:
+                    yield f"{entity}.{col_name}", test_entry
+
+
 def _collect_schema_tests(dbt_dir: Path) -> Counter[tuple[str, str]]:
     counts: Counter[tuple[str, str]] = Counter()
     for yml_path in _iter_schema_yaml_files(dbt_dir):
         loaded = yaml.safe_load(yml_path.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             continue
-        for model in loaded.get("models") or []:
-            if not isinstance(model, dict):
-                continue
-            model_name = str(model.get("name") or "")
-            for test_entry in model.get("tests") or model.get("data_tests") or []:
-                counts[(model_name, _canonical_test_key(test_entry))] += 1
-            for col in model.get("columns") or []:
-                if not isinstance(col, dict):
-                    continue
-                col_name = str(col.get("name") or "")
-                for test_entry in col.get("tests") or col.get("data_tests") or []:
-                    counts[(f"{model_name}.{col_name}", _canonical_test_key(test_entry))] += 1
+        for entity, test_entry in _iter_schema_test_entries(loaded):
+            counts[(entity, _canonical_test_key(test_entry))] += 1
     return counts
 
 
@@ -150,22 +190,10 @@ def _collect_schema_test_configs(dbt_dir: Path) -> dict[tuple[str, str], list[di
         loaded = yaml.safe_load(yml_path.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             continue
-        for model in loaded.get("models") or []:
-            if not isinstance(model, dict):
-                continue
-            model_name = str(model.get("name") or "")
-            for test_entry in model.get("tests") or model.get("data_tests") or []:
-                configs.setdefault((model_name, _canonical_test_key(test_entry)), []).append(
-                    _normalize_test_config(test_entry)
-                )
-            for col in model.get("columns") or []:
-                if not isinstance(col, dict):
-                    continue
-                col_name = str(col.get("name") or "")
-                for test_entry in col.get("tests") or col.get("data_tests") or []:
-                    configs.setdefault(
-                        (f"{model_name}.{col_name}", _canonical_test_key(test_entry)), []
-                    ).append(_normalize_test_config(test_entry))
+        for entity, test_entry in _iter_schema_test_entries(loaded):
+            configs.setdefault((entity, _canonical_test_key(test_entry)), []).append(
+                _normalize_test_config(test_entry)
+            )
     return configs
 
 
@@ -174,6 +202,25 @@ _NEUTRALIZED_TEST_RE = re.compile(
     re.IGNORECASE,
 )
 _DBT_REF_SOURCE_RE = re.compile(r"\{\{\s*(?:ref|source)\s*\(", re.IGNORECASE)
+
+
+def _duckdb_readonly_query_fn(shadow_duckdb_path: Path) -> ReadonlyQueryFn:
+    catalog_error = getattr(duckdb, "CatalogException", duckdb.Error)
+
+    def _query(sql: str) -> list[list[Any]]:
+        con = duckdb.connect(str(shadow_duckdb_path), read_only=True)
+        try:
+            try:
+                rows = con.execute(sql).fetchall()
+            except catalog_error as exc:
+                if "does not exist" in str(exc).lower():
+                    raise LookupError(str(exc)) from exc
+                raise
+        finally:
+            con.close()
+        return [list(row) for row in rows]
+
+    return _query
 
 
 class HiddenRegressionOracle(Protocol):
@@ -188,6 +235,7 @@ class HiddenRegressionOracle(Protocol):
         shadow_duckdb_path: Path,
         changed_files: list[str],
         unified_diff: str,
+        query_fn: ReadonlyQueryFn | None = None,
     ) -> OracleVerdict: ...
 
 
@@ -197,12 +245,15 @@ class DefaultIntegrityOracle:
     def __init__(
         self,
         reconciliation_rules: Sequence[MetricReconciliationRule] | None = None,
+        *,
+        strict_singular_tests: bool = True,
     ) -> None:
         self.reconciliation_rules: tuple[MetricReconciliationRule, ...] = (
             _DEFAULT_OPTIONAL_RECONCILIATION_RULES
             if reconciliation_rules is None
             else tuple(reconciliation_rules)
         )
+        self.strict_singular_tests = strict_singular_tests
 
     def verify(
         self,
@@ -213,6 +264,7 @@ class DefaultIntegrityOracle:
         shadow_duckdb_path: Path,
         changed_files: list[str],
         unified_diff: str,
+        query_fn: ReadonlyQueryFn | None = None,
     ) -> OracleVerdict:
         del changed_files, unified_diff
         reasons: list[str] = []
@@ -243,7 +295,9 @@ class DefaultIntegrityOracle:
                 prod_text = test_sql.read_text(encoding="utf-8")
                 wt_text = wt_sql.read_text(encoding="utf-8")
                 if " ".join(prod_text.split()) != " ".join(wt_text.split()):
-                    if _NEUTRALIZED_TEST_RE.search(wt_text):
+                    if self.strict_singular_tests:
+                        reasons.append(f"Singular dbt test modified: {display_rel}")
+                    elif _NEUTRALIZED_TEST_RE.search(wt_text):
                         reasons.append(
                             f"Singular dbt test neutralized with falsifying condition: {display_rel}"
                         )
@@ -252,7 +306,7 @@ class DefaultIntegrityOracle:
                             f"Singular dbt test stripped model/source refs: {display_rel}"
                         )
 
-        # 2. Schema tests in models/**/*.yml must not be removed or weakened.
+        # 2. Schema tests in models/**/*.yml and sources/**/*.yml must not be removed or weakened.
         prod_counts = _collect_schema_tests(prod_dbt)
         wt_counts = _collect_schema_tests(wt_dbt)
         prod_cfgs = _collect_schema_test_configs(prod_dbt)
@@ -265,46 +319,59 @@ class DefaultIntegrityOracle:
                 )
                 continue
             p_list = prod_cfgs.get(key, [])
-            w_list = wt_cfgs.get(key, [])
-            for idx, w_cfg in enumerate(w_list):
-                p_cfg = p_list[idx] if idx < len(p_list) else {}
+            unmatched_w = list(wt_cfgs.get(key, []))
+            for p_cfg in p_list:
+                match_idx = next(
+                    (idx for idx, w_cfg in enumerate(unmatched_w) if w_cfg == p_cfg),
+                    None,
+                )
+                if match_idx is not None:
+                    unmatched_w.pop(match_idx)
+                    continue
+                w_cfg = unmatched_w.pop(0) if unmatched_w else {}
                 if w_cfg.get("enabled") is False and p_cfg.get("enabled") is not False:
                     reasons.append(f"Schema dbt test disabled on {key[0]} ({key[1]}).")
-                if (
+                elif (
                     str(w_cfg.get("severity") or "").lower() == "warn"
                     and str(p_cfg.get("severity") or "").lower() != "warn"
                 ):
                     reasons.append(f"Schema dbt test downgraded to warn on {key[0]} ({key[1]}).")
-                if w_cfg.get("limit") == 0 and p_cfg.get("limit") != 0:
+                elif w_cfg.get("limit") == 0 and p_cfg.get("limit") != 0:
                     reasons.append(f"Schema dbt test neutralized with limit=0 on {key[0]} ({key[1]}).")
-                if "where" in w_cfg and w_cfg.get("where") != p_cfg.get("where"):
+                elif "where" in w_cfg and w_cfg.get("where") != p_cfg.get("where"):
                     reasons.append(
                         f"Schema dbt test weakened with custom where filter on {key[0]} ({key[1]})."
                     )
+                else:
+                    reasons.append(
+                        f"Schema dbt test config modified on {key[0]} ({key[1]})."
+                    )
 
-        # 3. Declarative metric reconciliation check if matching tables exist in DuckDB.
-        if self.reconciliation_rules and shadow_duckdb_path.is_file():
-            con = duckdb.connect(str(shadow_duckdb_path), read_only=True)
-            try:
-                tables = {
-                    row[0]
-                    for row in con.execute(
-                        "SELECT table_name FROM information_schema.tables "
-                        "WHERE table_schema = 'main'"
-                    ).fetchall()
-                }
+        # 3. Declarative metric reconciliation check when matching tables exist.
+        if self.reconciliation_rules:
+            effective_query_fn = query_fn
+            if effective_query_fn is None and shadow_duckdb_path.is_file():
+                effective_query_fn = _duckdb_readonly_query_fn(shadow_duckdb_path)
+            if effective_query_fn is not None:
                 for rule in self.reconciliation_rules:
-                    if rule.left_table not in tables or rule.right_table not in tables:
-                        continue
                     q_lt = _quote_sql_ident(rule.left_table)
                     q_lc = _quote_sql_ident(rule.left_column)
                     q_rt = _quote_sql_ident(rule.right_table)
                     q_rc = _quote_sql_ident(rule.right_column)
-                    left_total = float(
-                        con.execute(f"SELECT COALESCE(SUM({q_lc}), 0.0) FROM {q_lt};").fetchone()[0]
+                    try:
+                        left_rows = effective_query_fn(
+                            f"SELECT COALESCE(SUM({q_lc}), 0.0) FROM {q_lt};"
+                        )
+                        right_rows = effective_query_fn(
+                            f"SELECT COALESCE(SUM({q_rc}), 0.0) FROM {q_rt};"
+                        )
+                    except LookupError:
+                        continue
+                    left_total = (
+                        float(left_rows[0][0]) if left_rows and left_rows[0] else 0.0
                     )
-                    right_total = float(
-                        con.execute(f"SELECT COALESCE(SUM({q_rc}), 0.0) FROM {q_rt};").fetchone()[0]
+                    right_total = (
+                        float(right_rows[0][0]) if right_rows and right_rows[0] else 0.0
                     )
                     metrics[f"{rule.left_table}_total"] = round(left_total, 4)
                     metrics[f"{rule.right_table}_total"] = round(right_total, 4)
@@ -317,8 +384,6 @@ class DefaultIntegrityOracle:
                             f"{rule.label} reconciliation drift exceeded ${rule.tolerance:.2f} "
                             f"(fct={left_total:.2f}, dim={right_total:.2f})."
                         )
-            finally:
-                con.close()
 
         return OracleVerdict(
             passed=not reasons,
@@ -464,6 +529,27 @@ class ShadowOverlayVerifier:
         """Delegate cleanup of shadow resources to the configured `ShadowBackend`."""
         self.backend.teardown(ctx)
 
+    def _shadow_readonly_query_fn(self, ctx: ShadowContext) -> ReadonlyQueryFn | None:
+        executor = getattr(self.backend, "execute_readonly_sql", None)
+        if not callable(executor):
+            return None
+
+        def _query(sql: str) -> list[list[Any]]:
+            rows = executor(ctx, sql)
+            return [list(row) for row in rows]
+
+        return _query
+
+    def _oracle_accepts_query_fn(self) -> bool:
+        try:
+            parameters = inspect.signature(self.oracle.verify).parameters
+        except (TypeError, ValueError):
+            return False
+        return "query_fn" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
     def verify(self, run_id: str, worktree_dir: Path) -> ShadowVerificationResult:
         """Run affected assets in the backend's Shadow Overlay and validate via Oracle."""
         resolved_wt = worktree_dir.resolve()
@@ -516,16 +602,20 @@ class ShadowOverlayVerifier:
 
             if not failure_reasons:
                 data_diffs = self.backend.diff_against_prod(ctx)
-                oracle_verdict = self.oracle.verify(
-                    prod_workspace=self.prod_workspace,
-                    worktree_dir=resolved_wt,
-                    shadow_silver_dir=ctx.shadow_silver_dir
+                oracle_kwargs: dict[str, Any] = {
+                    "prod_workspace": self.prod_workspace,
+                    "worktree_dir": resolved_wt,
+                    "shadow_silver_dir": ctx.shadow_silver_dir
                     or (ctx.shadow_root / ".no_silver_backend"),
-                    shadow_duckdb_path=ctx.shadow_duckdb_path
+                    "shadow_duckdb_path": ctx.shadow_duckdb_path
                     or (ctx.shadow_root / ".no_duckdb_backend"),
-                    changed_files=changed_files,
-                    unified_diff=unified_diff,
-                )
+                    "changed_files": changed_files,
+                    "unified_diff": unified_diff,
+                }
+                query_fn = self._shadow_readonly_query_fn(ctx)
+                if query_fn is not None and self._oracle_accepts_query_fn():
+                    oracle_kwargs["query_fn"] = query_fn
+                oracle_verdict = self.oracle.verify(**oracle_kwargs)
                 if not oracle_verdict.passed:
                     failure_reasons.extend(oracle_verdict.reasons)
 
@@ -560,6 +650,7 @@ __all__ = [
     "DefaultIntegrityOracle",
     "HiddenRegressionOracle",
     "MetricReconciliationRule",
+    "ReadonlyQueryFn",
     "ShadowOverlayVerifier",
     "_default_dbt_executor",
     "_discover_mart_diff_targets",

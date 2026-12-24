@@ -80,11 +80,12 @@ EXPECTED_ROLE_RULES: dict[str, dict[tuple[str, str], frozenset[str]]] = {
         ("batch", "jobs"): frozenset({"create", "get", "delete"}),
         ("", "pods"): frozenset({"get", "list", "delete"}),
         ("", "pods/log"): frozenset({"get"}),
-        ("", "configmaps"): frozenset({"delete", "get"}),
+        ("", "configmaps"): frozenset({"create", "delete", "get"}),
+        ("rbac.authorization.k8s.io", "roles"): frozenset({"create", "delete", "get"}),
+        ("rbac.authorization.k8s.io", "rolebindings"): frozenset({"create", "delete", "get"}),
     },
-    RUNNER_SERVICE_ACCOUNT: {
-        ("", "configmaps"): frozenset({"create", "get", "update"}),
-    },
+    # The runner gets only per-Job resourceName-scoped RoleBindings at submit time.
+    RUNNER_SERVICE_ACCOUNT: {},
 }
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
@@ -413,6 +414,12 @@ def validate_rbac_manifest(
     for account_name, expected_rules in EXPECTED_ROLE_RULES.items():
         if account_name not in service_accounts:
             raise AssertionError(f"Missing ServiceAccount {account_name!r}")
+        if not expected_rules:
+            if account_name in roles or account_name in bindings:
+                raise AssertionError(
+                    f"ServiceAccount {account_name!r} must not have static RBAC grants"
+                )
+            continue
         if account_name not in roles:
             raise AssertionError(f"Missing Role {account_name!r}")
         if account_name not in bindings:
@@ -448,7 +455,10 @@ def validate_rbac_manifest(
         raise AssertionError("Controller ServiceAccount must not automount a token")
     if service_accounts[RUNNER_SERVICE_ACCOUNT].get("automountServiceAccountToken") is not True:
         raise AssertionError("Runner ServiceAccount must automount its token in Job pods")
-    if set(roles) != set(EXPECTED_ROLE_RULES) or set(bindings) != set(EXPECTED_ROLE_RULES):
+    granted_accounts = {
+        account for account, rules in EXPECTED_ROLE_RULES.items() if rules
+    }
+    if set(roles) != granted_accounts or set(bindings) != granted_accounts:
         raise AssertionError("RBAC manifest defines unexpected Roles or RoleBindings")
 
     return {
@@ -462,9 +472,9 @@ def validate_rbac_manifest(
         "rules": {
             account: {
                 f"{group or 'core'}/{resource}": sorted(verbs)
-                for (group, resource), verbs in sorted(role_rules.items())
+                for (group, resource), verbs in sorted(roles.get(account, {}).items())
             }
-            for account, role_rules in roles.items()
+            for account in EXPECTED_ROLE_RULES
         },
     }
 
@@ -482,20 +492,28 @@ def _rbac_auth_checks(namespace: str) -> list[tuple[str, str, str, str, bool]]:
         (CONTROLLER_SERVICE_ACCOUNT, "list", "pods", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "delete", "pods", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "pods/log", namespace, True),
+        (CONTROLLER_SERVICE_ACCOUNT, "create", "configmaps", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "configmaps", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "delete", "configmaps", namespace, True),
-        (CONTROLLER_SERVICE_ACCOUNT, "create", "configmaps", namespace, False),
         (CONTROLLER_SERVICE_ACCOUNT, "update", "configmaps", namespace, False),
+        (CONTROLLER_SERVICE_ACCOUNT, "create", "roles", namespace, True),
+        (CONTROLLER_SERVICE_ACCOUNT, "get", "roles", namespace, True),
+        (CONTROLLER_SERVICE_ACCOUNT, "delete", "roles", namespace, True),
+        (CONTROLLER_SERVICE_ACCOUNT, "create", "rolebindings", namespace, True),
+        (CONTROLLER_SERVICE_ACCOUNT, "get", "rolebindings", namespace, True),
+        (CONTROLLER_SERVICE_ACCOUNT, "delete", "rolebindings", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "create", "pods", namespace, False),
         (CONTROLLER_SERVICE_ACCOUNT, "create", "pods/exec", namespace, False),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "jobs", "default", False),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "pods/log", "default", False),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "nodes", "default", False),
         (CONTROLLER_SERVICE_ACCOUNT, "create", "clusterroles", "default", False),
-        (RUNNER_SERVICE_ACCOUNT, "create", "configmaps", namespace, True),
-        (RUNNER_SERVICE_ACCOUNT, "get", "configmaps", namespace, True),
-        (RUNNER_SERVICE_ACCOUNT, "update", "configmaps", namespace, True),
+        (RUNNER_SERVICE_ACCOUNT, "create", "configmaps", namespace, False),
+        (RUNNER_SERVICE_ACCOUNT, "get", "configmaps", namespace, False),
+        (RUNNER_SERVICE_ACCOUNT, "update", "configmaps", namespace, False),
         (RUNNER_SERVICE_ACCOUNT, "delete", "configmaps", namespace, False),
+        (RUNNER_SERVICE_ACCOUNT, "create", "roles", namespace, False),
+        (RUNNER_SERVICE_ACCOUNT, "create", "rolebindings", namespace, False),
         (RUNNER_SERVICE_ACCOUNT, "get", "jobs", namespace, False),
         (RUNNER_SERVICE_ACCOUNT, "delete", "jobs", namespace, False),
         (RUNNER_SERVICE_ACCOUNT, "get", "pods", namespace, False),
@@ -573,7 +591,17 @@ def verify_effective_controller_permissions(
         (
             "create configmaps in target namespace",
             ("create", "configmaps", "--namespace", namespace),
-            False,
+            True,
+        ),
+        (
+            "create roles in target namespace",
+            ("create", "roles", "--namespace", namespace),
+            True,
+        ),
+        (
+            "create rolebindings in target namespace",
+            ("create", "rolebindings", "--namespace", namespace),
+            True,
         ),
         ("get pods in default namespace", ("get", "pods", "--namespace", "default"), False),
         ("create clusterroles", ("create", "clusterroles", "--namespace", "default"), False),
@@ -1077,7 +1105,8 @@ def validate_live_gate_evidence(evidence: Mapping[str, Any]) -> None:
         raise AssertionError("Namespace cleanup verification is missing or failed")
     counts = namespace_clean.get("counts")
     if not isinstance(counts, Mapping) or any(
-        counts.get(resource) != 0 for resource in ("jobs", "pods", "configmaps")
+        counts.get(resource) != 0
+        for resource in ("jobs", "pods", "configmaps", "roles", "rolebindings")
     ):
         raise AssertionError("Namespace cleanup verification reports residual resources")
 
@@ -1738,7 +1767,7 @@ def assert_no_remote_spark_resources(
     selector = f"{NAME_LABEL}=dataops-harness,{COMPONENT_LABEL}=remote-spark"
     counts: dict[str, int] = {}
     leftover: list[str] = []
-    for resource in ("jobs", "pods", "configmaps"):
+    for resource in ("jobs", "pods", "configmaps", "roles", "rolebindings"):
         result = kubectl.run(
             "get",
             resource,

@@ -507,10 +507,7 @@ def _delta_data_diff(
         return None
     con = duckdb.connect(":memory:")
     try:
-        try:
-            con.execute("LOAD delta;")
-        except duckdb.Error:
-            con.execute("INSTALL delta; LOAD delta;")
+        con.execute("LOAD delta;")
 
         con.execute(
             f"CREATE TEMP VIEW prod_tbl AS SELECT * FROM delta_scan({_sql_literal(str(prod_delta_dir.resolve()))});"
@@ -678,6 +675,23 @@ class DuckDBShadowBackend:
                 except (KeyError, duckdb.Error):
                     continue
         return diffs
+
+    def execute_readonly_sql(self, ctx: ShadowContext, sql: str) -> list[list[Any]]:
+        """Execute one read-only query against the Run's shadow DuckDB snapshot."""
+        if ctx.shadow_duckdb_path is None or not ctx.shadow_duckdb_path.is_file():
+            raise LookupError("DuckDB shadow database is not available.")
+        catalog_error = getattr(duckdb, "CatalogException", duckdb.Error)
+        con = duckdb.connect(str(ctx.shadow_duckdb_path), read_only=True)
+        try:
+            try:
+                rows = con.execute(sql).fetchall()
+            except catalog_error as exc:
+                if "does not exist" in str(exc).lower():
+                    raise LookupError(str(exc)) from exc
+                raise
+        finally:
+            con.close()
+        return [list(row) for row in rows]
 
     def teardown(self, ctx: ShadowContext) -> None:
         if ctx.shadow_root.exists():
@@ -1246,6 +1260,9 @@ class CompositeShadowBackend:
         if not diffs and ctx.silver_overrides:
             diffs = self.spark_backend.diff_against_prod(ctx)
         return diffs
+
+    def execute_readonly_sql(self, ctx: ShadowContext, sql: str) -> list[list[Any]]:
+        return self.warehouse_backend.execute_readonly_sql(ctx, sql)
 
     def teardown(self, ctx: ShadowContext) -> None:
         if ctx.shadow_root.exists():

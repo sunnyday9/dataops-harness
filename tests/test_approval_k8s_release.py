@@ -555,14 +555,24 @@ def test_e2e_helpers_build_signed_card_action_and_validate_health_budget() -> No
         timestamp="1700000000",
         request_nonce="request-nonce-release-1",
     )
-    verify_feishu_request_signature(headers, raw_body, ENCRYPT_KEY)
+    verify_feishu_request_signature(
+        headers,
+        raw_body,
+        ENCRYPT_KEY,
+        now=1700000000.0,
+    )
     outer = json.loads(raw_body.decode("utf-8"))
     assert set(outer) == {"encrypt"}
     assert decrypt_feishu_payload(outer["encrypt"], ENCRYPT_KEY) == event
 
     tampered = raw_body[:-1] + (b"x" if raw_body[-1:] != b"x" else b"y")
     with pytest.raises(FeishuProtocolError) as exc_info:
-        verify_feishu_request_signature(headers, tampered, ENCRYPT_KEY)
+        verify_feishu_request_signature(
+            headers,
+            tampered,
+            ENCRYPT_KEY,
+            now=1700000000.0,
+        )
     assert exc_info.value.code == "invalid_signature"
 
     plain_body, plain_headers = _E2E.build_signed_card_action_callback(
@@ -572,7 +582,12 @@ def test_e2e_helpers_build_signed_card_action_and_validate_health_budget() -> No
         timestamp="1700000000",
         request_nonce="request-nonce-release-plain",
     )
-    verify_feishu_request_signature(plain_headers, plain_body, ENCRYPT_KEY)
+    verify_feishu_request_signature(
+        plain_headers,
+        plain_body,
+        ENCRYPT_KEY,
+        now=1700000000.0,
+    )
     assert json.loads(plain_body.decode("utf-8")) == event
 
     _E2E.assert_health_budget(9.99, 10.0)
