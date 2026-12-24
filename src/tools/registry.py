@@ -20,6 +20,25 @@ from src.core.context import ToolCall, ToolResult
 from src.core.worktree import extract_raw_patch_paths, normalize_unified_diff_headers
 
 ALLOWED_GIT_SUBCOMMANDS = frozenset({"log", "diff", "blame", "show"})
+_SPARK_SUBPROCESS_ENV_VARS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SPARK_HOME",
+    "SPARK_LOCAL_IP",
+    "SPARK_LOCAL_DIRS",
+    "SPARK_CONF_DIR",
+    "HADOOP_CONF_DIR",
+    "PYTHONPATH",
+    "SPARK_DRIVER_MEMORY",
+    "SPARK_EVENT_LOG_DIR",
+    "SPARK_DRIVER_EXTRA_JAVA_OPTIONS",
+)
 BLOCKED_GIT_FLAGS = (
     "--exec",
     "--upload-pack",
@@ -387,19 +406,9 @@ class ToolRegistry:
             or getattr(self.duckdb_adapter, "paths", None)
             or LakehousePaths.from_workspace(self.workspace_dir)
         )
-        resolved_repo_root = paths.workspace_dir.resolve()
-        resolved_cfg_spark = paths.spark_jobs_dir.resolve()
-        rel_spark = (
-            resolved_cfg_spark.relative_to(resolved_repo_root)
-            if resolved_cfg_spark.is_relative_to(resolved_repo_root)
-            else Path("spark_jobs")
-        )
-        wt_spark_jobs_dir = self.workspace_dir / rel_spark
-        spark_jobs_dir = (
-            wt_spark_jobs_dir
-            if (wt_spark_jobs_dir / "spark_config.py").is_file()
-            else paths.spark_jobs_dir
-        )
+        # Always load spark_config.py from the trusted production repo definition,
+        # never from the agent-writable worktree copy.
+        spark_jobs_dir = paths.spark_jobs_dir.resolve()
         prod_silver_dir = paths.prod_silver_dir
         if not prod_silver_dir.is_dir():
             return ToolResult(
@@ -434,7 +443,11 @@ class ToolRegistry:
             "finally:\n"
             "    spark.stop()\n"
         )
-        env = os.environ.copy()
+        env = {
+            key: os.environ[key]
+            for key in _SPARK_SUBPROCESS_ENV_VARS
+            if key in os.environ
+        }
         env["JAVA_HOME"] = str(java_home)
         env["PATH"] = f"{java_home / 'bin'}:{env.get('PATH', '')}"
         env["PYSPARK_PYTHON"] = sys.executable

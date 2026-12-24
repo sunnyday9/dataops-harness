@@ -142,13 +142,21 @@ class CheckpointStore:
             "ts": datetime.now(UTC).isoformat(),
             "event_type": event_type,
             "detail": detail or {},
-            "state": state.model_dump(mode="json"),
+            "state": self._serialize_state_for_checkpoint(state),
         }
         line = json.dumps(record, ensure_ascii=False) + "\n"
         with self.state_path.open("a", encoding="utf-8") as handle:
             handle.write(line)
             handle.flush()
             os.fsync(handle.fileno())
+
+    @staticmethod
+    def _serialize_state_for_checkpoint(state: RunState) -> dict[str, Any]:
+        serialized = state.model_dump(mode="json")
+        metadata = serialized.get("metadata")
+        if isinstance(metadata, dict):
+            metadata.pop("pii_hmac_key", None)
+        return serialized
 
     def read_events(self) -> list[dict[str, Any]]:
         if not self.state_path.is_file():

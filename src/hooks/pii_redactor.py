@@ -62,15 +62,18 @@ class PiiRedactorHook(PostToolUseHook):
     def __init__(self, policies: PoliciesConfig | None = None) -> None:
         self.policies = policies or load_policies()
         self._pii_columns = {c.lower() for c in self.policies.pii_columns}
+        self._run_keys: dict[str, bytes] = {}
 
-    @staticmethod
-    def _get_or_create_run_key(state: RunState) -> bytes:
-        existing = state.metadata.get(_KEY_METADATA_KEY)
-        if isinstance(existing, str) and existing:
-            return existing.encode("utf-8")
-        key_hex = secrets.token_hex(32)
-        state.metadata[_KEY_METADATA_KEY] = key_hex
-        return key_hex.encode("utf-8")
+    def _get_or_create_run_key(self, state: RunState) -> bytes:
+        legacy_key = state.metadata.pop(_KEY_METADATA_KEY, None)
+        if isinstance(legacy_key, str) and legacy_key:
+            self._run_keys.setdefault(state.run_id, legacy_key.encode("utf-8"))
+        existing = self._run_keys.get(state.run_id)
+        if existing is not None:
+            return existing
+        key = secrets.token_bytes(32)
+        self._run_keys[state.run_id] = key
+        return key
 
     def pseudonymize(
         self, state: RunState, category: PiiCategory, raw_value: str

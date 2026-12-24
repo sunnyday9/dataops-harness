@@ -133,6 +133,27 @@ _ALWAYS_BLOCKED_FILE_FUNCS = frozenset(
         "parquet_schema",
         "parquet_file_metadata",
         "parquet_kv_metadata",
+        "file",
+        "url",
+        "s3",
+        "s3cluster",
+        "gcs",
+        "hdfs",
+        "azureblobstorage",
+        "remote",
+        "remotesecure",
+        "mysql",
+        "postgresql",
+        "jdbc",
+        "odbc",
+        "mongodb",
+        "redis",
+        "sqlite",
+        "executable",
+        "executablepool",
+        "input",
+        "cluster",
+        "clusterallreplicas",
     }
 )
 
@@ -157,6 +178,17 @@ _BLOCKED_SYSTEM_TABLES = frozenset(
         "pg_config",
         "pg_shadow",
         "pg_authid",
+        "system.settings",
+        "system.users",
+        "system.roles",
+        "system.grants",
+        "system.role_grants",
+        "system.processes",
+        "system.query_log",
+        "system.credentials",
+        "system.clusters",
+        "system.disks",
+        "system.named_collections",
     }
 )
 
@@ -283,9 +315,24 @@ def extract_referenced_tables(
     return seen
 
 
-def _func_name(node: exp.Func) -> str:
-    if isinstance(node, exp.Anonymous):
-        return node.name.lower()
+_NAMED_FUNC_EXPRESSION_TYPES = tuple(
+    node_type
+    for node_type in (
+        exp.Anonymous,
+        getattr(exp, "AnonymousAggFunc", None),
+        getattr(exp, "ParameterizedAgg", None),
+        getattr(exp, "CombinedAggFunc", None),
+    )
+    if isinstance(node_type, type)
+)
+
+
+def func_name(node: exp.Func) -> str:
+    """Return the lowercase SQL name, unwrapping sqlglot anonymous aggregate wrappers."""
+    if isinstance(node, _NAMED_FUNC_EXPRESSION_TYPES):
+        real_name = getattr(node, "name", "")
+        if isinstance(real_name, str) and real_name:
+            return real_name.lower()
     return node.sql_name().lower()
 
 
@@ -576,7 +623,7 @@ def _is_pure_scalar_or_aggregate(stmt: exp.Expression) -> bool:
     if not stmt.args.get("from_") and not stmt.args.get("joins"):
         return not any(
             isinstance(node, (exp.Unnest, exp.Explode))
-            or (isinstance(node, exp.Func) and _func_name(node) in _ROW_EXPANDING_FUNCS)
+            or (isinstance(node, exp.Func) and func_name(node) in _ROW_EXPANDING_FUNCS)
             for expr in stmt.expressions
             for node in expr.walk()
         )
@@ -588,7 +635,7 @@ def _is_pure_scalar_or_aggregate(stmt: exp.Expression) -> bool:
         for node in expr.walk():
             if isinstance(node, (exp.Unnest, exp.Explode)):
                 return False
-            if isinstance(node, exp.Func) and _func_name(node) in _ROW_EXPANDING_FUNCS:
+            if isinstance(node, exp.Func) and func_name(node) in _ROW_EXPANDING_FUNCS:
                 return False
             if isinstance(node, exp.Star) and _is_direct_star_in_select(node, stmt):
                 return False
@@ -694,7 +741,7 @@ class SqlGuardHook(PreToolUseHook):
                 return "Blocked SQL statement: CALL"
 
             if isinstance(node, exp.Func):
-                fn = _func_name(node)
+                fn = func_name(node)
                 if fn in blocked_funcs:
                     return f"Blocked SQL function: {fn}"
                 if is_blocked_escape_func(fn):
@@ -713,8 +760,16 @@ class SqlGuardHook(PreToolUseHook):
             if isinstance(node, exp.Table):
                 is_literal_path = isinstance(node.this, exp.Literal) and node.this.is_string
                 raw_name = node.name or ""
-                if raw_name.lower() in _BLOCKED_SYSTEM_TABLES:
-                    return f"Access to sensitive system view/table {raw_name!r} is blocked."
+                db_lower = (node.db or "").lower()
+                qualified_name = (
+                    f"{db_lower}.{raw_name.lower()}" if db_lower else raw_name.lower()
+                )
+                if (
+                    raw_name.lower() in _BLOCKED_SYSTEM_TABLES
+                    or qualified_name in _BLOCKED_SYSTEM_TABLES
+                    or db_lower == "system"
+                ):
+                    return f"Access to sensitive system view/table {qualified_name!r} is blocked."
                 looks_like_path = "/" in raw_name or "\\" in raw_name or "://" in raw_name
                 is_format_table = (
                     (node.db or "").lower() in _SPARK_FILE_FORMATS

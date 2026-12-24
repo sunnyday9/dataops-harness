@@ -13,6 +13,7 @@ from src.core.worktree import extract_raw_patch_paths
 from src.hooks.base import PreToolDecision, PreToolUseHook
 from src.hooks.sql_guard import (
     extract_referenced_tables,
+    func_name,
     is_blocked_escape_func,
     is_explain_analyze,
     is_explain_statement,
@@ -117,7 +118,24 @@ _DISALLOWED_AGG_MODE_FUNCS = frozenset(
         "j_s_o_n_array_agg",
         "j_s_o_n_object_agg",
         "xmlagg",
+        "grouparray",
+        "groupuniqarray",
+        "grouparraysample",
+        "grouparraylast",
+        "grouparraymovingavg",
+        "grouparraymovingsum",
+        "grouparrayif",
+        "any",
+        "anylast",
+        "anyheavy",
+        "argmin",
+        "argmax",
+        "topk",
+        "topkweighted",
     }
+)
+_NORMALIZED_DISALLOWED_AGG_MODE_FUNCS = frozenset(
+    name.replace("_", "") for name in _DISALLOWED_AGG_MODE_FUNCS
 )
 
 
@@ -162,6 +180,14 @@ def _collect_tainted_pii_aliases(stmt: exp.Expression, pii_cols: set[str]) -> se
         for selects, col_aliases in targets:
             for sel in selects:
                 for idx, proj in enumerate(sel.expressions):
+                    if col_aliases and (
+                        isinstance(proj, exp.Star)
+                        or (isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star))
+                    ):
+                        for alias_name in col_aliases:
+                            if alias_name and alias_name not in tainted:
+                                tainted.add(alias_name)
+                                changed = True
                     referenced = {
                         _col_signature(col) for col in proj.find_all(exp.Column) if col.name
                     }
@@ -489,25 +515,23 @@ class PolicyRbacHook(PreToolUseHook):
                 ):
                     return reason
 
-        # Reject row/value-returning aggregates and PII inside non-COUNT aggregates across SELECT, HAVING, ORDER BY.
-        for container in [*stmt.expressions, stmt.args.get("having"), order_node]:
-            if container is None:
-                continue
-            for fn_node in container.find_all(exp.Func):
-                fn = fn_node.name.lower() if isinstance(fn_node, exp.Anonymous) else fn_node.sql_name().lower()
-                if fn in _DISALLOWED_AGG_MODE_FUNCS:
-                    return (
-                        f"Role {role!r} cannot use row/value-extracting function {fn!r} "
-                        "in aggregate_or_metadata_only mode."
-                    )
-                if isinstance(fn_node, exp.AggFunc) and not isinstance(fn_node, exp.Count):
-                    for col in fn_node.find_all(exp.Column):
-                        sig = _col_signature(col)
-                        if sig in tainted_cols:
-                            return (
-                                f"Role {role!r} cannot extract PII column {sig!r} via "
-                                f"{fn.upper()} in aggregate_or_metadata_only mode."
-                            )
+        # Reject row/value-returning aggregates and PII inside non-COUNT aggregates anywhere,
+        # including FROM/JOIN subqueries and CTE bodies.
+        for fn_node in stmt.find_all(exp.Func):
+            fn = func_name(fn_node)
+            if fn.replace("_", "") in _NORMALIZED_DISALLOWED_AGG_MODE_FUNCS:
+                return (
+                    f"Role {role!r} cannot use row/value-extracting function {fn!r} "
+                    "in aggregate_or_metadata_only mode."
+                )
+            if isinstance(fn_node, exp.AggFunc) and not isinstance(fn_node, exp.Count):
+                for col in fn_node.find_all(exp.Column):
+                    sig = _col_signature(col)
+                    if sig in tainted_cols:
+                        return (
+                            f"Role {role!r} cannot extract PII column {sig!r} via "
+                            f"{fn.upper()} in aggregate_or_metadata_only mode."
+                        )
 
         if order_node is not None:
             for ordered_item in order_node.expressions:
@@ -617,7 +641,7 @@ class PolicyRbacHook(PreToolUseHook):
                         reason=f"Role {role!r} with sql_scope='mart_only' cannot scan raw files.",
                     )
                 if isinstance(node, exp.Func):
-                    fn = node.name.lower() if isinstance(node, exp.Anonymous) else node.sql_name().lower()
+                    fn = func_name(node)
                     if (
                         fn.startswith(("read_", "parquet_"))
                         or fn.endswith("_scan")
