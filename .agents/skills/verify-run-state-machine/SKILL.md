@@ -7,7 +7,7 @@ description: Formally verify the DataOps-Harness Run lifecycle state machine, cr
 
 Formally verify that no `Run` can mutate production git/lakehouse storage without green `ShadowOverlayVerifier` verification and explicit HiTL approval, that `github_pr` Promotion never touches the local production checkout, that crash/resume preserves budget and turn counters, that HiTL rejections remain strictly bounded and force re-verification before any Promotion, and that duplicate, late, or expired signed approval callbacks are idempotent or rejected without changing Run state.
 
-**Last Verified Sync Commit**: `1a81696`
+**Last Verified Sync Commit**: `e6e5f75`
 
 ## What This Skill Covers
 
