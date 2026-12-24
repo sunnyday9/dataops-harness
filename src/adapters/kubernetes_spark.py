@@ -1321,7 +1321,7 @@ class KubernetesSparkBackend:
             annotations = metadata.get("annotations") if isinstance(metadata, Mapping) else None
             annotations = annotations if isinstance(annotations, Mapping) else {}
             owner_uid = annotations.get(JOB_UID_ANNOTATION)
-            if not isinstance(owner_uid, str) or owner_uid == handle.job_id:
+            if not (isinstance(owner_uid, str) and owner_uid and owner_uid != handle.job_id):
                 self._assert_rolebinding_matches(handle, binding)
                 self._delete_by_uid("rolebindings", binding)
         role = self._get_role(name)
@@ -1330,7 +1330,7 @@ class KubernetesSparkBackend:
             annotations = metadata.get("annotations") if isinstance(metadata, Mapping) else None
             annotations = annotations if isinstance(annotations, Mapping) else {}
             owner_uid = annotations.get(JOB_UID_ANNOTATION)
-            if not isinstance(owner_uid, str) or owner_uid == handle.job_id:
+            if not (isinstance(owner_uid, str) and owner_uid and owner_uid != handle.job_id):
                 self._assert_role_matches(handle, role)
                 self._delete_by_uid("roles", role)
 

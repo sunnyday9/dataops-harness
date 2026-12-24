@@ -154,6 +154,23 @@ _ALWAYS_BLOCKED_FILE_FUNCS = frozenset(
         "input",
         "cluster",
         "clusterallreplicas",
+        "gcscluster",
+        "hdfscluster",
+        "urlcluster",
+        "filecluster",
+        "azureblobstoragecluster",
+        "merge",
+        "iceberg",
+        "icebergs3",
+        "iceberglocal",
+        "deltalake",
+        "deltalakes3",
+        "deltalakelocal",
+        "hudi",
+        "hive",
+        "dictionary",
+        "duckdb",
+        "kafka",
     }
 )
 
@@ -790,6 +807,15 @@ class SqlGuardHook(PreToolUseHook):
                     or db_lower == "system"
                 ):
                     return f"Access to sensitive system view/table {qualified_name!r} is blocked."
+                alias = node.args.get("alias")
+                if (
+                    not db_lower
+                    and isinstance(alias, exp.TableAlias)
+                    and alias.this is None
+                    and alias.args.get("columns")
+                    and is_blocked_escape_func(raw_name.lower())
+                ):
+                    return f"Blocked external/system SQL function: {raw_name.lower()}"
                 looks_like_path = "/" in raw_name or "\\" in raw_name or "://" in raw_name
                 is_format_table = (
                     (node.db or "").lower() in _SPARK_FILE_FORMATS

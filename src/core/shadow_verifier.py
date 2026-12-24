@@ -140,36 +140,39 @@ def _iter_schema_yaml_files(dbt_dir: Path) -> list[Path]:
 
 
 def _iter_schema_test_entries(loaded: dict[str, Any]) -> Iterator[tuple[str, Any]]:
+    def _node_tests(node: dict[str, Any]) -> list[Any]:
+        return [*(node.get("tests") or []), *(node.get("data_tests") or [])]
+
     for model in loaded.get("models") or []:
         if not isinstance(model, dict):
             continue
         model_name = str(model.get("name") or "")
-        for test_entry in model.get("tests") or model.get("data_tests") or []:
+        for test_entry in _node_tests(model):
             yield model_name, test_entry
         for col in model.get("columns") or []:
             if not isinstance(col, dict):
                 continue
             col_name = str(col.get("name") or "")
-            for test_entry in col.get("tests") or col.get("data_tests") or []:
+            for test_entry in _node_tests(col):
                 yield f"{model_name}.{col_name}", test_entry
     for source in loaded.get("sources") or []:
         if not isinstance(source, dict):
             continue
         source_name = str(source.get("name") or "")
-        for test_entry in source.get("tests") or source.get("data_tests") or []:
+        for test_entry in _node_tests(source):
             yield f"source:{source_name}", test_entry
         for table in source.get("tables") or []:
             if not isinstance(table, dict):
                 continue
             table_name = str(table.get("name") or "")
             entity = f"source:{source_name}.{table_name}"
-            for test_entry in table.get("tests") or table.get("data_tests") or []:
+            for test_entry in _node_tests(table):
                 yield entity, test_entry
             for col in table.get("columns") or []:
                 if not isinstance(col, dict):
                     continue
                 col_name = str(col.get("name") or "")
-                for test_entry in col.get("tests") or col.get("data_tests") or []:
+                for test_entry in _node_tests(col):
                     yield f"{entity}.{col_name}", test_entry
 
 
@@ -294,7 +297,9 @@ class DefaultIntegrityOracle:
                     continue
                 prod_text = test_sql.read_text(encoding="utf-8")
                 wt_text = wt_sql.read_text(encoding="utf-8")
-                if " ".join(prod_text.split()) != " ".join(wt_text.split()):
+                prod_norm = prod_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+                wt_norm = wt_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+                if prod_norm != wt_norm:
                     if self.strict_singular_tests:
                         reasons.append(f"Singular dbt test modified: {display_rel}")
                     elif _NEUTRALIZED_TEST_RE.search(wt_text):

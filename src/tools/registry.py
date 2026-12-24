@@ -5,7 +5,6 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterator
-from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -349,14 +348,61 @@ class ToolRegistry:
         requested_end = int(args.get("end_line") or (start_line + MAX_READ_LINES - 1))
         end_line = min(max(requested_end, start_line), start_line + MAX_READ_LINES - 1)
 
-        with target.open("r", encoding="utf-8", errors="replace") as handle:
-            prefix_count = sum(1 for _ in islice(handle, start_line - 1))
-            slice_lines = [
-                line.rstrip("\r\n")
-                for line in islice(handle, end_line - start_line + 1)
-            ]
-            remaining_count = sum(1 for _ in handle)
-        total = prefix_count + len(slice_lines) + remaining_count
+        slice_lines: list[str] = []
+        slice_bytes = 0
+        total = 0
+        with target.open("rb") as handle:
+            while True:
+                line_no = total + 1
+                if start_line <= line_no <= end_line and slice_bytes < MAX_READ_OUTPUT_BYTES:
+                    remaining_budget = MAX_READ_OUTPUT_BYTES - slice_bytes
+                    raw_line = handle.readline(remaining_budget + 1)
+                    if not raw_line:
+                        break
+                    total += 1
+                    truncated_line = False
+                    if not raw_line.endswith(b"\n") and len(raw_line) > remaining_budget:
+                        truncated_line = True
+                        while True:
+                            chunk = handle.readline(65536)
+                            if not chunk or chunk.endswith(b"\n"):
+                                break
+                    text_line = raw_line[:remaining_budget].rstrip(b"\r\n").decode(
+                        "utf-8", errors="replace"
+                    )
+                    if truncated_line:
+                        text_line += " ... (line truncated)"
+                    slice_lines.append(text_line)
+                    slice_bytes += len(text_line.encode("utf-8")) + 1
+                elif line_no < start_line:
+                    saw_any = False
+                    while True:
+                        chunk = handle.readline(65536)
+                        if not chunk:
+                            break
+                        saw_any = True
+                        if chunk.endswith(b"\n"):
+                            break
+                    if not saw_any:
+                        break
+                    total += 1
+                else:
+                    raw_chunk = handle.read(65536)
+                    if not raw_chunk:
+                        break
+                    # Count lines across the remainder in bounded chunks.
+                    buf = raw_chunk
+                    last_byte = buf[-1]
+                    total += buf.count(b"\n")
+                    while True:
+                        raw_chunk = handle.read(65536)
+                        if not raw_chunk:
+                            break
+                        total += raw_chunk.count(b"\n")
+                        last_byte = raw_chunk[-1]
+                    if last_byte != ord("\n"):
+                        total += 1
+                    break
         formatted = [
             f"{idx}: {line}"
             for idx, line in enumerate(slice_lines, start=start_line)

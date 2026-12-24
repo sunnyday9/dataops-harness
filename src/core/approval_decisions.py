@@ -133,8 +133,6 @@ def _pending_completed_outcome(
                 promotion = None
         return DecisionOutcome(status=state.status, promotion=promotion)
 
-    if state.status != "RUNNING":
-        return None
     if pending.rejection_count_before is not None:
         if state.rejection_count <= pending.rejection_count_before:
             return None

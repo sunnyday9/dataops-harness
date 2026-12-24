@@ -184,6 +184,9 @@ class DuckDBAdapter(StorageAdapter):
     def _open_readonly_connection(self) -> duckdb.DuckDBPyConnection:
         con = duckdb.connect(":memory:")
         try:
+            if not self.allow_extension_install:
+                con.execute("SET autoinstall_known_extensions = false;")
+                con.execute("SET autoload_known_extensions = false;")
             try:
                 con.execute("LOAD delta;")
             except duckdb.Error as exc:

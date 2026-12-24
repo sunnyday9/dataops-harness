@@ -173,6 +173,33 @@ def lock_file_path(scope: str, target: str | Path) -> Path:
     return lock_dir / f"{scope}-{digest}.lock"
 
 
+def open_lock_file(lock_path: Path) -> int:
+    """Open a regular, non-symlink lock file with 0o600 permissions."""
+    if lock_path.is_symlink():
+        raise PermissionError(f"Lock file must not be a symbolic link: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Lock file must not be a symbolic link: {lock_path}") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PermissionError(f"Lock file is not a regular file: {lock_path}")
+        if os.name == "posix":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
 def exclusive_file_lock(
     scope: str,
@@ -187,27 +214,9 @@ def exclusive_file_lock(
 
     resolved_target = Path(target).resolve()
     lock_path = lock_file_path(scope, resolved_target)
-    if lock_path.is_symlink():
-        raise PermissionError(f"Lock file must not be a symbolic link: {lock_path}")
-
-    flags = os.O_CREAT | os.O_RDWR
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    flags |= getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(str(lock_path), flags, 0o600)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise PermissionError(f"Lock file must not be a symbolic link: {lock_path}") from exc
-        raise
+    fd = open_lock_file(lock_path)
     deadline = time.monotonic() + timeout_seconds
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise PermissionError(f"Lock file is not a regular file: {lock_path}")
-        if os.name == "posix":
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -375,4 +384,5 @@ __all__ = [
     "FileApprovalStore",
     "exclusive_file_lock",
     "lock_file_path",
+    "open_lock_file",
 ]

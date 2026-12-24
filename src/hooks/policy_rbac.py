@@ -132,6 +132,10 @@ _DISALLOWED_AGG_MODE_FUNCS = frozenset(
         "argmax",
         "topk",
         "topkweighted",
+        "grouparraysorted",
+        "grouparraysortedornull",
+        "singlevalueornull",
+        "anyrespectnulls",
     }
 )
 _NORMALIZED_DISALLOWED_AGG_MODE_FUNCS = frozenset(

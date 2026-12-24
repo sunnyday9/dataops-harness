@@ -50,6 +50,14 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 15.0
 DEFAULT_MAX_CONCURRENT_REQUESTS = 32
 DEFAULT_MAX_CACHED_SERVICES = 128
 _MAX_CHUNK_LINE_BYTES = 4096
+_OVERLOADED_BODY = b'{"error": "server overloaded"}\n'
+_OVERLOADED_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: application/json\r\n"
+    + f"Content-Length: {len(_OVERLOADED_BODY)}\r\n".encode("ascii")
+    + b"Connection: close\r\n\r\n"
+    + _OVERLOADED_BODY
+)
 
 
 @dataclass(frozen=True)
@@ -334,18 +342,20 @@ class ApprovalRequestHandler(BaseHTTPRequestHandler):
         max_bytes = int(
             getattr(self.server, "max_request_body_bytes", MAX_REQUEST_BODY_BYTES)
         )
-        transfer_encoding = self.headers.get("Transfer-Encoding")
-        if transfer_encoding is not None:
-            if self.headers.get("Content-Length") is not None:
+        te_values = self.headers.get_all("Transfer-Encoding") or []
+        cl_values = self.headers.get_all("Content-Length") or []
+        if te_values:
+            if cl_values:
                 raise _RequestBodyError(
                     HTTPStatus.BAD_REQUEST,
                     "conflicting Content-Length and Transfer-Encoding",
                 )
-            encodings = [
-                part.strip().lower()
-                for part in transfer_encoding.split(",")
-                if part.strip()
-            ]
+            if len(te_values) != 1:
+                raise _RequestBodyError(
+                    HTTPStatus.BAD_REQUEST,
+                    "unsupported Transfer-Encoding",
+                )
+            encodings = [part.strip().lower() for part in te_values[0].split(",")]
             if encodings != ["chunked"]:
                 raise _RequestBodyError(
                     HTTPStatus.BAD_REQUEST,
@@ -353,15 +363,17 @@ class ApprovalRequestHandler(BaseHTTPRequestHandler):
                 )
             return self._read_chunked_body(max_bytes)
 
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None:
+        if not cl_values:
             return b""
-        try:
-            length = int(raw_length)
-        except ValueError as exc:
-            raise _RequestBodyError(HTTPStatus.BAD_REQUEST, "invalid Content-Length") from exc
-        if length < 0:
+        if len(cl_values) != 1:
+            raise _RequestBodyError(
+                HTTPStatus.BAD_REQUEST,
+                "conflicting Content-Length headers",
+            )
+        raw_length = cl_values[0]
+        if not (raw_length.isascii() and raw_length.isdigit()):
             raise _RequestBodyError(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
+        length = int(raw_length)
         if length > max_bytes:
             raise _RequestBodyError(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -380,7 +392,7 @@ class ApprovalRequestHandler(BaseHTTPRequestHandler):
                 or not line.endswith(b"\r\n")
             ):
                 raise _RequestBodyError(HTTPStatus.BAD_REQUEST, "malformed chunked body")
-            size_token = line[:-2].split(b";", 1)[0].strip()
+            size_token = line[:-2].split(b";", 1)[0]
             if not size_token or any(
                 byte not in b"0123456789abcdefABCDEF" for byte in size_token
             ):
@@ -505,7 +517,14 @@ class ApprovalHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, ApprovalRequestHandler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        self._request_slots.acquire()
+        if not self._request_slots.acquire(blocking=False):
+            try:
+                request.sendall(_OVERLOADED_RESPONSE)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
         try:
             super().process_request(request, client_address)
         except BaseException:

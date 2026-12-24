@@ -52,7 +52,7 @@ from src.adapters.clickhouse_adapter import ClickHouseShadowBackend
 from src.adapters.duckdb_adapter import DuckDBAdapter, compare_duckdb_relations
 from src.adapters.postgres_adapter import PostgresShadowBackend
 from src.adapters.spark_adapter import SparkJobRunner
-from src.core.approval_store import lock_file_path
+from src.core.approval_store import lock_file_path, open_lock_file
 from src.core.project import (
     ResolvedProject,
     _discover_profile_hints,
@@ -231,7 +231,7 @@ def duckdb_snapshot_lock(
             existing[1] -= 1
         return
 
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = open_lock_file(lock_path)
     acquired = False
     try:
         _acquire_flock(fd, db_path, exclusive=exclusive, timeout_seconds=timeout_seconds)
