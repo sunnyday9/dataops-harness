@@ -145,33 +145,43 @@ class PiiRedactorHook(PostToolUseHook):
             if str(col_name).lower() in self._pii_columns
         }
 
-        if isinstance(payload.get("sql"), str):
-            redacted_sql = self.redact_text(state, payload["sql"])
-            if redacted_sql != payload["sql"]:
-                payload["sql"] = redacted_sql
-                changed = True
-
         new_rows: list[Any] = []
         for row in rows:
             if not isinstance(row, list):
-                new_rows.append(row)
+                redacted_row, row_changed = self._redact_json_value(state, row)
+                if row_changed:
+                    changed = True
+                new_rows.append(redacted_row)
                 continue
-            updated_row = list(row)
+            updated_row: list[Any] = []
             for col_idx, cell in enumerate(row):
-                if cell is None:
-                    continue
                 redacted_val, val_changed = self._redact_json_value(
                     state, cell, forced_category=col_categories.get(col_idx)
                 )
                 if val_changed:
-                    updated_row[col_idx] = redacted_val
                     changed = True
+                updated_row.append(redacted_val)
             new_rows.append(updated_row)
+
+        redacted_payload: dict[Any, Any] = {}
+        for key, value in payload.items():
+            new_key: Any = key
+            if isinstance(key, str):
+                redacted_key = self.redact_text(state, key)
+                if redacted_key != key:
+                    new_key = redacted_key
+                    changed = True
+            if key == "rows":
+                new_value = new_rows
+            else:
+                new_value, value_changed = self._redact_json_value(state, value)
+                if value_changed:
+                    changed = True
+            redacted_payload[new_key] = new_value
 
         if not changed:
             return raw_output
-        payload["rows"] = new_rows
-        return json.dumps(payload, indent=2, ensure_ascii=False)
+        return json.dumps(redacted_payload, indent=2, ensure_ascii=False)
 
     def _redact_json_value(
         self,
@@ -183,6 +193,14 @@ class PiiRedactorHook(PostToolUseHook):
         """Recursively redact nested SQL cells (lists, dicts/structs, and string leaves)."""
         if value is None:
             return value, False
+        if isinstance(value, str):
+            if forced_category is not None:
+                text = value
+                if text.strip() and not _ALREADY_REDACTED_EXACT_RE.match(text.strip()):
+                    return self.pseudonymize(state, forced_category, text), True
+                return value, False
+            redacted = self.redact_text(state, value)
+            return redacted, redacted != value
         if isinstance(value, list):
             changed = False
             out_list: list[Any] = []
@@ -198,26 +216,27 @@ class PiiRedactorHook(PostToolUseHook):
             changed = False
             out_dict: dict[Any, Any] = {}
             for k, v in value.items():
-                key_cat = (
-                    _classify_column_category(str(k))
-                    if str(k).lower() in self._pii_columns
-                    else forced_category
-                )
+                key_cat = forced_category
+                new_key: Any = k
+                if isinstance(k, str):
+                    if k.lower() in self._pii_columns:
+                        key_cat = _classify_column_category(k)
+                    redacted_key = self.redact_text(state, k)
+                    if redacted_key != k:
+                        new_key = redacted_key
+                        changed = True
                 new_v, v_changed = self._redact_json_value(
                     state, v, forced_category=key_cat
                 )
                 if v_changed:
                     changed = True
-                out_dict[k] = new_v
+                out_dict[new_key] = new_v
             return out_dict, changed
         if forced_category is not None:
             text = str(value)
             if text.strip() and not _ALREADY_REDACTED_EXACT_RE.match(text.strip()):
                 return self.pseudonymize(state, forced_category, text), True
             return value, False
-        if isinstance(value, str):
-            redacted = self.redact_text(state, value)
-            return redacted, redacted != value
         return value, False
 
     def on_post_tool_use(

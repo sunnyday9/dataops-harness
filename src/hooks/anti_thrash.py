@@ -141,14 +141,14 @@ class AntiThrashHook(PostToolUseHook):
             tracker.last_error_output = normalized_err
             tracker.identical_error_streak = 1
 
-        if tracker.consecutive_errors >= self.policy.error_stagnation_threshold:
-            return (
-                f"Error stagnation: {tracker.consecutive_errors} consecutive tool errors "
-                f"(>= threshold {self.policy.error_stagnation_threshold})"
-            )
         if tracker.identical_error_streak >= self.policy.error_stagnation_threshold:
             return (
                 f"Identical error repeated {tracker.identical_error_streak}x "
+                f"(>= threshold {self.policy.error_stagnation_threshold})"
+            )
+        if tracker.consecutive_errors >= self.policy.error_stagnation_threshold:
+            return (
+                f"Error stagnation: {tracker.consecutive_errors} consecutive tool errors "
                 f"(>= threshold {self.policy.error_stagnation_threshold})"
             )
         return None

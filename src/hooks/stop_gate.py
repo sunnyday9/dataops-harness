@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -8,6 +10,25 @@ from src.core.context import RunState
 from src.core.rca import ApprovalPacket, parse_rca_report
 from src.core.worktree import RunWorktreeManager
 from src.hooks.base import StopDecision, StopHook
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 class StopGateHook(StopHook):
@@ -81,6 +102,14 @@ class StopGateHook(StopHook):
             )
 
         unified_diff = RunWorktreeManager.unified_diff(worktree)
+        if not unified_diff.strip():
+            return StopDecision(
+                allow_stop=False,
+                feedback_message=(
+                    "Stop rejected: Fix Mode requires a non-empty unified diff in the "
+                    "isolated worktree. Apply a verified fix before finishing."
+                ),
+            )
         packet = ApprovalPacket(
             run_id=state.run_id,
             incident_id=state.incident.incident_id,
@@ -90,8 +119,7 @@ class StopGateHook(StopHook):
         )
         runs_root = self.runs_dir or self.verifier.runs_dir
         packet_path = runs_root / state.run_id / "approval_packet.json"
-        packet_path.parent.mkdir(parents=True, exist_ok=True)
-        packet_path.write_text(packet.model_dump_json(indent=2), encoding="utf-8")
+        _atomic_write_text(packet_path, packet.model_dump_json(indent=2))
 
         state.metadata["approval_packet"] = packet.model_dump(mode="json")
         state.metadata["approval_packet_path"] = str(packet_path)

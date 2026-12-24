@@ -76,6 +76,7 @@ DEFAULT_FEISHU_POLL_INTERVAL_SECONDS = 0.25
 DEFAULT_FEISHU_SIGNATURE_MAX_AGE_SECONDS = 300.0
 DEFAULT_FEISHU_SIGNATURE_REPLAY_TTL_SECONDS = 600.0
 DEFAULT_FEISHU_SIGNATURE_REPLAY_MAX_ENTRIES = 4096
+DEFAULT_FEISHU_API_RESPONSE_MAX_BYTES = 4 * 1024 * 1024
 NOTIFICATION_FILENAME = "feishu_notification.json"
 CALLBACK_AUDIT_FILENAME = "feishu_callbacks.jsonl"
 
@@ -794,6 +795,40 @@ class FeishuCardSender(Protocol):
     ) -> str: ...
 
 
+class _RejectRedirectsHandler(urllib.request.HTTPRedirectHandler):
+    """Reject every redirect so authorization headers never cross origins."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request:
+        del newurl
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Feishu API redirects are disabled (HTTP {code})",
+            headers,
+            fp,
+        )
+
+
+def _read_bounded_body(stream: Any, max_bytes: int) -> bytes:
+    raw = stream.read(max_bytes + 1)
+    if raw is None:
+        return b""
+    if len(raw) > max_bytes:
+        raise FeishuApiError(
+            f"Feishu API response exceeded maximum size of {max_bytes} bytes",
+            code="response_too_large",
+        )
+    return bytes(raw)
+
+
 class FeishuOpenApiClient:
     """Minimal Feishu OpenAPI client for tenant auth and card messages."""
 
@@ -802,12 +837,17 @@ class FeishuOpenApiClient:
         config: FeishuConfig,
         *,
         timeout_seconds: float = 10.0,
+        max_response_bytes: int = DEFAULT_FEISHU_API_RESPONSE_MAX_BYTES,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive.")
+        if max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive.")
         self.config = config
         self._base_url = config.api_base_url.rstrip("/")
         self._timeout = float(timeout_seconds)
+        self._max_response_bytes = int(max_response_bytes)
+        self._opener = urllib.request.build_opener(_RejectRedirectsHandler())
         self._token_lock = threading.Lock()
         self._tenant_token_value: str | None = None
         self._tenant_token_expires_at = 0.0
@@ -840,12 +880,25 @@ class FeishuOpenApiClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+            with self._opener.open(request, timeout=self._timeout) as response:
                 status = int(response.status)
-                raw = response.read()
+                if 300 <= status < 400:
+                    raise FeishuApiError(
+                        f"Feishu API redirects are disabled (HTTP {status})",
+                        code="redirect_blocked",
+                    )
+                raw = _read_bounded_body(response, self._max_response_bytes)
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
-            raw = exc.read()
+            try:
+                if 300 <= status < 400:
+                    raise FeishuApiError(
+                        f"Feishu API redirects are disabled (HTTP {status})",
+                        code="redirect_blocked",
+                    ) from exc
+                raw = _read_bounded_body(exc, self._max_response_bytes)
+            finally:
+                exc.close()
         except (
             urllib.error.URLError,
             OSError,
@@ -1966,6 +2019,7 @@ __all__ = [
     "CALLBACK_AUDIT_FILENAME",
     "DEFAULT_FEISHU_ACTION_TTL_SECONDS",
     "DEFAULT_FEISHU_API_BASE_URL",
+    "DEFAULT_FEISHU_API_RESPONSE_MAX_BYTES",
     "DEFAULT_FEISHU_POLL_INTERVAL_SECONDS",
     "FEISHU_ACTION_TTL_ENV",
     "FEISHU_API_BASE_URL_ENV",
