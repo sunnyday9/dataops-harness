@@ -8,7 +8,6 @@ import math
 import os
 import re
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -19,6 +18,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
+from src.core.approval_store import lock_file_path
 from src.core.context import CheckpointStore, RunState
 from src.core.project import _validate_git_ref_fragment
 from src.core.rca import ApprovalPacket
@@ -396,10 +396,7 @@ def _resolve_git_common_dir(repo_root: Path) -> Path:
 
 
 def _lock_file_path(prefix: str, target: Path) -> Path:
-    digest = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:24]
-    lock_dir = Path(tempfile.gettempdir()) / "dataops-harness-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    return (lock_dir / f"{prefix}-{digest}.lock").resolve()
+    return lock_file_path(prefix, target)
 
 
 def _promotion_lock_path(common_git_dir: Path) -> Path:

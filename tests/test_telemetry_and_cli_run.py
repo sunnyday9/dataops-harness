@@ -374,7 +374,7 @@ def test_trace_id_continuity_across_crash_resume_reject_and_promote(tmp_path: Pa
     verifier = ShadowOverlayVerifier(repo, runs_dir)
 
     def _crash_on_second_call(_req: TurnRequest) -> TurnResponse:
-        raise RuntimeError("Simulated LLM outage")
+        raise KeyboardInterrupt("Simulated LLM outage")
 
     crash_loop = HarnessLoop(
         model_adapter=FakeReplayModelAdapter(_crash_on_second_call),
@@ -382,7 +382,7 @@ def test_trace_id_continuity_across_crash_resume_reject_and_promote(tmp_path: Pa
         hooks=HookPipeline(stop_hooks=[StopGateHook(verifier=verifier, worktree_dir=wt, runs_dir=runs_dir)]),
         runs_dir=runs_dir,
     )
-    with pytest.raises(RuntimeError, match="Simulated LLM outage"):
+    with pytest.raises(KeyboardInterrupt, match="Simulated LLM outage"):
         crash_loop.run(
             IncidentInput(incident_id="INC-CONT", title="Double sales", summary="2x total"),
             UserContext(role="de", resolution_mode="fix"),

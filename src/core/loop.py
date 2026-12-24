@@ -478,6 +478,14 @@ class HarnessLoop:
                                         state.metadata.get("abort_reason") or state.status
                                     ),
                                 )
+            except Exception as exc:
+                from src.adapters.github_pr import redact_url_credentials
+
+                safe_error = redact_url_credentials(f"{type(exc).__name__}: {exc}")[:500]
+                state.status = "FAILED_ERROR"
+                state.metadata["last_error"] = safe_error
+                store.append("run_failed", state, detail={"error": safe_error})
+                raise
             finally:
                 run_span.update_attributes(
                     {

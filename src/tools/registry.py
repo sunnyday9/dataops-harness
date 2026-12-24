@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -58,7 +60,14 @@ BLOCKED_GIT_FLAGS = (
     "--info-path",
 )
 MAX_READ_LINES = 200
+MAX_READ_OUTPUT_BYTES = 256 * 1024
 MAX_GREP_MATCHES = 200
+MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
+MAX_GREP_PATTERN_LENGTH = 512
+MAX_GREP_OUTPUT_BYTES = 256 * 1024
+MAX_GIT_OUTPUT_BYTES = 256 * 1024
+MAX_PATCH_BYTES = 1024 * 1024
+GIT_SUBPROCESS_TIMEOUT_SECONDS = 30.0
 SKIP_GREP_DIRS = frozenset(
     {
         ".git",
@@ -76,6 +85,88 @@ SKIP_GREP_DIRS = frozenset(
         ".venv",
     }
 )
+
+
+def _cap_output_bytes(
+    text: str,
+    max_bytes: int,
+    *,
+    marker: str = "\n... (output truncated)",
+) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    marker_bytes = marker.encode("utf-8")
+    if len(marker_bytes) >= max_bytes:
+        return marker_bytes[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - len(marker_bytes)
+    prefix = raw[:budget].decode("utf-8", errors="ignore")
+    return prefix + marker
+
+
+def _has_catastrophic_quantifier(pattern: str) -> bool:
+    group_stack: list[bool] = []
+    index = 0
+    length = len(pattern)
+    while index < length:
+        ch = pattern[index]
+        if ch == chr(92):
+            index += 2
+            continue
+        if ch == "[":
+            index += 1
+            if index < length and pattern[index] == "^":
+                index += 1
+            if index < length and pattern[index] == "]":
+                index += 1
+            while index < length:
+                if pattern[index] == chr(92):
+                    index += 2
+                    continue
+                if pattern[index] == "]":
+                    index += 1
+                    break
+                index += 1
+            continue
+        if ch == "(":
+            group_stack.append(False)
+            index += 1
+            continue
+        if ch in "*+":
+            if group_stack:
+                group_stack[-1] = True
+            index += 1
+            continue
+        if ch == "{":
+            end = pattern.find("}", index + 1)
+            if end != -1 and re.fullmatch(r"\{\d+(?:,\d*)?\}", pattern[index : end + 1]):
+                if group_stack:
+                    group_stack[-1] = True
+                index = end + 1
+                continue
+            index += 1
+            continue
+        if ch == ")":
+            inner_has_quantifier = group_stack.pop() if group_stack else False
+            next_index = index + 1
+            group_is_quantified = False
+            if next_index < length and pattern[next_index] in "*+":
+                group_is_quantified = True
+            elif next_index < length and pattern[next_index] == "{":
+                end = pattern.find("}", next_index + 1)
+                if end != -1 and re.fullmatch(
+                    r"\{\d+(?:,\d*)?\}",
+                    pattern[next_index : end + 1],
+                ):
+                    group_is_quantified = True
+            if group_is_quantified and inner_has_quantifier:
+                return True
+            if inner_has_quantifier and group_stack:
+                group_stack[-1] = True
+            index += 1
+            continue
+        index += 1
+    return False
 
 
 def _normalize_unified_diff_headers(patch_text: str) -> str:
@@ -258,9 +349,14 @@ class ToolRegistry:
         requested_end = int(args.get("end_line") or (start_line + MAX_READ_LINES - 1))
         end_line = min(max(requested_end, start_line), start_line + MAX_READ_LINES - 1)
 
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-        total = len(lines)
-        slice_lines = lines[start_line - 1 : end_line]
+        with target.open("r", encoding="utf-8", errors="replace") as handle:
+            prefix_count = sum(1 for _ in islice(handle, start_line - 1))
+            slice_lines = [
+                line.rstrip("\r\n")
+                for line in islice(handle, end_line - start_line + 1)
+            ]
+            remaining_count = sum(1 for _ in handle)
+        total = prefix_count + len(slice_lines) + remaining_count
         formatted = [
             f"{idx}: {line}"
             for idx, line in enumerate(slice_lines, start=start_line)
@@ -269,7 +365,7 @@ class ToolRegistry:
         return ToolResult(
             tool_call_id="",
             name="read_file",
-            output="\n".join([header, *formatted]),
+            output=_cap_output_bytes("\n".join([header, *formatted]), MAX_READ_OUTPUT_BYTES),
         )
 
     def _tool_grep_search(self, args: dict[str, Any]) -> ToolResult:
@@ -282,11 +378,34 @@ class ToolRegistry:
                 output="Pattern must not be empty.",
                 is_error=True,
             )
+        if len(pattern) > MAX_GREP_PATTERN_LENGTH:
+            return ToolResult(
+                tool_call_id="",
+                name="grep_search",
+                output=(
+                    f"Pattern is too long ({len(pattern)} chars); "
+                    f"maximum is {MAX_GREP_PATTERN_LENGTH}."
+                ),
+                is_error=True,
+            )
+        if _has_catastrophic_quantifier(pattern):
+            return ToolResult(
+                tool_call_id="",
+                name="grep_search",
+                output="Pattern contains nested quantifiers that risk catastrophic backtracking.",
+                is_error=True,
+            )
         regex = re.compile(pattern)
         root = self._resolve_jailed_path(raw_root, allow_skills=False)
-        files = [root] if root.is_file() else sorted(root.rglob("*"))
+        if root.is_file():
+            files = [root]
+        elif root.is_dir():
+            files = self._iter_pruned_grep_files(root)
+        else:
+            files = iter(())
 
         matches: list[str] = []
+        output_bytes = 0
         for file_path in files:
             if file_path.is_symlink() or not file_path.is_file():
                 continue
@@ -300,25 +419,58 @@ class ToolRegistry:
             if any(part in SKIP_GREP_DIRS for part in rel.parts):
                 continue
             try:
+                if file_path.stat().st_size > MAX_GREP_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            try:
                 text = file_path.read_text(encoding="utf-8")
             except (UnicodeDecodeError, OSError):
                 continue
             for line_no, line in enumerate(text.splitlines(), start=1):
                 if regex.search(line):
-                    matches.append(f"{rel.as_posix()}:{line_no}: {line}")
+                    entry = f"{rel.as_posix()}:{line_no}: {line}"
+                    matches.append(entry)
+                    output_bytes += len(entry.encode("utf-8")) + 1
                     if len(matches) >= MAX_GREP_MATCHES:
                         matches.append("... (truncated at 200 matches)")
                         return ToolResult(
                             tool_call_id="",
                             name="grep_search",
-                            output="\n".join(matches),
+                            output=_cap_output_bytes(
+                                "\n".join(matches), MAX_GREP_OUTPUT_BYTES
+                            ),
+                        )
+                    if output_bytes > MAX_GREP_OUTPUT_BYTES:
+                        return ToolResult(
+                            tool_call_id="",
+                            name="grep_search",
+                            output=_cap_output_bytes(
+                                "\n".join(matches), MAX_GREP_OUTPUT_BYTES
+                            ),
                         )
 
         return ToolResult(
             tool_call_id="",
             name="grep_search",
-            output="\n".join(matches) if matches else "No matches found.",
+            output=(
+                _cap_output_bytes("\n".join(matches), MAX_GREP_OUTPUT_BYTES)
+                if matches
+                else "No matches found."
+            ),
         )
+
+    @staticmethod
+    def _iter_pruned_grep_files(root: Path) -> Iterator[Path]:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if name not in SKIP_GREP_DIRS and not (current / name).is_symlink()
+            )
+            for name in sorted(filenames):
+                yield current / name
 
     def _tool_query_lineage(self, args: dict[str, Any]) -> ToolResult:
         if self.lineage_adapter is None:
@@ -535,12 +687,15 @@ class ToolRegistry:
             text=True,
             capture_output=True,
             check=False,
+            timeout=GIT_SUBPROCESS_TIMEOUT_SECONDS,
         )
         output = proc.stdout if proc.returncode == 0 else (proc.stderr or proc.stdout)
         return ToolResult(
             tool_call_id="",
             name="git_inspect",
-            output=output.strip() or "(empty git output)",
+            output=_cap_output_bytes(
+                output.strip() or "(empty git output)", MAX_GIT_OUTPUT_BYTES
+            ),
             is_error=proc.returncode != 0,
         )
 
@@ -577,6 +732,13 @@ class ToolRegistry:
                 output="Patch text must not be empty.",
                 is_error=True,
             )
+        if len(patch_text.encode("utf-8")) > MAX_PATCH_BYTES:
+            return ToolResult(
+                tool_call_id="",
+                name="apply_patch",
+                output=f"Patch exceeds maximum size of {MAX_PATCH_BYTES} bytes.",
+                is_error=True,
+            )
         targets, normalized_patch = extract_raw_patch_targets_safe_order(self, patch_text)
 
         patch_bytes = normalized_patch.encode("utf-8")
@@ -586,6 +748,7 @@ class ToolRegistry:
             input=patch_bytes,
             capture_output=True,
             check=False,
+            timeout=GIT_SUBPROCESS_TIMEOUT_SECONDS,
         )
         if check_proc.returncode != 0:
             check_err = check_proc.stderr.decode("utf-8", errors="replace").strip()
@@ -602,6 +765,7 @@ class ToolRegistry:
             input=patch_bytes,
             capture_output=True,
             check=False,
+            timeout=GIT_SUBPROCESS_TIMEOUT_SECONDS,
         )
         if apply_proc.returncode != 0:
             apply_err = apply_proc.stderr.decode("utf-8", errors="replace").strip()

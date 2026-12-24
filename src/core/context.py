@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+from src.core.approval_store import exclusive_file_lock
 
 PrincipalRole = Literal["de", "da", "sre"]
 ResolutionMode = Literal["fix", "diagnosis_only"]
@@ -125,6 +128,7 @@ class CheckpointStore:
         self.run_id = run_id
         self.state_path = self.runs_dir / run_id / "state.jsonl"
         self._seq: int | None = None
+        self._stat_key: tuple[int, int] | None = None
 
     def append(
         self,
@@ -132,23 +136,45 @@ class CheckpointStore:
         state: RunState,
         detail: dict[str, Any] | None = None,
     ) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        if self._seq is None:
-            self._seq = len(self.read_events())
-        self._seq += 1
+        with exclusive_file_lock("checkpoint", self.state_path):
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            current_stat_key: tuple[int, int] | None = None
+            current_size = 0
+            try:
+                current_stat = self.state_path.stat()
+            except FileNotFoundError:
+                current_stat = None
+            if current_stat is not None:
+                current_stat_key = (current_stat.st_mtime_ns, current_stat.st_size)
+                current_size = current_stat.st_size
 
-        record = {
-            "seq": self._seq,
-            "ts": datetime.now(UTC).isoformat(),
-            "event_type": event_type,
-            "detail": detail or {},
-            "state": self._serialize_state_for_checkpoint(state),
-        }
-        line = json.dumps(record, ensure_ascii=False) + "\n"
-        with self.state_path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
-            handle.flush()
-            os.fsync(handle.fileno())
+            needs_separator = False
+            if current_size > 0:
+                with self.state_path.open("rb") as probe:
+                    probe.seek(-1, os.SEEK_END)
+                    needs_separator = probe.read(1) != b"\n"
+
+            if self._seq is None or current_stat_key != self._stat_key:
+                self._seq = len(self.read_events())
+            self._seq += 1
+
+            record = {
+                "seq": self._seq,
+                "ts": datetime.now(UTC).isoformat(),
+                "event_type": event_type,
+                "detail": detail or {},
+                "state": self._serialize_state_for_checkpoint(state),
+            }
+            line = json.dumps(record, ensure_ascii=False) + "\n"
+            with self.state_path.open("ab") as handle:
+                if needs_separator:
+                    handle.write(b"\n")
+                handle.write(line.encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            final_stat = self.state_path.stat()
+            self._stat_key = (final_stat.st_mtime_ns, final_stat.st_size)
 
     @staticmethod
     def _serialize_state_for_checkpoint(state: RunState) -> dict[str, Any]:
@@ -179,7 +205,40 @@ class CheckpointStore:
     def load_latest(self) -> RunState:
         if not self.state_path.is_file():
             raise FileNotFoundError(f"Checkpoint file not found: {self.state_path}")
-        events = self.read_events()
-        if not events:
-            raise ValueError(f"No valid checkpoint events in: {self.state_path}")
-        return RunState.model_validate(events[-1]["state"])
+        for event in self._iter_events_reverse():
+            return RunState.model_validate(event["state"])
+        raise ValueError(f"No valid checkpoint events in: {self.state_path}")
+
+    def _iter_events_reverse(self) -> Iterator[dict[str, Any]]:
+        chunk_size = 8192
+        with self.state_path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            position = handle.tell()
+            buffer = b""
+            while True:
+                if position > 0:
+                    read_size = min(chunk_size, position)
+                    position -= read_size
+                    handle.seek(position)
+                    buffer = handle.read(read_size) + buffer
+
+                lines = buffer.split(b"\n")
+                if position > 0:
+                    buffer = lines[0]
+                    candidates = lines[1:]
+                else:
+                    buffer = b""
+                    candidates = lines
+
+                for raw_line in reversed(candidates):
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        parsed = json.loads(stripped.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict) and "state" in parsed:
+                        yield parsed
+                if position <= 0:
+                    break

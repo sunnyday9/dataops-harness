@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -53,6 +52,7 @@ from src.adapters.clickhouse_adapter import ClickHouseShadowBackend
 from src.adapters.duckdb_adapter import DuckDBAdapter, compare_duckdb_relations
 from src.adapters.postgres_adapter import PostgresShadowBackend
 from src.adapters.spark_adapter import SparkJobRunner
+from src.core.approval_store import lock_file_path
 from src.core.project import (
     ResolvedProject,
     _discover_profile_hints,
@@ -169,11 +169,7 @@ def _sql_literal(value: str) -> str:
 
 
 def _snapshot_lock_path(db_path: Path) -> Path:
-    resolved = db_path.resolve()
-    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
-    lock_dir = Path(tempfile.gettempdir()) / "dataops-harness-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    return lock_dir / f"duckdb-{digest}.lock"
+    return lock_file_path("duckdb", db_path)
 
 
 _LOCK_STATE = threading.local()

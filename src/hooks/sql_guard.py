@@ -274,6 +274,26 @@ def unwrap_explain(stmt: exp.Expression, dialect: str = "duckdb") -> exp.Express
     return parse_single_statement(cleaned, dialect=dialect)
 
 
+def _split_explain_sql(sql: str) -> tuple[str, str] | None:
+    """Split raw `EXPLAIN ... <query>` text into its verbatim prefix and inner query."""
+    stripped = sql.strip()
+    keyword = re.match(r"^EXPLAIN\b", stripped, re.IGNORECASE)
+    if keyword is None:
+        return None
+    index = keyword.end()
+    while index < len(stripped) and stripped[index].isspace():
+        index += 1
+    while index < len(stripped):
+        match = _EXPLAIN_PREFIX_RE.match(stripped[index:])
+        if match is None:
+            break
+        index += match.end()
+    inner = stripped[index:].strip()
+    if not inner:
+        return None
+    return stripped[:index], inner
+
+
 def extract_referenced_tables(
     stmt: exp.Expression, dialect: str = "duckdb"
 ) -> list[tuple[str, str, str]]:
@@ -1087,6 +1107,56 @@ class SqlGuardHook(PreToolUseHook):
             return PreToolDecision(action="block", reason=reason)
         if reason := self._check_partitions(stmt, dialect=effective_dialect):
             return PreToolDecision(action="block", reason=reason)
+
+        if is_explain_statement(stmt) and is_explain_analyze(stmt):
+            try:
+                inner = unwrap_explain(stmt, dialect=effective_dialect)
+            except ValueError as exc:
+                return PreToolDecision(action="block", reason=str(exc))
+            if (
+                isinstance(inner, (exp.Select, exp.SetOperation))
+                and inner.args.get("limit") is None
+                and not _is_pure_scalar_or_aggregate(inner)
+            ):
+                max_limit = self.policies.sql_guard.max_limit
+                split = _split_explain_sql(sql)
+                if split is None:
+                    return PreToolDecision(
+                        action="block",
+                        reason=(
+                            "EXPLAIN ANALYZE query requires an explicit LIMIT "
+                            f"<= {max_limit} when it cannot be rewritten."
+                        ),
+                    )
+                prefix, _inner_sql = split
+                rewritten_inner = inner.limit(max_limit).sql(dialect=effective_dialect)
+                rewritten_sql = f"{prefix}{rewritten_inner}"
+                try:
+                    rewritten_stmt = parse_single_statement(
+                        rewritten_sql, dialect=effective_dialect
+                    )
+                except ValueError as exc:
+                    return PreToolDecision(action="block", reason=str(exc))
+                if reason := self._validate_statement(
+                    rewritten_stmt, dialect=effective_dialect
+                ):
+                    return PreToolDecision(action="block", reason=reason)
+                if reason := self._check_limits(
+                    rewritten_stmt, dialect=effective_dialect
+                ):
+                    return PreToolDecision(action="block", reason=reason)
+                if reason := self._check_partitions(
+                    rewritten_stmt, dialect=effective_dialect
+                ):
+                    return PreToolDecision(action="block", reason=reason)
+                modified_args = dict(tool_call.arguments)
+                modified_args["sql"] = rewritten_sql
+                return PreToolDecision(
+                    action="modify",
+                    reason=f"Added default LIMIT {max_limit} to EXPLAIN ANALYZE row query.",
+                    modified_arguments=modified_args,
+                )
+            return PreToolDecision(action="allow")
 
         if (
             isinstance(stmt, (exp.Select, exp.SetOperation))
