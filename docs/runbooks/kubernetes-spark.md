@@ -219,7 +219,7 @@ two ServiceAccounts, and only namespace-scoped `Role`/`RoleBinding` resources:
 
 | ServiceAccount | Role verbs |
 | --- | --- |
-| `dataops-harness-spark-controller` | `batch/jobs`: `create`, `get`, `delete`; core `pods`: `get`, `list`, `delete`; core `pods/log`: `get`; core `configmaps`: `create`, `get`, `delete`; `roles` and `rolebindings`: `create`, `get`, `delete` |
+| `dataops-harness-spark-controller` | `batch/jobs`: `create`, `get`, `patch`, `delete`; core `pods`: `get`, `list`, `delete`; core `pods/log`: `get`; core `configmaps`: `create`, `get`, `update`, `delete`; `roles` and `rolebindings`: `create`, `get`, `delete` |
 | `dataops-harness-spark-runner` | no static Role; the controller creates a per-Job `Role` and `RoleBinding` granting core `configmaps`: `get`, `update` with `resourceNames: ["<job_name>-metrics"]` only |
 
 The controller ServiceAccount sets `automountServiceAccountToken: false`; local operators mint a

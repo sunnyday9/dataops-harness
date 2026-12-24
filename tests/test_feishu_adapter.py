@@ -2489,6 +2489,22 @@ def test_p1_1_stale_timestamp_and_replayed_nonce_are_rejected(
         )
     assert stale_exc.value.code == "invalid_signature_timestamp"
 
+    unicode_body, unicode_headers = build_signed_feishu_request(
+        verify_payload,
+        ENCRYPT_KEY,
+        timestamp="١٢٣",
+        nonce="nonce-direct-unicode",
+    )
+    with pytest.raises(FeishuProtocolError) as unicode_exc:
+        verify_feishu_request_signature(
+            unicode_headers,
+            unicode_body,
+            ENCRYPT_KEY,
+            now=123.0,
+            replay_cache=feishu_module._FeishuSignatureReplayCache(),
+        )
+    assert unicode_exc.value.code == "invalid_signature_timestamp"
+
     workspace, runs_dir, _ = _create_paused_run(tmp_path)
     app = _make_feishu_daemon_app(
         workspace,

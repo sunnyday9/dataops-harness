@@ -144,6 +144,8 @@ class FakeKubernetesApi:
             raise AssertionError("pods/exec must not be used")
         if rest[0] == "create":
             return self._create(rest, input_text or "")
+        if rest[0] == "patch":
+            return self._patch(rest)
         if rest[0] == "get":
             return self._get(rest)
         if rest[0] == "delete":
@@ -166,6 +168,33 @@ class FakeKubernetesApi:
         if rest[0] == "logs":
             return self._logs(rest)
         return KubectlResult(1, "", f"unsupported fake kubectl command: {argv}")
+
+    def _patch(self, rest: list[str]) -> KubectlResult:
+        if len(rest) < 3 or rest[1] != "job":
+            return KubectlResult(1, "", f"unsupported fake patch target: {rest}")
+        name = rest[2]
+        job = self.jobs.get(name)
+        if job is None:
+            return KubectlResult(1, "", f'jobs.batch "{name}" not found')
+        patch_type = self._flag_value(rest, "--type")
+        if patch_type is None:
+            for item in rest:
+                if item.startswith("--type="):
+                    patch_type = item.split("=", 1)[1]
+                    break
+        raw_patch = self._flag_value(rest, "-p")
+        if patch_type != "json" or raw_patch is None:
+            return KubectlResult(1, "", f"unsupported fake patch args: {rest}")
+        ops = json.loads(raw_patch)
+        for op in ops:
+            if op["op"] == "test" and op["path"] == "/metadata/uid":
+                if job["metadata"]["uid"] != op["value"]:
+                    return KubectlResult(1, "", "Error from server (Invalid): test op failed")
+            elif op["op"] == "replace" and op["path"] == "/spec/suspend":
+                job.setdefault("spec", {})["suspend"] = op["value"]
+            else:
+                return KubectlResult(1, "", f"unsupported fake patch op: {op}")
+        return KubectlResult(0, json.dumps(job), "")
 
     def _create(self, rest: list[str], input_text: str) -> KubectlResult:
         del rest
@@ -2212,6 +2241,62 @@ def test_submit_scopes_metrics_access_per_job_and_teardown_removes_it() -> None:
     assert api.configmaps == {}
     assert api.roles == {}
     assert api.rolebindings == {}
+
+
+def test_submit_creates_suspended_job_builds_scope_before_unsuspend_and_cleans_on_failure() -> None:
+    api = FakeKubernetesApi()
+    backend = _backend(api)
+    request = _request("run-suspend-order")
+
+    backend.submit(request)
+
+    assert api.created_manifests[0]["spec"]["suspend"] is True
+    assert api.jobs[request.job_name]["spec"]["suspend"] is False
+    patch_idx = next(idx for idx, call in enumerate(api.calls) if call[2:4] == ["patch", "job"])
+    create_indices = [
+        idx
+        for idx, call in enumerate(api.calls)
+        if call[2:4] == ["create", "-f"]
+    ]
+    assert len(create_indices) == 4  # Job + Role + RoleBinding + ConfigMap
+    assert max(create_indices) < patch_idx
+
+    # If creating the Role fails after Job creation, the orphan suspended Job is torn down once.
+    failing_api = FakeKubernetesApi()
+    orig_run = failing_api.run
+    submit_scope_calls = 0
+
+    def fail_role_create(args: Sequence[str], *, input_text: str | None = None, timeout_seconds: float = 20.0):
+        nonlocal submit_scope_calls
+        argv = [str(item) for item in args]
+        if argv[2:4] == ["create", "-f"] and input_text and '"kind": "Role"' in input_text:
+            submit_scope_calls += 1
+            return KubectlResult(1, "", "Forbidden: simulated role create failure")
+        return orig_run(args, input_text=input_text, timeout_seconds=timeout_seconds)
+
+    failing_api.run = fail_role_create  # type: ignore[method-assign]
+    failing_backend = _backend(failing_api)
+    with pytest.raises(RemoteSparkTransportError, match="simulated role create failure"):
+        failing_backend.submit(_request("run-scope-fail"))
+    assert submit_scope_calls == 1
+    assert failing_api.jobs == {}
+    assert failing_api.pods == {}
+    assert failing_api.configmaps == {}
+    assert failing_api.roles == {}
+    assert failing_api.rolebindings == {}
+
+    # Replacement UID during unsuspend must be rejected without mutating the replacement Job.
+    race_api = FakeKubernetesApi()
+    race_backend = _backend(race_api)
+    race_req = _request("run-unsuspend-race")
+    race_handle = race_backend.submit(race_req)
+    replacement = copy.deepcopy(race_api.jobs[race_req.job_name])
+    replacement["metadata"]["uid"] = "uid-replacement"
+    replacement["spec"]["suspend"] = True
+    race_api.jobs[race_req.job_name] = replacement
+    with pytest.raises(RemoteSparkTransportError, match="replaced before unsuspend"):
+        race_backend._unsuspend_job(race_handle)
+    assert race_api.jobs[race_req.job_name]["spec"]["suspend"] is True
 
 
 def test_pod_config_rejects_reserved_or_unsafe_spec_values() -> None:

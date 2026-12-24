@@ -215,8 +215,6 @@ def apply_approval_decision(
                 recovered = _record_from_pending(pending, completed_outcome)
                 stored = decision_store.record_decision(recovered)
                 _clear_pending_intent(decision_store, claims.nonce)
-                if stored != recovered:
-                    return _replay_result(stored)
                 return _replay_result(stored)
 
         if state.status != "AWAITING_APPROVAL":

@@ -59,11 +59,13 @@ def test_validate_rbac_manifest_enforces_namespace_least_privilege(
         "create",
         "delete",
         "get",
+        "patch",
     ]
     assert summary["rules"][gate.CONTROLLER_SERVICE_ACCOUNT]["core/configmaps"] == [
         "create",
         "delete",
         "get",
+        "update",
     ]
     assert summary["rules"][gate.CONTROLLER_SERVICE_ACCOUNT]["rbac.authorization.k8s.io/roles"] == [
         "create",
@@ -92,7 +94,7 @@ def test_validate_rbac_manifest_enforces_namespace_least_privilege(
         for doc in broadened
         if doc["kind"] == "Role" and doc["metadata"]["name"] == gate.CONTROLLER_SERVICE_ACCOUNT
     )
-    controller_role["rules"][0]["verbs"].append("patch")
+    controller_role["rules"][0]["verbs"].append("deletecollection")
     with pytest.raises(AssertionError, match="least-privilege expectation"):
         gate.validate_rbac_manifest(_write_manifest(tmp_path, broadened))
 
@@ -267,6 +269,7 @@ def _fake_rbac_auth_exec(gate: ModuleType, *, flip: str | None = None):
     allowed = {
         (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "jobs", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "jobs", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "patch", "jobs", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "jobs", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "pods", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "list", "pods", gate.DEFAULT_NAMESPACE),
@@ -274,6 +277,7 @@ def _fake_rbac_auth_exec(gate: ModuleType, *, flip: str | None = None):
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "pods/log", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "configmaps", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "configmaps", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "update", "configmaps", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "configmaps", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "roles", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "roles", gate.DEFAULT_NAMESPACE),

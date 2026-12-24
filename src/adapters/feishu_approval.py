@@ -346,7 +346,7 @@ def verify_feishu_request_signature(
             "invalid Feishu request signature",
             code="invalid_signature",
         )
-    if not timestamp.isdigit():
+    if not (timestamp.isascii() and timestamp.isdigit()):
         raise FeishuProtocolError(
             HTTPStatus.UNAUTHORIZED,
             "invalid Feishu request timestamp",

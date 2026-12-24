@@ -77,10 +77,10 @@ EXPECTED_REGIONS = {
 
 EXPECTED_ROLE_RULES: dict[str, dict[tuple[str, str], frozenset[str]]] = {
     CONTROLLER_SERVICE_ACCOUNT: {
-        ("batch", "jobs"): frozenset({"create", "get", "delete"}),
+        ("batch", "jobs"): frozenset({"create", "get", "patch", "delete"}),
         ("", "pods"): frozenset({"get", "list", "delete"}),
         ("", "pods/log"): frozenset({"get"}),
-        ("", "configmaps"): frozenset({"create", "delete", "get"}),
+        ("", "configmaps"): frozenset({"create", "delete", "get", "update"}),
         ("rbac.authorization.k8s.io", "roles"): frozenset({"create", "delete", "get"}),
         ("rbac.authorization.k8s.io", "rolebindings"): frozenset({"create", "delete", "get"}),
     },
@@ -487,6 +487,7 @@ def _rbac_auth_checks(namespace: str) -> list[tuple[str, str, str, str, bool]]:
     return [
         (CONTROLLER_SERVICE_ACCOUNT, "create", "jobs", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "jobs", namespace, True),
+        (CONTROLLER_SERVICE_ACCOUNT, "patch", "jobs", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "delete", "jobs", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "pods", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "list", "pods", namespace, True),
@@ -494,8 +495,8 @@ def _rbac_auth_checks(namespace: str) -> list[tuple[str, str, str, str, bool]]:
         (CONTROLLER_SERVICE_ACCOUNT, "get", "pods/log", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "create", "configmaps", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "configmaps", namespace, True),
+        (CONTROLLER_SERVICE_ACCOUNT, "update", "configmaps", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "delete", "configmaps", namespace, True),
-        (CONTROLLER_SERVICE_ACCOUNT, "update", "configmaps", namespace, False),
         (CONTROLLER_SERVICE_ACCOUNT, "create", "roles", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "get", "roles", namespace, True),
         (CONTROLLER_SERVICE_ACCOUNT, "delete", "roles", namespace, True),

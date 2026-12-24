@@ -229,7 +229,7 @@ kubectl apply -f deploy/k8s/spark-rbac.yaml
 
 | ServiceAccount | Namespace-scoped permissions |
 | --- | --- |
-| `dataops-harness-spark-controller` | `batch/jobs` `create/get/delete`, `pods` `get/list/delete`, `pods/log` `get`, `configmaps` `create/get/delete`, `roles`/`rolebindings` `create/get/delete` |
+| `dataops-harness-spark-controller` | `batch/jobs` `create/get/patch/delete`, `pods` `get/list/delete`, `pods/log` `get`, `configmaps` `create/get/update/delete`, `roles`/`rolebindings` `create/get/delete` |
 | `dataops-harness-spark-runner` | no static permission; the controller binds a per-Job `Role` granting `configmaps` `get/update` only for `<job_name>-metrics` |
 
 Configure `KubernetesSparkPodConfig` with the trusted image, runner ServiceAccount, working directory, and read-only source/emptyDir mounts, then pass `KubernetesSparkBackend(namespace="dataops-spark", spec=...)` to `RemoteSparkShadowBackend`. Keep the metrics path under `/tmp` and keep `spark_metrics.json` as a compact JSON object (900,000-byte cap). Exact metrics bytes, including CRLF line endings, are preserved into lifecycle `.metrics.json` evidence.

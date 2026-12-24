@@ -514,6 +514,7 @@ class KubernetesSparkBackend:
                 "backoffLimit": 0,
                 "completions": 1,
                 "parallelism": 1,
+                "suspend": True,
                 "template": {
                     "metadata": {"labels": pod_labels},
                     "spec": pod_spec,
@@ -968,8 +969,51 @@ class KubernetesSparkBackend:
                 f"{cause}; recovery identity check failed: {identity_error}"
             ) from cause
 
-    def _submit_handle(self, handle: RemoteSparkJobHandle) -> RemoteSparkJobHandle:
-        self._ensure_metrics_scope(handle)
+    def _unsuspend_job(self, handle: RemoteSparkJobHandle) -> None:
+        job = self._get_job(handle.job_name)
+        if job is None:
+            raise RemoteSparkTransportError(
+                f"Kubernetes Job {handle.job_name!r} disappeared before unsuspend."
+            )
+        metadata = job.get("metadata") or {}
+        if not isinstance(metadata, Mapping) or metadata.get("uid") != handle.job_id:
+            raise RemoteSparkTransportError(
+                f"Kubernetes Job {handle.job_name!r} was replaced before unsuspend."
+            )
+        spec = job.get("spec") or {}
+        if not isinstance(spec, Mapping) or spec.get("suspend") is not True:
+            return
+        patch_ops = [
+            {"op": "test", "path": "/metadata/uid", "value": handle.job_id},
+            {"op": "replace", "path": "/spec/suspend", "value": False},
+        ]
+        self._ok(
+            "patch",
+            "job",
+            handle.job_name,
+            "--type=json",
+            "-p",
+            json.dumps(patch_ops, separators=(",", ":")),
+        )
+
+    def _submit_handle(
+        self,
+        handle: RemoteSparkJobHandle,
+        *,
+        cleanup_on_failure: bool = False,
+    ) -> RemoteSparkJobHandle:
+        try:
+            self._ensure_metrics_scope(handle)
+            self._unsuspend_job(handle)
+        except Exception as exc:
+            if cleanup_on_failure:
+                try:
+                    self.teardown(handle)
+                except RemoteSparkTransportError as cleanup_error:
+                    raise RemoteSparkTransportError(
+                        f"{exc}; cleanup after failed submit also failed: {cleanup_error}"
+                    ) from exc
+            raise
         return handle
 
     def submit(self, request: RemoteSparkJobRequest) -> RemoteSparkJobHandle:
@@ -1014,9 +1058,10 @@ class KubernetesSparkBackend:
                 raise RemoteSparkTransportError(
                     f"Kubernetes did not return the created Job object for {job_name}."
                 )
-            return self._submit_handle(self._handle_for_existing_job(request, created))
+            handle = self._handle_for_existing_job(request, created)
         except RemoteSparkTransportError as exc:
             return self._submit_handle(self._recover_submitted_job(request, exc))
+        return self._submit_handle(handle, cleanup_on_failure=True)
 
     @staticmethod
     def _parse_timestamp(value: Any) -> datetime | None:
