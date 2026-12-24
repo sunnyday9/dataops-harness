@@ -1783,11 +1783,23 @@ def assert_no_remote_spark_resources(
         payload = _parse_json_or_none(result.stdout, f"{resource} list") or {}
         items = payload.get("items") if isinstance(payload, Mapping) else None
         resource_items = items if isinstance(items, list) else []
-        counts[resource] = len(resource_items)
+        resource_leftover = 0
         for item in resource_items:
             metadata = item.get("metadata") if isinstance(item, Mapping) else None
             name = metadata.get("name") if isinstance(metadata, Mapping) else "unknown"
+            labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+            if (
+                resource in {"roles", "rolebindings"}
+                and name == CONTROLLER_SERVICE_ACCOUNT
+                and not (
+                    isinstance(labels, Mapping)
+                    and labels.get(MANAGED_LABEL) == "dataops-harness"
+                )
+            ):
+                continue
             leftover.append(f"{resource}/{name}")
+            resource_leftover += 1
+        counts[resource] = resource_leftover
     if leftover:
         raise AssertionError(f"RemoteSpark resources remain after gate cleanup: {leftover}")
     return {"ok": True, "counts": counts, "selector": selector}

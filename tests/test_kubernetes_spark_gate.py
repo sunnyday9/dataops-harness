@@ -672,3 +672,78 @@ def test_gate_text_artifact_writer_preserves_exact_bytes(
 
     assert path.read_bytes() == text.encode("utf-8")
     assert record["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_assert_no_remote_spark_resources_ignores_only_static_controller_rbac(
+    gate: ModuleType,
+) -> None:
+    def _kubectl(items_by_resource: dict[str, list[dict[str, Any]]]) -> Any:
+        class _Client:
+            def run(self, *args: str, timeout: float = 30.0) -> Any:
+                del timeout
+                return _command(gate, stdout=json.dumps({"items": items_by_resource[args[1]]}))
+
+        return _Client()
+
+    static_meta = {
+        "name": gate.CONTROLLER_SERVICE_ACCOUNT,
+        "labels": {
+            gate.NAME_LABEL: "dataops-harness",
+            gate.COMPONENT_LABEL: "remote-spark",
+        },
+    }
+    clean = gate.assert_no_remote_spark_resources(
+        _kubectl(
+            {
+                "jobs": [],
+                "pods": [],
+                "configmaps": [],
+                "roles": [{"metadata": static_meta}],
+                "rolebindings": [{"metadata": static_meta}],
+            }
+        ),
+        namespace=gate.DEFAULT_NAMESPACE,
+    )
+    assert clean["ok"] is True
+    assert clean["counts"] == {
+        "jobs": 0,
+        "pods": 0,
+        "configmaps": 0,
+        "roles": 0,
+        "rolebindings": 0,
+    }
+
+    with pytest.raises(AssertionError, match="roles/dsh-job-metrics-writer"):
+        gate.assert_no_remote_spark_resources(
+            _kubectl(
+                {
+                    "jobs": [],
+                    "pods": [],
+                    "configmaps": [],
+                    "roles": [
+                        {"metadata": static_meta},
+                        {"metadata": {"name": "dsh-job-metrics-writer", "labels": {}}},
+                    ],
+                    "rolebindings": [{"metadata": static_meta}],
+                }
+            ),
+            namespace=gate.DEFAULT_NAMESPACE,
+        )
+
+    managed_collision = {
+        "name": gate.CONTROLLER_SERVICE_ACCOUNT,
+        "labels": {**static_meta["labels"], gate.MANAGED_LABEL: "dataops-harness"},
+    }
+    with pytest.raises(AssertionError, match=f"rolebindings/{gate.CONTROLLER_SERVICE_ACCOUNT}"):
+        gate.assert_no_remote_spark_resources(
+            _kubectl(
+                {
+                    "jobs": [],
+                    "pods": [],
+                    "configmaps": [],
+                    "roles": [{"metadata": static_meta}],
+                    "rolebindings": [{"metadata": managed_collision}],
+                }
+            ),
+            namespace=gate.DEFAULT_NAMESPACE,
+        )
