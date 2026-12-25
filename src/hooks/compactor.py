@@ -8,6 +8,12 @@ from typing import Any
 
 from src.core.context import Message, RunState, RunStatus, ToolCall, ToolResult
 from src.core.policy import LimitsPolicy, PoliciesConfig, load_policies
+from src.hooks.anti_thrash import (
+    _extract_patch_targets,
+    _normalize_path,
+    invalidate_read_signatures,
+    pair_tool_calls_with_results,
+)
 from src.hooks.base import PostToolDecision, PostToolUseHook
 
 FOLDED_MARKER = "[Compacted "
@@ -284,19 +290,55 @@ class ContextCompactorHook(PostToolUseHook):
         if recent_start <= prefix_end:
             return
 
-        newly_folded = 0
-        chars_saved = 0
+        to_fold: dict[int, Message] = {}
         for idx in range(prefix_end, recent_start):
             msg = state.messages[idx]
-            if msg.role != "tool" or msg.content.startswith(FOLDED_MARKER):
+            if msg.role == "tool" and not msg.content.startswith(FOLDED_MARKER):
+                to_fold[idx] = msg
+
+        if not to_fold:
+            return
+
+        paired_all = pair_tool_calls_with_results(state.messages)
+        last_patch_idx_by_path: dict[str, int] = {}
+        for tc, tool_msg_idx, tool_msg in paired_all:
+            if (
+                tc.name != "apply_patch"
+                or tool_msg_idx is None
+                or tool_msg is None
+                or "blocked by hook" in tool_msg.content.lower()
+            ):
                 continue
+            for path in _extract_patch_targets(
+                tc,
+                ToolResult(tool_call_id=tc.id, name=tc.name, output=tool_msg.content),
+            ):
+                last_patch_idx_by_path[path] = max(
+                    last_patch_idx_by_path.get(path, -1), tool_msg_idx
+                )
+
+        folded_read_calls: list[ToolCall] = []
+        for tc, tool_msg_idx, tool_msg in paired_all:
+            if (
+                tool_msg_idx not in to_fold
+                or tc.name != "read_file"
+                or tool_msg is None
+                or (tool_msg.tool_name and tool_msg.tool_name != "read_file")
+            ):
+                continue
+            read_path = _normalize_path(str(tc.arguments.get("path") or ""))
+            if read_path and tool_msg_idx < last_patch_idx_by_path.get(read_path, -1):
+                continue
+            folded_read_calls.append(tc)
+        chars_saved = 0
+        for msg in to_fold.values():
             orig_len = len(msg.content)
             msg.content = _fold_tool_message(msg)
-            newly_folded += 1
             chars_saved += max(orig_len - len(msg.content), 0)
+        newly_folded = len(to_fold)
 
-        if newly_folded == 0:
-            return
+        if folded_read_calls:
+            invalidate_read_signatures(state, folded_read_calls)
 
         meta = state.metadata.setdefault("compaction", {})
         meta["fold_runs"] = int(meta.get("fold_runs", 0)) + 1

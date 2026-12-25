@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections import deque
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -65,11 +67,107 @@ def _extract_patch_targets(tool_call: ToolCall, result: ToolResult) -> list[str]
     return []
 
 
+def _current_assistant_index(state: RunState) -> int | None:
+    for idx in range(len(state.messages) - 1, -1, -1):
+        if state.messages[idx].role == "assistant":
+            return idx
+    return None
+
+
+def pair_tool_calls_with_results(
+    messages: Sequence[Message],
+) -> list[tuple[ToolCall, int | None, Message | None]]:
+    """Pair each assistant turn's tool calls with contiguous following tool messages.
+
+    Matches non-empty IDs in FIFO order first, then pairs remaining unmatched calls
+    positionally in FIFO order (covering empty and mismatched-empty tool call IDs).
+    """
+    paired: list[tuple[ToolCall, int | None, Message | None]] = []
+    idx = 0
+    while idx < len(messages):
+        msg = messages[idx]
+        if msg.role != "assistant" or not msg.tool_calls:
+            idx += 1
+            continue
+
+        tool_entries: list[tuple[int, Message]] = []
+        next_idx = idx + 1
+        while next_idx < len(messages) and messages[next_idx].role == "tool":
+            tool_entries.append((next_idx, messages[next_idx]))
+            next_idx += 1
+
+        results_by_id: dict[str, deque[int]] = {}
+        for pos, (_, tmsg) in enumerate(tool_entries):
+            if tmsg.tool_call_id:
+                results_by_id.setdefault(tmsg.tool_call_id, deque()).append(pos)
+
+        matched_pos: list[int | None] = [None] * len(msg.tool_calls)
+        used_positions: set[int] = set()
+        for tc_idx, tc in enumerate(msg.tool_calls):
+            if not tc.id:
+                continue
+            queue = results_by_id.get(tc.id)
+            if queue:
+                pos = queue.popleft()
+                matched_pos[tc_idx] = pos
+                used_positions.add(pos)
+
+        unmatched_positions = deque(
+            pos for pos in range(len(tool_entries)) if pos not in used_positions
+        )
+        for tc_idx in range(len(msg.tool_calls)):
+            if matched_pos[tc_idx] is None and unmatched_positions:
+                matched_pos[tc_idx] = unmatched_positions.popleft()
+
+        for tc, pos in zip(msg.tool_calls, matched_pos, strict=True):
+            if pos is None:
+                paired.append((tc, None, None))
+            else:
+                tool_msg_idx, tool_msg = tool_entries[pos]
+                paired.append((tc, tool_msg_idx, tool_msg))
+
+        idx = next_idx
+    return paired
+
+
+def invalidate_read_signatures(state: RunState, tool_calls: Sequence[ToolCall]) -> None:
+    """Decrement repeat-call counts for folded `read_file` calls while preserving `strikes`."""
+    raw = state.metadata.get(ANTI_THRASH_METADATA_KEY)
+    if not isinstance(raw, dict) or not tool_calls:
+        return
+    call_counts = raw.get("call_counts")
+    read_sig_targets = raw.get("read_sig_targets")
+    if not isinstance(call_counts, dict):
+        return
+    changed = False
+    for tc in tool_calls:
+        if tc.name != "read_file":
+            continue
+        sig = _normalize_tool_signature(tc)
+        if sig not in call_counts:
+            if isinstance(read_sig_targets, dict) and sig in read_sig_targets:
+                read_sig_targets.pop(sig, None)
+                changed = True
+            continue
+        new_count = int(call_counts[sig]) - 1
+        if new_count <= 0:
+            call_counts.pop(sig, None)
+            if isinstance(read_sig_targets, dict):
+                read_sig_targets.pop(sig, None)
+        else:
+            call_counts[sig] = new_count
+        changed = True
+    if changed:
+        state.metadata[ANTI_THRASH_METADATA_KEY] = raw
+
+
 class AntiThrashState(BaseModel):
     """Checkpoint-serializable thrash detection history stored in RunState.metadata."""
 
     step_index: int = 0
     strikes: int = 0
+    last_strike_assistant_idx: int | None = None
+    last_error_strike_assistant_idx: int | None = None
     call_counts: dict[str, int] = Field(default_factory=dict)
     read_sig_targets: dict[str, str] = Field(default_factory=dict)
     consecutive_errors: int = 0
@@ -221,19 +319,38 @@ class AntiThrashHook(PostToolUseHook):
         """Track thrashing signals and enforce the two-strike circuit breaker."""
         tracker = self._load_tracker(state)
         tracker.step_index += 1
+        assistant_idx = _current_assistant_index(state)
+        same_turn_struck = (
+            assistant_idx is not None and tracker.last_strike_assistant_idx == assistant_idx
+        )
 
-        signals = [
-            self._check_repeated_call(tracker, tool_call),
-            self._check_error_stagnation(tracker, result),
-            self._check_file_oscillation(tracker, tool_call, result),
-        ]
+        repeat_reason = self._check_repeated_call(tracker, tool_call)
+        error_reason = self._check_error_stagnation(tracker, result)
+        oscillation_reason = self._check_file_oscillation(tracker, tool_call, result)
+        signals = [repeat_reason, error_reason, oscillation_reason]
         reasons = [msg for msg in signals if msg is not None]
+
+        if same_turn_struck:
+            # Let the model read Strike 1's warning after the current parallel tool batch ends.
+            if result.is_error and tracker.last_error_strike_assistant_idx == assistant_idx:
+                tracker.consecutive_errors = 0
+                tracker.last_error_output = ""
+                tracker.identical_error_streak = 0
+            self._save_tracker(state, tracker)
+            return PostToolDecision(action="allow")
 
         if not reasons:
             self._save_tracker(state, tracker)
             return PostToolDecision(action="allow")
 
+        if error_reason is not None:
+            tracker.consecutive_errors = 0
+            tracker.last_error_output = ""
+            tracker.identical_error_streak = 0
+            tracker.last_error_strike_assistant_idx = assistant_idx
+
         tracker.strikes += 1
+        tracker.last_strike_assistant_idx = assistant_idx
         summary = "; ".join(reasons)
         tracker.strike_reasons.append(summary)
         self._save_tracker(state, tracker)
