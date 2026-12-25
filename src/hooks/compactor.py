@@ -8,6 +8,7 @@ from typing import Any
 
 from src.core.context import Message, RunState, RunStatus, ToolCall, ToolResult
 from src.core.policy import LimitsPolicy, PoliciesConfig, load_policies
+from src.hooks.anti_thrash import invalidate_read_signatures
 from src.hooks.base import PostToolDecision, PostToolUseHook
 
 FOLDED_MARKER = "[Compacted "
@@ -284,12 +285,25 @@ class ContextCompactorHook(PostToolUseHook):
         if recent_start <= prefix_end:
             return
 
+        tool_calls_by_id: dict[str, ToolCall] | None = None
+        folded_read_calls: list[ToolCall] = []
         newly_folded = 0
         chars_saved = 0
         for idx in range(prefix_end, recent_start):
             msg = state.messages[idx]
             if msg.role != "tool" or msg.content.startswith(FOLDED_MARKER):
                 continue
+            if msg.tool_name == "read_file" and msg.tool_call_id:
+                if tool_calls_by_id is None:
+                    tool_calls_by_id = {
+                        tc.id: tc
+                        for m in state.messages[:recent_start]
+                        if m.role == "assistant"
+                        for tc in m.tool_calls
+                    }
+                matched_tc = tool_calls_by_id.get(msg.tool_call_id)
+                if matched_tc is not None:
+                    folded_read_calls.append(matched_tc)
             orig_len = len(msg.content)
             msg.content = _fold_tool_message(msg)
             newly_folded += 1
@@ -297,6 +311,9 @@ class ContextCompactorHook(PostToolUseHook):
 
         if newly_folded == 0:
             return
+
+        if folded_read_calls:
+            invalidate_read_signatures(state, folded_read_calls)
 
         meta = state.metadata.setdefault("compaction", {})
         meta["fold_runs"] = int(meta.get("fold_runs", 0)) + 1
