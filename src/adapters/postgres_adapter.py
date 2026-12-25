@@ -321,13 +321,12 @@ def _dsn_to_dbt_output_config(
     parsed = psycopg.conninfo.conninfo_to_dict(dsn)
     raw_port = parsed.get("port")
     port = int(raw_port) if raw_port is not None and str(raw_port).isdigit() else 5432
-    raw_pw = parsed.get("password")
     cfg: dict[str, Any] = {
         "type": "postgres",
         "host": str(parsed.get("host") or "localhost"),
         "port": port,
         "user": str(parsed.get("user") or "postgres"),
-        "pass": str(raw_pw) if raw_pw is not None else "{{ env_var('PGPASSWORD', '') }}",
+        "pass": "{{ env_var('DATAOPS_POSTGRES_PASSWORD', '') }}",
         "dbname": str(parsed.get("dbname") or "postgres"),
         "schema": shadow_schema,
         "threads": threads,
@@ -335,6 +334,22 @@ def _dsn_to_dbt_output_config(
     if parsed.get("sslmode"):
         cfg["sslmode"] = str(parsed["sslmode"])
     return cfg
+
+
+def _dbt_password_from_dsn(dsn: str) -> str:
+    """Extract a PostgreSQL password for subprocess-only env injection."""
+
+    try:
+        parsed = psycopg.conninfo.conninfo_to_dict(dsn)
+    except psycopg.Error:
+        return ""
+    raw_password = parsed.get("password")
+    return str(raw_password) if raw_password is not None and str(raw_password) != "" else ""
+
+
+def _set_posix_mode(path: Path, mode: int) -> None:
+    if os.name == "posix":
+        os.chmod(path, mode)
 
 
 def _format_pg_range(val: Range[Any]) -> str:
@@ -953,6 +968,13 @@ class PostgresShadowBackend:
         dbt_exe = resolve_dbt_executable()
         env = os.environ.copy()
         env["DATAOPS_SHADOW_SCHEMA"] = shadow_schema
+        dsn_password = _dbt_password_from_dsn(self._connection_info().dsn)
+        if dsn_password:
+            env["DATAOPS_POSTGRES_PASSWORD"] = dsn_password
+        elif env.get("PGPASSWORD"):
+            env["DATAOPS_POSTGRES_PASSWORD"] = env["PGPASSWORD"]
+        else:
+            env.pop("DATAOPS_POSTGRES_PASSWORD", None)
         if target_dir is not None:
             env["DBT_TARGET_PATH"] = str(target_dir)
         if log_dir is not None:
@@ -1115,7 +1137,8 @@ class PostgresShadowBackend:
         target_name = "shadow"
 
         profiles_dir = ctx.shadow_root / "_dbt_profiles"
-        profiles_dir.mkdir(parents=True, exist_ok=True)
+        profiles_file = profiles_dir / "profiles.yml"
+        dir_existed = profiles_dir.exists()
         payload = {
             profile_name: {
                 "target": target_name,
@@ -1126,10 +1149,22 @@ class PostgresShadowBackend:
                 },
             }
         }
-        (profiles_dir / "profiles.yml").write_text(
-            yaml.safe_dump(payload, sort_keys=False),
-            encoding="utf-8",
-        )
+        try:
+            profiles_dir.mkdir(parents=True, exist_ok=True)
+            _set_posix_mode(profiles_dir, 0o700)
+            profiles_file.write_text(
+                yaml.safe_dump(payload, sort_keys=False),
+                encoding="utf-8",
+            )
+            _set_posix_mode(profiles_file, 0o600)
+        except Exception:
+            try:
+                profiles_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if not dir_existed:
+                shutil.rmtree(profiles_dir, ignore_errors=True)
+            raise
         return profiles_dir
 
     def execute_subset(
@@ -1219,6 +1254,32 @@ class PostgresShadowBackend:
             dbt_stderr=stderr,
             failure_reasons=failure_reasons,
         )
+
+    def execute_readonly_sql(self, ctx: ShadowContext, sql_text: str) -> list[list[Any]]:
+        """Execute one read-only query against the Run's shadow PostgreSQL schema."""
+        if not ctx.shadow_schema:
+            raise ValueError("PostgresShadowBackend context is missing shadow_schema.")
+        info = self._connection_info()
+        con = self._connect_fn(info.dsn)
+        try:
+            con.autocommit = False
+            with con.cursor() as cur:
+                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute(
+                    sql.SQL("SET LOCAL search_path TO {}").format(
+                        sql.Identifier(ctx.shadow_schema)
+                    )
+                )
+                cur.execute(sql_text)
+                rows = cur.fetchall() if cur.description is not None else []
+        except psycopg.errors.UndefinedTable as exc:
+            raise LookupError(str(exc)) from exc
+        finally:
+            try:
+                con.rollback()
+            finally:
+                con.close()
+        return [[_normalize_cell_value(cell) for cell in row] for row in rows]
 
     def _infer_shared_table_key(
         self, cur: Any, schema_name: str, table_name: str

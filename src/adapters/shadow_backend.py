@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -53,6 +52,7 @@ from src.adapters.clickhouse_adapter import ClickHouseShadowBackend
 from src.adapters.duckdb_adapter import DuckDBAdapter, compare_duckdb_relations
 from src.adapters.postgres_adapter import PostgresShadowBackend
 from src.adapters.spark_adapter import SparkJobRunner
+from src.core.approval_store import lock_file_path, open_lock_file
 from src.core.project import (
     ResolvedProject,
     _discover_profile_hints,
@@ -169,11 +169,7 @@ def _sql_literal(value: str) -> str:
 
 
 def _snapshot_lock_path(db_path: Path) -> Path:
-    resolved = db_path.resolve()
-    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
-    lock_dir = Path(tempfile.gettempdir()) / "dataops-harness-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    return lock_dir / f"duckdb-{digest}.lock"
+    return lock_file_path("duckdb", db_path)
 
 
 _LOCK_STATE = threading.local()
@@ -235,7 +231,7 @@ def duckdb_snapshot_lock(
             existing[1] -= 1
         return
 
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = open_lock_file(lock_path)
     acquired = False
     try:
         _acquire_flock(fd, db_path, exclusive=exclusive, timeout_seconds=timeout_seconds)
@@ -507,10 +503,7 @@ def _delta_data_diff(
         return None
     con = duckdb.connect(":memory:")
     try:
-        try:
-            con.execute("LOAD delta;")
-        except duckdb.Error:
-            con.execute("INSTALL delta; LOAD delta;")
+        con.execute("LOAD delta;")
 
         con.execute(
             f"CREATE TEMP VIEW prod_tbl AS SELECT * FROM delta_scan({_sql_literal(str(prod_delta_dir.resolve()))});"
@@ -678,6 +671,23 @@ class DuckDBShadowBackend:
                 except (KeyError, duckdb.Error):
                     continue
         return diffs
+
+    def execute_readonly_sql(self, ctx: ShadowContext, sql: str) -> list[list[Any]]:
+        """Execute one read-only query against the Run's shadow DuckDB snapshot."""
+        if ctx.shadow_duckdb_path is None or not ctx.shadow_duckdb_path.is_file():
+            raise LookupError("DuckDB shadow database is not available.")
+        catalog_error = getattr(duckdb, "CatalogException", duckdb.Error)
+        con = duckdb.connect(str(ctx.shadow_duckdb_path), read_only=True)
+        try:
+            try:
+                rows = con.execute(sql).fetchall()
+            except catalog_error as exc:
+                if "does not exist" in str(exc).lower():
+                    raise LookupError(str(exc)) from exc
+                raise
+        finally:
+            con.close()
+        return [list(row) for row in rows]
 
     def teardown(self, ctx: ShadowContext) -> None:
         if ctx.shadow_root.exists():
@@ -1246,6 +1256,9 @@ class CompositeShadowBackend:
         if not diffs and ctx.silver_overrides:
             diffs = self.spark_backend.diff_against_prod(ctx)
         return diffs
+
+    def execute_readonly_sql(self, ctx: ShadowContext, sql: str) -> list[list[Any]]:
+        return self.warehouse_backend.execute_readonly_sql(ctx, sql)
 
     def teardown(self, ctx: ShadowContext) -> None:
         if ctx.shadow_root.exists():

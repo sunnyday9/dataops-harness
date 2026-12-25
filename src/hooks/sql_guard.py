@@ -133,6 +133,44 @@ _ALWAYS_BLOCKED_FILE_FUNCS = frozenset(
         "parquet_schema",
         "parquet_file_metadata",
         "parquet_kv_metadata",
+        "file",
+        "url",
+        "s3",
+        "s3cluster",
+        "gcs",
+        "hdfs",
+        "azureblobstorage",
+        "remote",
+        "remotesecure",
+        "mysql",
+        "postgresql",
+        "jdbc",
+        "odbc",
+        "mongodb",
+        "redis",
+        "sqlite",
+        "executable",
+        "executablepool",
+        "input",
+        "cluster",
+        "clusterallreplicas",
+        "gcscluster",
+        "hdfscluster",
+        "urlcluster",
+        "filecluster",
+        "azureblobstoragecluster",
+        "merge",
+        "iceberg",
+        "icebergs3",
+        "iceberglocal",
+        "deltalake",
+        "deltalakes3",
+        "deltalakelocal",
+        "hudi",
+        "hive",
+        "dictionary",
+        "duckdb",
+        "kafka",
     }
 )
 
@@ -157,6 +195,17 @@ _BLOCKED_SYSTEM_TABLES = frozenset(
         "pg_config",
         "pg_shadow",
         "pg_authid",
+        "system.settings",
+        "system.users",
+        "system.roles",
+        "system.grants",
+        "system.role_grants",
+        "system.processes",
+        "system.query_log",
+        "system.credentials",
+        "system.clusters",
+        "system.disks",
+        "system.named_collections",
     }
 )
 
@@ -242,6 +291,26 @@ def unwrap_explain(stmt: exp.Expression, dialect: str = "duckdb") -> exp.Express
     return parse_single_statement(cleaned, dialect=dialect)
 
 
+def _split_explain_sql(sql: str) -> tuple[str, str] | None:
+    """Split raw `EXPLAIN ... <query>` text into its verbatim prefix and inner query."""
+    stripped = sql.strip()
+    keyword = re.match(r"^EXPLAIN\b", stripped, re.IGNORECASE)
+    if keyword is None:
+        return None
+    index = keyword.end()
+    while index < len(stripped) and stripped[index].isspace():
+        index += 1
+    while index < len(stripped):
+        match = _EXPLAIN_PREFIX_RE.match(stripped[index:])
+        if match is None:
+            break
+        index += match.end()
+    inner = stripped[index:].strip()
+    if not inner:
+        return None
+    return stripped[:index], inner
+
+
 def extract_referenced_tables(
     stmt: exp.Expression, dialect: str = "duckdb"
 ) -> list[tuple[str, str, str]]:
@@ -283,9 +352,24 @@ def extract_referenced_tables(
     return seen
 
 
-def _func_name(node: exp.Func) -> str:
-    if isinstance(node, exp.Anonymous):
-        return node.name.lower()
+_NAMED_FUNC_EXPRESSION_TYPES = tuple(
+    node_type
+    for node_type in (
+        exp.Anonymous,
+        getattr(exp, "AnonymousAggFunc", None),
+        getattr(exp, "ParameterizedAgg", None),
+        getattr(exp, "CombinedAggFunc", None),
+    )
+    if isinstance(node_type, type)
+)
+
+
+def func_name(node: exp.Func) -> str:
+    """Return the lowercase SQL name, unwrapping sqlglot anonymous aggregate wrappers."""
+    if isinstance(node, _NAMED_FUNC_EXPRESSION_TYPES):
+        real_name = getattr(node, "name", "")
+        if isinstance(real_name, str) and real_name:
+            return real_name.lower()
     return node.sql_name().lower()
 
 
@@ -576,7 +660,7 @@ def _is_pure_scalar_or_aggregate(stmt: exp.Expression) -> bool:
     if not stmt.args.get("from_") and not stmt.args.get("joins"):
         return not any(
             isinstance(node, (exp.Unnest, exp.Explode))
-            or (isinstance(node, exp.Func) and _func_name(node) in _ROW_EXPANDING_FUNCS)
+            or (isinstance(node, exp.Func) and func_name(node) in _ROW_EXPANDING_FUNCS)
             for expr in stmt.expressions
             for node in expr.walk()
         )
@@ -588,7 +672,7 @@ def _is_pure_scalar_or_aggregate(stmt: exp.Expression) -> bool:
         for node in expr.walk():
             if isinstance(node, (exp.Unnest, exp.Explode)):
                 return False
-            if isinstance(node, exp.Func) and _func_name(node) in _ROW_EXPANDING_FUNCS:
+            if isinstance(node, exp.Func) and func_name(node) in _ROW_EXPANDING_FUNCS:
                 return False
             if isinstance(node, exp.Star) and _is_direct_star_in_select(node, stmt):
                 return False
@@ -694,7 +778,7 @@ class SqlGuardHook(PreToolUseHook):
                 return "Blocked SQL statement: CALL"
 
             if isinstance(node, exp.Func):
-                fn = _func_name(node)
+                fn = func_name(node)
                 if fn in blocked_funcs:
                     return f"Blocked SQL function: {fn}"
                 if is_blocked_escape_func(fn):
@@ -713,8 +797,25 @@ class SqlGuardHook(PreToolUseHook):
             if isinstance(node, exp.Table):
                 is_literal_path = isinstance(node.this, exp.Literal) and node.this.is_string
                 raw_name = node.name or ""
-                if raw_name.lower() in _BLOCKED_SYSTEM_TABLES:
-                    return f"Access to sensitive system view/table {raw_name!r} is blocked."
+                db_lower = (node.db or "").lower()
+                qualified_name = (
+                    f"{db_lower}.{raw_name.lower()}" if db_lower else raw_name.lower()
+                )
+                if (
+                    raw_name.lower() in _BLOCKED_SYSTEM_TABLES
+                    or qualified_name in _BLOCKED_SYSTEM_TABLES
+                    or db_lower == "system"
+                ):
+                    return f"Access to sensitive system view/table {qualified_name!r} is blocked."
+                alias = node.args.get("alias")
+                if (
+                    not db_lower
+                    and isinstance(alias, exp.TableAlias)
+                    and alias.this is None
+                    and alias.args.get("columns")
+                    and is_blocked_escape_func(raw_name.lower())
+                ):
+                    return f"Blocked external/system SQL function: {raw_name.lower()}"
                 looks_like_path = "/" in raw_name or "\\" in raw_name or "://" in raw_name
                 is_format_table = (
                     (node.db or "").lower() in _SPARK_FILE_FORMATS
@@ -1032,6 +1133,56 @@ class SqlGuardHook(PreToolUseHook):
             return PreToolDecision(action="block", reason=reason)
         if reason := self._check_partitions(stmt, dialect=effective_dialect):
             return PreToolDecision(action="block", reason=reason)
+
+        if is_explain_statement(stmt) and is_explain_analyze(stmt):
+            try:
+                inner = unwrap_explain(stmt, dialect=effective_dialect)
+            except ValueError as exc:
+                return PreToolDecision(action="block", reason=str(exc))
+            if (
+                isinstance(inner, (exp.Select, exp.SetOperation))
+                and inner.args.get("limit") is None
+                and not _is_pure_scalar_or_aggregate(inner)
+            ):
+                max_limit = self.policies.sql_guard.max_limit
+                split = _split_explain_sql(sql)
+                if split is None:
+                    return PreToolDecision(
+                        action="block",
+                        reason=(
+                            "EXPLAIN ANALYZE query requires an explicit LIMIT "
+                            f"<= {max_limit} when it cannot be rewritten."
+                        ),
+                    )
+                prefix, _inner_sql = split
+                rewritten_inner = inner.limit(max_limit).sql(dialect=effective_dialect)
+                rewritten_sql = f"{prefix}{rewritten_inner}"
+                try:
+                    rewritten_stmt = parse_single_statement(
+                        rewritten_sql, dialect=effective_dialect
+                    )
+                except ValueError as exc:
+                    return PreToolDecision(action="block", reason=str(exc))
+                if reason := self._validate_statement(
+                    rewritten_stmt, dialect=effective_dialect
+                ):
+                    return PreToolDecision(action="block", reason=reason)
+                if reason := self._check_limits(
+                    rewritten_stmt, dialect=effective_dialect
+                ):
+                    return PreToolDecision(action="block", reason=reason)
+                if reason := self._check_partitions(
+                    rewritten_stmt, dialect=effective_dialect
+                ):
+                    return PreToolDecision(action="block", reason=reason)
+                modified_args = dict(tool_call.arguments)
+                modified_args["sql"] = rewritten_sql
+                return PreToolDecision(
+                    action="modify",
+                    reason=f"Added default LIMIT {max_limit} to EXPLAIN ANALYZE row query.",
+                    modified_arguments=modified_args,
+                )
+            return PreToolDecision(action="allow")
 
         if (
             isinstance(stmt, (exp.Select, exp.SetOperation))

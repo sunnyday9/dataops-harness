@@ -127,6 +127,10 @@ class DuckDBAdapter(StorageAdapter):
         paths: LakehousePaths,
         silver_overrides: dict[str, Path] | None = None,
         mart_duckdb_path: Path | None = None,
+        *,
+        allow_extension_install: bool = False,
+        memory_limit: str = "512MB",
+        threads: int = 2,
     ) -> None:
         self.paths = paths
         self.silver_overrides = {
@@ -135,6 +139,9 @@ class DuckDBAdapter(StorageAdapter):
         self.mart_duckdb_path = (
             mart_duckdb_path.resolve() if mart_duckdb_path else paths.prod_duckdb_path
         )
+        self.allow_extension_install = allow_extension_install
+        self.memory_limit = str(memory_limit or "512MB")
+        self.threads = max(1, int(threads))
 
     def _discover_silver_tables(self) -> dict[str, Path]:
         tables: dict[str, Path] = {}
@@ -146,34 +153,78 @@ class DuckDBAdapter(StorageAdapter):
             tables[name] = override_path.resolve()
         return tables
 
+    def _allowed_directories(self) -> list[str]:
+        candidates = [
+            self.mart_duckdb_path.parent,
+            self.paths.prod_silver_dir,
+            *self.silver_overrides.values(),
+        ]
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            try:
+                text = str(candidate.resolve())
+            except OSError:
+                text = str(candidate.absolute())
+            if text and text not in seen:
+                seen.add(text)
+                resolved.append(text)
+        return resolved
+
+    def _configure_connection_security(self, con: duckdb.DuckDBPyConnection) -> None:
+        allowed_dirs = self._allowed_directories()
+        if allowed_dirs:
+            dir_literals = ", ".join(_sql_literal(path) for path in allowed_dirs)
+            con.execute(f"SET allowed_directories = [{dir_literals}];")
+        con.execute("SET enable_external_access = false;")
+        con.execute(f"SET memory_limit = {_sql_literal(self.memory_limit)};")
+        con.execute(f"SET threads = {self.threads};")
+        con.execute("SET lock_configuration = true;")
+
     def _open_readonly_connection(self) -> duckdb.DuckDBPyConnection:
         con = duckdb.connect(":memory:")
         try:
-            con.execute("LOAD delta;")
-        except duckdb.Error:
-            con.execute("INSTALL delta; LOAD delta;")
+            if not self.allow_extension_install:
+                con.execute("SET autoinstall_known_extensions = false;")
+                con.execute("SET autoload_known_extensions = false;")
+            try:
+                con.execute("LOAD delta;")
+            except duckdb.Error as exc:
+                if not self.allow_extension_install:
+                    raise duckdb.Error(
+                        "DuckDB `delta` extension failed to load; pre-install the `delta` "
+                        "extension (for example, `INSTALL delta;` in a trusted environment) "
+                        "or pass allow_extension_install=True."
+                    ) from exc
+                con.execute("INSTALL delta;")
+                con.execute("LOAD delta;")
 
-        if self.mart_duckdb_path.is_file():
-            con.execute(
-                f"ATTACH {_sql_literal(str(self.mart_duckdb_path))} AS mart (READ_ONLY);"
-            )
-            mart_tables = con.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_catalog = 'mart' AND table_schema = 'main'"
-            ).fetchall()
-            for (table_name,) in mart_tables:
-                q_name = _quote_ident(table_name)
+            if self.mart_duckdb_path.is_file():
+                con.execute(
+                    f"ATTACH {_sql_literal(str(self.mart_duckdb_path))} AS mart (READ_ONLY);"
+                )
+                mart_tables = con.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_catalog = 'mart' AND table_schema = 'main'"
+                ).fetchall()
+                for (table_name,) in mart_tables:
+                    q_name = _quote_ident(table_name)
+                    con.execute(
+                        f"CREATE OR REPLACE TEMP VIEW {q_name} AS "
+                        f"SELECT * FROM mart.main.{q_name};"
+                    )
+
+            for silver_name, silver_path in self._discover_silver_tables().items():
+                q_name = _quote_ident(silver_name)
                 con.execute(
                     f"CREATE OR REPLACE TEMP VIEW {q_name} AS "
-                    f"SELECT * FROM mart.main.{q_name};"
+                    f"SELECT * FROM delta_scan({_sql_literal(str(silver_path))});"
                 )
 
-        for silver_name, silver_path in self._discover_silver_tables().items():
-            q_name = _quote_ident(silver_name)
-            con.execute(
-                f"CREATE OR REPLACE TEMP VIEW {q_name} AS "
-                f"SELECT * FROM delta_scan({_sql_literal(str(silver_path))});"
-            )
+            self._configure_connection_security(con)
+        except Exception:
+            con.close()
+            raise
         return con
 
     def execute_readonly(self, sql: str) -> SqlQueryResult:

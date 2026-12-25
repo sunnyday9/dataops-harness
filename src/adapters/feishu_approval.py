@@ -24,6 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -72,6 +73,10 @@ REQUIRED_FEISHU_ENV_VARS = (
 DEFAULT_FEISHU_API_BASE_URL = "https://open.feishu.cn"
 DEFAULT_FEISHU_ACTION_TTL_SECONDS = 3600
 DEFAULT_FEISHU_POLL_INTERVAL_SECONDS = 0.25
+DEFAULT_FEISHU_SIGNATURE_MAX_AGE_SECONDS = 300.0
+DEFAULT_FEISHU_SIGNATURE_REPLAY_TTL_SECONDS = 600.0
+DEFAULT_FEISHU_SIGNATURE_REPLAY_MAX_ENTRIES = 4096
+DEFAULT_FEISHU_API_RESPONSE_MAX_BYTES = 4 * 1024 * 1024
 NOTIFICATION_FILENAME = "feishu_notification.json"
 CALLBACK_AUDIT_FILENAME = "feishu_callbacks.jsonl"
 
@@ -253,6 +258,42 @@ def _constant_time_text_equal(left: str, right: str) -> bool:
     return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
+class _FeishuSignatureReplayCache:
+    """Bounded TTL cache of recently verified request (timestamp, nonce) pairs."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_FEISHU_SIGNATURE_REPLAY_TTL_SECONDS,
+        max_entries: int = DEFAULT_FEISHU_SIGNATURE_REPLAY_MAX_ENTRIES,
+    ) -> None:
+        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive and finite.")
+        if max_entries < 1:
+            raise ValueError("max_entries must be at least 1.")
+        self._ttl_seconds = float(ttl_seconds)
+        self._max_entries = int(max_entries)
+        self._entries: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def record(self, timestamp: str, nonce: str, *, now: float) -> bool:
+        """Record a request identity; return False when it was already seen."""
+        key = (timestamp, nonce)
+        with self._lock:
+            for existing_key, expires_at in list(self._entries.items()):
+                if expires_at <= now:
+                    self._entries.pop(existing_key, None)
+            if key in self._entries:
+                return False
+            self._entries[key] = now + self._ttl_seconds
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+            return True
+
+
+_DEFAULT_SIGNATURE_REPLAY_CACHE = _FeishuSignatureReplayCache()
+
+
 def _missing_signature_headers_error() -> FeishuProtocolError:
     return FeishuProtocolError(
         HTTPStatus.UNAUTHORIZED,
@@ -282,8 +323,14 @@ def verify_feishu_request_signature(
     headers: Mapping[str, str],
     raw_body: bytes,
     encrypt_key: str,
+    *,
+    now: float | None = None,
+    max_age_seconds: float = DEFAULT_FEISHU_SIGNATURE_MAX_AGE_SECONDS,
+    replay_cache: _FeishuSignatureReplayCache | None = None,
 ) -> None:
-    """Validate Feishu request signature headers against the raw body."""
+    """Validate Feishu signature timing, replay state, and raw body digest."""
+    if not math.isfinite(max_age_seconds) or max_age_seconds <= 0:
+        raise ValueError("max_age_seconds must be positive and finite.")
     normalized = _normalized_headers(headers)
     values = [normalized.get(name) for name in _SIGNATURE_HEADER_NAMES]
     present_count = sum(1 for value in values if value is not None and value.strip())
@@ -298,6 +345,32 @@ def verify_feishu_request_signature(
             HTTPStatus.UNAUTHORIZED,
             "invalid Feishu request signature",
             code="invalid_signature",
+        )
+    if not (1 <= len(timestamp) <= 16 and timestamp.isascii() and timestamp.isdigit()):
+        raise FeishuProtocolError(
+            HTTPStatus.UNAUTHORIZED,
+            "invalid Feishu request timestamp",
+            code="invalid_signature_timestamp",
+        )
+    current_time = time.time() if now is None else float(now)
+    if not math.isfinite(current_time):
+        raise ValueError("now must be finite.")
+    if abs(current_time - int(timestamp)) > max_age_seconds:
+        raise FeishuProtocolError(
+            HTTPStatus.UNAUTHORIZED,
+            "Feishu request timestamp is outside the allowed freshness window",
+            code="invalid_signature_timestamp",
+        )
+    cache = (
+        replay_cache
+        if replay_cache is not None
+        else _DEFAULT_SIGNATURE_REPLAY_CACHE
+    )
+    if not cache.record(timestamp, nonce, now=current_time):
+        raise FeishuProtocolError(
+            HTTPStatus.UNAUTHORIZED,
+            "Feishu request nonce was already used",
+            code="replayed_signature",
         )
 
 
@@ -363,11 +436,12 @@ def decrypt_feishu_payload(encrypted: str, encrypt_key: str) -> dict[str, Any]:
         ).decryptor()
         padded = decryptor.update(ciphertext) + decryptor.finalize()
         pad_length = padded[-1]
-        if (
-            pad_length < 1
-            or pad_length > 16
-            or pad_length > len(padded)
-            or padded[-pad_length:] != bytes([pad_length]) * pad_length
+        valid_length = 1 <= pad_length <= 16 and pad_length <= len(padded)
+        expected_padding = bytes([pad_length]) * (pad_length if valid_length else 0)
+        actual_padding = padded[-pad_length:] if valid_length else b""
+        if not (
+            valid_length
+            and hmac.compare_digest(actual_padding, expected_padding)
         ):
             raise ValueError("invalid PKCS7 padding")
         plaintext = padded[:-pad_length].decode("utf-8")
@@ -721,6 +795,40 @@ class FeishuCardSender(Protocol):
     ) -> str: ...
 
 
+class _RejectRedirectsHandler(urllib.request.HTTPRedirectHandler):
+    """Reject every redirect so authorization headers never cross origins."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request:
+        del newurl
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Feishu API redirects are disabled (HTTP {code})",
+            headers,
+            fp,
+        )
+
+
+def _read_bounded_body(stream: Any, max_bytes: int) -> bytes:
+    raw = stream.read(max_bytes + 1)
+    if raw is None:
+        return b""
+    if len(raw) > max_bytes:
+        raise FeishuApiError(
+            f"Feishu API response exceeded maximum size of {max_bytes} bytes",
+            code="response_too_large",
+        )
+    return bytes(raw)
+
+
 class FeishuOpenApiClient:
     """Minimal Feishu OpenAPI client for tenant auth and card messages."""
 
@@ -729,12 +837,17 @@ class FeishuOpenApiClient:
         config: FeishuConfig,
         *,
         timeout_seconds: float = 10.0,
+        max_response_bytes: int = DEFAULT_FEISHU_API_RESPONSE_MAX_BYTES,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive.")
+        if max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive.")
         self.config = config
         self._base_url = config.api_base_url.rstrip("/")
         self._timeout = float(timeout_seconds)
+        self._max_response_bytes = int(max_response_bytes)
+        self._opener = urllib.request.build_opener(_RejectRedirectsHandler())
         self._token_lock = threading.Lock()
         self._tenant_token_value: str | None = None
         self._tenant_token_expires_at = 0.0
@@ -767,12 +880,25 @@ class FeishuOpenApiClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+            with self._opener.open(request, timeout=self._timeout) as response:
                 status = int(response.status)
-                raw = response.read()
+                if 300 <= status < 400:
+                    raise FeishuApiError(
+                        f"Feishu API redirects are disabled (HTTP {status})",
+                        code="redirect_blocked",
+                    )
+                raw = _read_bounded_body(response, self._max_response_bytes)
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
-            raw = exc.read()
+            try:
+                if 300 <= status < 400:
+                    raise FeishuApiError(
+                        f"Feishu API redirects are disabled (HTTP {status})",
+                        code="redirect_blocked",
+                    ) from exc
+                raw = _read_bounded_body(exc, self._max_response_bytes)
+            finally:
+                exc.close()
         except (
             urllib.error.URLError,
             OSError,
@@ -1195,12 +1321,20 @@ class FeishuApprovalAdapter:
         resolve_service: Callable[[str], PromotionService],
         clock: Callable[[], float] = time.time,
         audit_log: FeishuCallbackAuditLog | None = None,
+        signature_max_age_seconds: float = DEFAULT_FEISHU_SIGNATURE_MAX_AGE_SECONDS,
     ) -> None:
+        if (
+            not math.isfinite(signature_max_age_seconds)
+            or signature_max_age_seconds <= 0
+        ):
+            raise ValueError("signature_max_age_seconds must be positive and finite.")
         self.config = config
         self._approval_secret = _secret_bytes(approval_secret)
         self.runs_dir = Path(runs_dir).resolve()
         self._resolve_service = resolve_service
         self._clock = clock
+        self._signature_max_age_seconds = float(signature_max_age_seconds)
+        self._signature_replay_cache = _FeishuSignatureReplayCache()
         self._audit = (
             audit_log
             if audit_log is not None
@@ -1287,7 +1421,7 @@ class FeishuApprovalAdapter:
             detail=detail,
         )
 
-    def _decode_body(self, raw_body: bytes) -> dict[str, Any]:
+    def _parse_outer_json(self, raw_body: bytes) -> dict[str, Any]:
         try:
             decoded = raw_body.decode("utf-8")
             loaded = json.loads(decoded)
@@ -1303,6 +1437,10 @@ class FeishuApprovalAdapter:
                 "request body must be a JSON object",
                 code="invalid_json",
             )
+        return loaded
+
+    def _decode_body(self, raw_body: bytes) -> dict[str, Any]:
+        loaded = self._parse_outer_json(raw_body)
         if "encrypt" in loaded:
             encrypted = loaded.get("encrypt")
             if not isinstance(encrypted, str):
@@ -1317,8 +1455,11 @@ class FeishuApprovalAdapter:
     def _token_matches(self, token: str | None) -> bool:
         return (
             isinstance(token, str)
-            and bool(token)
-            and _constant_time_text_equal(token, self.config.verification_token)
+            and bool(token.strip())
+            and _constant_time_text_equal(
+                token.strip(),
+                self.config.verification_token,
+            )
         )
 
     def _handle_url_verification(
@@ -1326,19 +1467,8 @@ class FeishuApprovalAdapter:
         *,
         context: _CallbackContext,
         payload: Mapping[str, Any],
-        headers: Mapping[str, str],
-        raw_body: bytes,
         token: str | None,
     ) -> FeishuResponse:
-        if has_feishu_signature_headers(headers):
-            try:
-                verify_feishu_request_signature(
-                    headers,
-                    raw_body,
-                    self.config.encrypt_key,
-                )
-            except FeishuProtocolError as exc:
-                return self._protocol_failure(context, exc, phase="signature")
         if not self._token_matches(token):
             exc = FeishuProtocolError(
                 HTTPStatus.UNAUTHORIZED,
@@ -1383,20 +1513,38 @@ class FeishuApprovalAdapter:
                     normalized_headers,
                     raw_body,
                     self.config.encrypt_key,
+                    now=float(self._clock()),
+                    max_age_seconds=self._signature_max_age_seconds,
+                    replay_cache=self._signature_replay_cache,
                 )
             except FeishuProtocolError as exc:
                 return self._protocol_failure(context, exc, phase="signature")
 
         try:
-            payload = self._decode_body(raw_body)
+            outer = self._parse_outer_json(raw_body)
         except FeishuProtocolError as exc:
-            if not signature_present and exc.code == "invalid_encrypted_payload":
+            return self._protocol_failure(context, exc, phase="decode")
+        if "encrypt" in outer:
+            if not signature_present:
                 return self._protocol_failure(
                     context,
                     _missing_signature_headers_error(),
                     phase="signature",
                 )
-            return self._protocol_failure(context, exc, phase="decode")
+            encrypted = outer.get("encrypt")
+            if not isinstance(encrypted, str):
+                exc = FeishuProtocolError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid Feishu encrypted payload",
+                    code="invalid_encrypted_payload",
+                )
+                return self._protocol_failure(context, exc, phase="decode")
+            try:
+                payload = decrypt_feishu_payload(encrypted, self.config.encrypt_key)
+            except FeishuProtocolError as exc:
+                return self._protocol_failure(context, exc, phase="decode")
+        else:
+            payload = outer
 
         header = payload.get("header")
         header_map: Mapping[str, Any] = header if isinstance(header, Mapping) else {}
@@ -1409,8 +1557,6 @@ class FeishuApprovalAdapter:
             return self._handle_url_verification(
                 context=context,
                 payload=payload,
-                headers=normalized_headers,
-                raw_body=raw_body,
                 token=token,
             )
 
@@ -1421,7 +1567,7 @@ class FeishuApprovalAdapter:
                 phase="signature",
             )
 
-        if token is not None and not self._token_matches(token):
+        if not self._token_matches(token):
             exc = FeishuProtocolError(
                 HTTPStatus.UNAUTHORIZED,
                 "invalid Feishu verification token",
@@ -1873,6 +2019,7 @@ __all__ = [
     "CALLBACK_AUDIT_FILENAME",
     "DEFAULT_FEISHU_ACTION_TTL_SECONDS",
     "DEFAULT_FEISHU_API_BASE_URL",
+    "DEFAULT_FEISHU_API_RESPONSE_MAX_BYTES",
     "DEFAULT_FEISHU_POLL_INTERVAL_SECONDS",
     "FEISHU_ACTION_TTL_ENV",
     "FEISHU_API_BASE_URL_ENV",

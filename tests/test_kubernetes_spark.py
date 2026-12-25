@@ -27,6 +27,7 @@ from src.adapters.kubernetes_spark import (
     KubernetesVolumeMountConfig,
     SubprocessKubectlTransport,
     artifact_configmap_name,
+    artifact_role_name,
 )
 from src.adapters.kubernetes_spark_runner import (
     KubernetesArtifactUploadError,
@@ -106,6 +107,8 @@ class FakeKubernetesApi:
     jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     pods: dict[str, dict[str, Any]] = field(default_factory=dict)
     configmaps: dict[str, dict[str, Any]] = field(default_factory=dict)
+    roles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    rolebindings: dict[str, dict[str, Any]] = field(default_factory=dict)
     pod_logs: dict[str, str] = field(default_factory=dict)
     calls: list[list[str]] = field(default_factory=list)
     created_manifests: list[dict[str, Any]] = field(default_factory=list)
@@ -141,12 +144,20 @@ class FakeKubernetesApi:
             raise AssertionError("pods/exec must not be used")
         if rest[0] == "create":
             return self._create(rest, input_text or "")
+        if rest[0] == "patch":
+            return self._patch(rest)
         if rest[0] == "get":
             return self._get(rest)
         if rest[0] == "delete":
             endpoint = rest[1].removeprefix("--raw=")
             resource, name = endpoint.rsplit("/", 2)[-2:]
-            objects = {"jobs": self.jobs, "pods": self.pods, "configmaps": self.configmaps}
+            objects = {
+                "jobs": self.jobs,
+                "pods": self.pods,
+                "configmaps": self.configmaps,
+                "roles": self.roles,
+                "rolebindings": self.rolebindings,
+            }
             obj = objects[resource].get(name)
             if obj is None:
                 return KubectlResult(1, "", "Error from server (NotFound)")
@@ -157,6 +168,33 @@ class FakeKubernetesApi:
         if rest[0] == "logs":
             return self._logs(rest)
         return KubectlResult(1, "", f"unsupported fake kubectl command: {argv}")
+
+    def _patch(self, rest: list[str]) -> KubectlResult:
+        if len(rest) < 3 or rest[1] != "job":
+            return KubectlResult(1, "", f"unsupported fake patch target: {rest}")
+        name = rest[2]
+        job = self.jobs.get(name)
+        if job is None:
+            return KubectlResult(1, "", f'jobs.batch "{name}" not found')
+        patch_type = self._flag_value(rest, "--type")
+        if patch_type is None:
+            for item in rest:
+                if item.startswith("--type="):
+                    patch_type = item.split("=", 1)[1]
+                    break
+        raw_patch = self._flag_value(rest, "-p")
+        if patch_type != "json" or raw_patch is None:
+            return KubectlResult(1, "", f"unsupported fake patch args: {rest}")
+        ops = json.loads(raw_patch)
+        for op in ops:
+            if op["op"] == "test" and op["path"] == "/metadata/uid":
+                if job["metadata"]["uid"] != op["value"]:
+                    return KubectlResult(1, "", "Error from server (Invalid): test op failed")
+            elif op["op"] == "replace" and op["path"] == "/spec/suspend":
+                job.setdefault("spec", {})["suspend"] = op["value"]
+            else:
+                return KubectlResult(1, "", f"unsupported fake patch op: {op}")
+        return KubectlResult(0, json.dumps(job), "")
 
     def _create(self, rest: list[str], input_text: str) -> KubectlResult:
         del rest
@@ -193,8 +231,32 @@ class FakeKubernetesApi:
             metadata = manifest.setdefault("metadata", {})
             metadata["namespace"] = self.namespace
             name = str(metadata["name"])
+            if name in self.configmaps:
+                return KubectlResult(
+                    1,
+                    "",
+                    f'Error from server (AlreadyExists): configmaps "{name}" already exists',
+                )
+            self._uid_counter += 1
+            metadata["uid"] = f"uid-{name}-{self._uid_counter}"
             self.configmaps[name] = copy.deepcopy(manifest)
             return KubectlResult(0, json.dumps(self.configmaps[name]), "")
+        if manifest.get("kind") in {"Role", "RoleBinding"}:
+            metadata = manifest.setdefault("metadata", {})
+            metadata["namespace"] = self.namespace
+            name = str(metadata["name"])
+            store = self.roles if manifest["kind"] == "Role" else self.rolebindings
+            if name in store:
+                return KubectlResult(
+                    1,
+                    "",
+                    f'Error from server (AlreadyExists): {manifest["kind"].lower()} '
+                    f'"{name}" already exists',
+                )
+            self._uid_counter += 1
+            metadata["uid"] = f"uid-{name}-{self._uid_counter}"
+            store[name] = copy.deepcopy(manifest)
+            return KubectlResult(0, json.dumps(store[name]), "")
         return KubectlResult(1, "", f"unsupported fake Kubernetes kind {manifest.get('kind')!r}")
 
     def _create_pod_for_job(self, job: dict[str, Any]) -> None:
@@ -296,6 +358,15 @@ class FakeKubernetesApi:
                     return KubectlResult(0, "", "")
                 return KubectlResult(1, "", f'configmaps "{name}" not found')
             return KubectlResult(0, json.dumps(configmap), "")
+        if resource in {"role", "rolebinding"}:
+            name = positionals[1]
+            store = self.roles if resource == "role" else self.rolebindings
+            item = store.get(name)
+            if item is None:
+                if ignore:
+                    return KubectlResult(0, "", "")
+                return KubectlResult(1, "", f'{resource}s "{name}" not found')
+            return KubectlResult(0, json.dumps(item), "")
         return KubectlResult(1, "", f"unsupported get resource {resource!r}")
 
     def _delete(self, rest: list[str]) -> KubectlResult:
@@ -336,6 +407,15 @@ class FakeKubernetesApi:
                     continue
                 if not self.ignore_configmap_deletes:
                     self.configmaps.pop(name, None)
+            return KubectlResult(0, "", "")
+        if resource in {"role", "rolebinding"}:
+            store = self.roles if resource == "role" else self.rolebindings
+            for name in names:
+                if name not in store:
+                    if not ignore:
+                        return KubectlResult(1, "", f'{resource}s "{name}" not found')
+                    continue
+                store.pop(name, None)
             return KubectlResult(0, "", "")
         return KubectlResult(1, "", f"unsupported delete resource {resource!r}")
 
@@ -916,7 +996,7 @@ def test_teardown_deletes_job_leftover_pods_and_artifact_configmap_idempotently(
     assert api.configmaps == {}
     assert all(call[0:2] == ["--namespace", NAMESPACE] for call in api.calls)
     assert all("exec" not in call for call in api.calls)
-    assert len(api.calls) <= 20
+    assert len(api.calls) <= 30
 
 
 def test_teardown_leaves_pods_with_a_different_owner_uid() -> None:
@@ -1466,7 +1546,7 @@ def test_runner_verifies_script_hash_runs_script_and_preserves_exact_metrics(
         "import json, os, sys\n"
         "from pathlib import Path\n"
         "payload = {'argv': sys.argv[1:], 'ok': True}\n"
-        "if os.environ.get('WRITE_METRICS', '1') == '1':\n"
+        "if os.environ.get('SPARK_WRITE_METRICS', '1') == '1':\n"
         "    path = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
         "    path.parent.mkdir(parents=True, exist_ok=True)\n"
         "    path.write_text(json.dumps(payload), encoding='utf-8')\n",
@@ -1500,7 +1580,7 @@ def test_runner_verifies_script_hash_runs_script_and_preserves_exact_metrics(
     assert written == {"argv": ["--flag", "value"], "ok": True}
 
     missing_env = dict(env)
-    missing_env["WRITE_METRICS"] = "0"
+    missing_env["SPARK_WRITE_METRICS"] = "0"
     with pytest.raises(KubernetesArtifactUploadError, match="did not produce"):
         run_kubernetes_spark_job([], env=missing_env, root=root)
 
@@ -1523,9 +1603,9 @@ def test_runner_uploads_exact_metrics_while_spark_script_is_still_running(
         "path.parent.mkdir(parents=True, exist_ok=True)\n"
         f"path.write_text({raw_metrics!r}, encoding='utf-8')\n"
         "deadline = time.monotonic() + 2.0\n"
-        "while not Path(os.environ['TEST_UPLOADED']).exists() and time.monotonic() < deadline:\n"
+        "while not Path(os.environ['SPARK_TEST_UPLOADED']).exists() and time.monotonic() < deadline:\n"
         "    time.sleep(0.01)\n"
-        "Path(os.environ['TEST_SCRIPT_DONE']).write_text('done', encoding='utf-8')\n",
+        "Path(os.environ['SPARK_TEST_SCRIPT_DONE']).write_text('done', encoding='utf-8')\n",
         encoding="utf-8",
     )
     sha = hashlib.sha256(script.read_bytes()).hexdigest()
@@ -1538,8 +1618,8 @@ def test_runner_uploads_exact_metrics_while_spark_script_is_still_running(
         "REMOTE_SPARK_JOB_NAME": "job-k8s",
         "REMOTE_SPARK_JOB_UID": "job-test-uid",
         "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
-        "TEST_UPLOADED": str(uploaded_marker),
-        "TEST_SCRIPT_DONE": str(script_done),
+        "SPARK_TEST_UPLOADED": str(uploaded_marker),
+        "SPARK_TEST_SCRIPT_DONE": str(script_done),
     }
     uploads: list[tuple[Path, bool, str]] = []
 
@@ -1618,7 +1698,7 @@ def test_runner_preserves_crlf_metrics_bytes_in_inflight_upload(
         "path.parent.mkdir(parents=True, exist_ok=True)\n"
         f"path.write_bytes({raw_bytes!r})\n"
         "deadline = time.monotonic() + 2.0\n"
-        "while not Path(os.environ['TEST_UPLOADED']).exists() and time.monotonic() < deadline:\n"
+        "while not Path(os.environ['SPARK_TEST_UPLOADED']).exists() and time.monotonic() < deadline:\n"
         "    time.sleep(0.01)\n",
         encoding="utf-8",
     )
@@ -1631,7 +1711,7 @@ def test_runner_preserves_crlf_metrics_bytes_in_inflight_upload(
         "REMOTE_SPARK_JOB_NAME": "job-k8s",
         "REMOTE_SPARK_JOB_UID": "job-test-uid",
         "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
-        "TEST_UPLOADED": str(uploaded_marker),
+        "SPARK_TEST_UPLOADED": str(uploaded_marker),
     }
     uploaded: list[str] = []
 
@@ -1688,7 +1768,7 @@ def test_runner_reuploads_final_metrics_after_content_cycles_back(
         "import os, time\n"
         "from pathlib import Path\n"
         "metrics = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
-        "state = Path(os.environ['TEST_UPLOAD_STATE'])\n"
+        "state = Path(os.environ['SPARK_TEST_UPLOAD_STATE'])\n"
         "raw_a = '{\"state\": \"A\"}'\n"
         "raw_b = '{\"state\": \"B\"}'\n"
         "def publish(raw):\n"
@@ -1717,7 +1797,7 @@ def test_runner_reuploads_final_metrics_after_content_cycles_back(
         "REMOTE_SPARK_JOB_NAME": "job-k8s",
         "REMOTE_SPARK_JOB_UID": "job-test-uid",
         "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
-        "TEST_UPLOAD_STATE": str(state_dir),
+        "SPARK_TEST_UPLOAD_STATE": str(state_dir),
     }
     uploads: list[str] = []
 
@@ -1803,7 +1883,7 @@ def test_runner_retries_final_metrics_after_ambiguous_upload_failure(
         "import os, time\n"
         "from pathlib import Path\n"
         "metrics = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
-        "state = Path(os.environ['TEST_UPLOAD_STATE'])\n"
+        "state = Path(os.environ['SPARK_TEST_UPLOAD_STATE'])\n"
         "raw_a = '{\"state\": \"A\"}'\n"
         "raw_b = '{\"state\": \"B\"}'\n"
         "def publish(raw):\n"
@@ -1832,7 +1912,7 @@ def test_runner_retries_final_metrics_after_ambiguous_upload_failure(
         "REMOTE_SPARK_JOB_NAME": "job-k8s",
         "REMOTE_SPARK_JOB_UID": "job-test-uid",
         "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
-        "TEST_UPLOAD_STATE": str(state_dir),
+        "SPARK_TEST_UPLOAD_STATE": str(state_dir),
     }
     uploads: list[str] = []
     remote = {"value": ""}
@@ -1899,7 +1979,7 @@ def test_runner_uploads_valid_metrics_when_script_fails_immediately(
 
     monkeypatch.setattr(runner_module, "upload_metrics_artifact", fake_upload_metrics_artifact)
 
-    with pytest.raises(RuntimeError, match="spark exploded after writing metrics"):
+    with pytest.raises(RuntimeError, match="exited with code 1"):
         run_kubernetes_spark_job([], env=env, root=root)
     assert uploaded == [raw_metrics]
 
@@ -1918,9 +1998,75 @@ def test_runner_uploads_valid_metrics_when_script_fails_immediately(
     bad_env["REMOTE_SPARK_SCRIPT_SHA256"] = hashlib.sha256(bad_script.read_bytes()).hexdigest()
     uploaded.clear()
 
-    with pytest.raises(KeyError, match="original script failure"):
+    with pytest.raises(RuntimeError, match="exited with code 1"):
         run_kubernetes_spark_job([], env=bad_env, root=root)
     assert uploaded == []
+
+
+def test_runner_subprocess_strips_kubernetes_auth_and_arbitrary_secret_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.adapters.kubernetes_spark_runner as runner_module
+
+    root = tmp_path / "source"
+    root.mkdir()
+    metrics_path = tmp_path / "runtime" / "spark_metrics.json"
+    child_env_path = tmp_path / "child-env.json"
+    script = root / "env_job.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(child_env_path)!r}).write_text(\n"
+        "    json.dumps({'env': dict(os.environ), 'argv': sys.argv[1:]}),\n"
+        "    encoding='utf-8',\n"
+        ")\n"
+        "path = Path(os.environ['REMOTE_SPARK_METRICS_PATH'])\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "path.write_text(json.dumps({'rows_written': 1}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    env = {
+        "REMOTE_SPARK_JOB_PATH": "env_job.py",
+        "REMOTE_SPARK_SCRIPT_SHA256": hashlib.sha256(script.read_bytes()).hexdigest(),
+        "REMOTE_SPARK_METRICS_PATH": str(metrics_path),
+        "REMOTE_SPARK_NAMESPACE": NAMESPACE,
+        "REMOTE_SPARK_ARTIFACT_CONFIGMAP": "job-metrics",
+        "REMOTE_SPARK_JOB_NAME": "job-k8s",
+        "REMOTE_SPARK_JOB_UID": "job-test-uid",
+        "REMOTE_SPARK_PAYLOAD_HASH": "b" * 64,
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1",
+        "KUBERNETES_SERVICE_PORT": "443",
+        "KUBERNETES_PORT_443_TCP": "tcp://10.96.0.1:443",
+        "TEST_SECRET_TOKEN": "leaked",
+        "AWS_SECRET_ACCESS_KEY": "leaked",
+        "SPARK_DRIVER_MEMORY": "512m",
+        "PATH": "/usr/local/bin:/usr/bin",
+    }
+    uploaded: list[str] = []
+
+    def fake_upload_metrics_artifact(metrics_json: str, **kwargs: Any) -> None:
+        del kwargs
+        uploaded.append(metrics_json)
+
+    monkeypatch.setattr(runner_module, "upload_metrics_artifact", fake_upload_metrics_artifact)
+
+    assert run_kubernetes_spark_job(["--flag"], env=env, root=root) == 0
+    child = json.loads(child_env_path.read_text(encoding="utf-8"))
+    child_env = child["env"]
+    assert child["argv"] == ["--flag"]
+    for blocked in (
+        "KUBERNETES_SERVICE_HOST",
+        "KUBERNETES_SERVICE_PORT",
+        "KUBERNETES_PORT_443_TCP",
+        "TEST_SECRET_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+    ):
+        assert blocked not in child_env
+    assert child_env["SPARK_DRIVER_MEMORY"] == "512m"
+    assert child_env["REMOTE_SPARK_METRICS_PATH"] == str(metrics_path)
+    assert child_env["PATH"] == "/usr/local/bin:/usr/bin"
+    assert uploaded == ['{"rows_written": 1}']
 
 
 def test_verify_job_script_and_metrics_validation_fail_closed(tmp_path: Path) -> None:
@@ -1960,28 +2106,26 @@ def test_verify_job_script_and_metrics_validation_fail_closed(tmp_path: Path) ->
     assert body["metadata"]["annotations"][JOB_UID_ANNOTATION] == "job-test-uid"
 
 
-def test_artifact_uploader_creates_and_updates_configmap_with_exact_metrics() -> None:
+def test_artifact_uploader_updates_precreated_configmap_with_exact_metrics() -> None:
     raw = '{ "rows_written" : 3, "countries" : ["DE", "US"] }'
+    existing = json.dumps(
+        {
+            "metadata": {
+                "resourceVersion": "7",
+                "labels": {POD_JOB_LABEL: "job-k8s"},
+                "annotations": {
+                    MANAGED_ANNOTATION: "true",
+                    PAYLOAD_HASH_ANNOTATION: "b" * 64,
+                    JOB_UID_ANNOTATION: "job-test-uid",
+                },
+            }
+        }
+    ).encode("utf-8")
     responses = iter(
         [
-            (201, b"{}"),
-            (409, b'{"message":"already exists"}'),
-            (
-                200,
-                json.dumps(
-                    {
-                        "metadata": {
-                            "resourceVersion": "7",
-                            "labels": {POD_JOB_LABEL: "job-k8s"},
-                            "annotations": {
-                                MANAGED_ANNOTATION: "true",
-                                PAYLOAD_HASH_ANNOTATION: "b" * 64,
-                                JOB_UID_ANNOTATION: "job-test-uid",
-                            },
-                        }
-                    }
-                ).encode("utf-8"),
-            ),
+            (200, existing),
+            (200, b"{}"),
+            (200, existing),
             (200, b"{}"),
         ]
     )
@@ -2011,16 +2155,33 @@ def test_artifact_uploader_creates_and_updates_configmap_with_exact_metrics() ->
         api_base_url="https://kubernetes.default.svc",
         sender=sender,
     )
-    assert [call[0] for call in calls] == ["POST", "POST", "GET", "PUT"]
-    assert calls[0][1].endswith(f"/api/v1/namespaces/{NAMESPACE}/configmaps")
-    assert calls[0][2] is not None
-    payload = json.loads(calls[0][2])
+    assert [call[0] for call in calls] == ["GET", "PUT", "GET", "PUT"]
+    assert calls[0][1].endswith(f"/api/v1/namespaces/{NAMESPACE}/configmaps/job-metrics")
+    assert calls[0][2] is None
+    payload = json.loads(calls[1][2] or "{}")
     assert payload["data"][METRICS_CONFIGMAP_KEY] == raw
-    put_payload = json.loads(calls[3][2] or "{}")
+    put_payload = json.loads(calls[1][2] or "{}")
     assert put_payload["metadata"]["resourceVersion"] == "7"
     assert put_payload["data"][METRICS_CONFIGMAP_KEY] == raw
 
+    def missing(method: str, url: str, body: str | None, headers: dict[str, str]):
+        del method, url, body, headers
+        return 404, b'{"message":"not found"}'
+
+    with pytest.raises(KubernetesArtifactUploadError, match="404"):
+        upload_metrics_artifact(
+            raw,
+            namespace=NAMESPACE,
+            configmap_name="job-metrics",
+            job_name="job-k8s",
+            payload_hash="b" * 64,
+            job_uid="job-test-uid",
+            api_base_url="https://kubernetes.default.svc",
+            sender=missing,
+        )
+
     def forbidden(method: str, url: str, body: str | None, headers: dict[str, str]):
+        del method, url, body, headers
         return 403, b'{"message":"forbidden"}'
 
     with pytest.raises(KubernetesArtifactUploadError, match="403"):
@@ -2034,6 +2195,108 @@ def test_artifact_uploader_creates_and_updates_configmap_with_exact_metrics() ->
             api_base_url="https://kubernetes.default.svc",
             sender=forbidden,
         )
+
+
+def test_submit_scopes_metrics_access_per_job_and_teardown_removes_it() -> None:
+    api = FakeKubernetesApi()
+    backend = _backend(api)
+    request = _request("run-scoped-rbac")
+
+    handle = backend.submit(request)
+
+    artifact_name = artifact_configmap_name(request.job_name)
+    role_name = artifact_role_name(request.job_name)
+    assert artifact_name in api.configmaps
+    precreated = api.configmaps[artifact_name]
+    assert precreated["data"] == {}
+    assert precreated["metadata"]["annotations"][MANAGED_ANNOTATION] == "true"
+    assert precreated["metadata"]["annotations"][PAYLOAD_HASH_ANNOTATION] == request.payload_hash
+    assert precreated["metadata"]["annotations"][JOB_UID_ANNOTATION] == handle.job_id
+    assert precreated["metadata"]["labels"][POD_JOB_LABEL] == request.job_name
+
+    role = api.roles[role_name]
+    assert role["rules"] == [
+        {
+            "apiGroups": [""],
+            "resources": ["configmaps"],
+            "resourceNames": [artifact_name],
+            "verbs": ["get", "update"],
+        }
+    ]
+    assert "create" not in role["rules"][0]["verbs"]
+    binding = api.rolebindings[role_name]
+    assert binding["roleRef"]["name"] == role_name
+    assert binding["subjects"] == [
+        {
+            "kind": "ServiceAccount",
+            "name": "dataops-harness-spark-runner",
+            "namespace": NAMESPACE,
+        }
+    ]
+
+    backend.teardown(handle)
+
+    assert api.jobs == {}
+    assert api.pods == {}
+    assert api.configmaps == {}
+    assert api.roles == {}
+    assert api.rolebindings == {}
+
+
+def test_submit_creates_suspended_job_builds_scope_before_unsuspend_and_cleans_on_failure() -> None:
+    api = FakeKubernetesApi()
+    backend = _backend(api)
+    request = _request("run-suspend-order")
+
+    backend.submit(request)
+
+    assert api.created_manifests[0]["spec"]["suspend"] is True
+    assert api.jobs[request.job_name]["spec"]["suspend"] is False
+    patch_idx = next(idx for idx, call in enumerate(api.calls) if call[2:4] == ["patch", "job"])
+    create_indices = [
+        idx
+        for idx, call in enumerate(api.calls)
+        if call[2:4] == ["create", "-f"]
+    ]
+    assert len(create_indices) == 4  # Job + Role + RoleBinding + ConfigMap
+    assert max(create_indices) < patch_idx
+
+    # If creating the Role fails after Job creation, the orphan suspended Job is torn down once.
+    failing_api = FakeKubernetesApi()
+    orig_run = failing_api.run
+    submit_scope_calls = 0
+
+    def fail_role_create(args: Sequence[str], *, input_text: str | None = None, timeout_seconds: float = 20.0):
+        nonlocal submit_scope_calls
+        argv = [str(item) for item in args]
+        if argv[2:4] == ["create", "-f"] and input_text and '"kind": "Role"' in input_text:
+            submit_scope_calls += 1
+            return KubectlResult(1, "", "Forbidden: simulated role create failure")
+        return orig_run(args, input_text=input_text, timeout_seconds=timeout_seconds)
+
+    failing_api.run = fail_role_create  # type: ignore[method-assign]
+    failing_backend = _backend(failing_api)
+    with pytest.raises(RemoteSparkTransportError, match="simulated role create failure"):
+        failing_backend.submit(_request("run-scope-fail"))
+    assert submit_scope_calls == 1
+    assert failing_api.jobs == {}
+    assert failing_api.pods == {}
+    assert failing_api.configmaps == {}
+    assert failing_api.roles == {}
+    assert failing_api.rolebindings == {}
+
+    # Replacement UID during unsuspend must be rejected without mutating the replacement Job.
+    race_api = FakeKubernetesApi()
+    race_backend = _backend(race_api)
+    race_req = _request("run-unsuspend-race")
+    race_handle = race_backend.submit(race_req)
+    replacement = copy.deepcopy(race_api.jobs[race_req.job_name])
+    replacement["metadata"]["uid"] = "uid-replacement"
+    replacement["spec"]["suspend"] = True
+    race_api.jobs[race_req.job_name] = replacement
+    with pytest.raises(RemoteSparkTransportError, match="replaced before unsuspend"):
+        race_backend._unsuspend_job(race_handle)
+    assert race_api.jobs[race_req.job_name]["spec"]["suspend"] is True
 
 
 def test_pod_config_rejects_reserved_or_unsafe_spec_values() -> None:

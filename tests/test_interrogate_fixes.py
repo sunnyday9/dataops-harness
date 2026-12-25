@@ -911,6 +911,7 @@ def test_f12_role_ceiling_cost_budget_extra_turns_and_pause_clock(tmp_path: Path
         workspace_root=ws, limits=pause_limits, now_fn=lambda: clock[0]
     )
     wt = RunWorktreeManager.create(ws, runs_dir, "run-f12-pause")
+    (wt / "dbt_project/models/marts/fct_daily_gmv.sql").write_text("SELECT 2\n", encoding="utf-8")
 
     class _PassVerifier:
         def __init__(self, verifier_runs_dir: Path) -> None:

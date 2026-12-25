@@ -6,6 +6,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from src.core.approval_store import exclusive_file_lock
+
+GIT_WORKTREE_TIMEOUT_SECONDS = 30.0
+
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 _ALLOWED_PATCH_MODES = frozenset({"100644", "100755"})
 _MODE_HEADER_RE = re.compile(
@@ -420,20 +424,44 @@ class RunWorktreeManager:
             raise ValueError(f"Workspace is not a git repository: {resolved}")
         return resolved
 
+    @staticmethod
+    def _git_common_dir(repo_root: Path) -> Path:
+        dot_git = repo_root / ".git"
+        if dot_git.is_dir():
+            return dot_git
+        if dot_git.is_file():
+            try:
+                content = dot_git.read_text(encoding="utf-8").strip()
+            except OSError:
+                return dot_git
+            if content.startswith("gitdir:"):
+                git_dir = (repo_root / content[len("gitdir:") :].strip()).resolve()
+                common_file = git_dir / "commondir"
+                try:
+                    common = common_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    common = ""
+                if common:
+                    return (git_dir / common).resolve()
+                return git_dir
+        return dot_git
+
     @classmethod
     def create(cls, workspace_dir: Path, runs_dir: Path, run_id: str) -> Path:
         """Create a clean detached git worktree at `runs/<run_id>/worktree` from `HEAD`."""
         repo_root = cls._ensure_git_repo(workspace_dir)
         wt = cls.worktree_path(runs_dir, run_id)
-        if wt.exists():
-            cls.cleanup(repo_root, wt)
-        wt.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(wt), "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        with exclusive_file_lock("worktree", cls._git_common_dir(repo_root)):
+            if wt.exists():
+                cls._cleanup_unlocked(repo_root, wt)
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(wt), "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=GIT_WORKTREE_TIMEOUT_SECONDS,
+            )
         return wt
 
     @staticmethod
@@ -442,6 +470,7 @@ class RunWorktreeManager:
             ["git", "-C", str(worktree_dir), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
             check=True,
             capture_output=True,
+            timeout=GIT_WORKTREE_TIMEOUT_SECONDS,
         )
         tokens = [tok.decode("utf-8", errors="replace") for tok in proc.stdout.split(b"\0") if tok]
         entries: list[tuple[str, str]] = []
@@ -495,6 +524,7 @@ class RunWorktreeManager:
                 ],
                 check=True,
                 capture_output=True,
+                timeout=GIT_WORKTREE_TIMEOUT_SECONDS,
             )
             diff_stdout = diff_proc.stdout.decode("utf-8", errors="replace")
             if diff_stdout.strip():
@@ -520,6 +550,7 @@ class RunWorktreeManager:
                 ],
                 check=False,
                 capture_output=True,
+                timeout=GIT_WORKTREE_TIMEOUT_SECONDS,
             )
             if untracked_proc.returncode not in (0, 1):
                 err_txt = untracked_proc.stderr.decode("utf-8", errors="replace").strip()
@@ -531,21 +562,37 @@ class RunWorktreeManager:
         return "\n".join(chunks) + ("\n" if chunks else "")
 
     @staticmethod
-    def cleanup(workspace_dir: Path, worktree_dir: Path) -> None:
-        """Remove `worktree_dir` cleanly from git worktree metadata and disk."""
-        repo_root = workspace_dir.resolve()
+    def _cleanup_unlocked(repo_root: Path, worktree_dir: Path) -> None:
         wt = worktree_dir.resolve()
-        subprocess.run(
-            ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt)],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=GIT_WORKTREE_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
         if wt.exists():
             shutil.rmtree(wt, ignore_errors=True)
-        subprocess.run(
-            ["git", "-C", str(repo_root), "worktree", "prune"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "prune"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=GIT_WORKTREE_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    @classmethod
+    def cleanup(cls, workspace_dir: Path, worktree_dir: Path) -> None:
+        """Remove `worktree_dir` cleanly from git worktree metadata and disk."""
+        repo_root = workspace_dir.resolve()
+        if not (repo_root / ".git").exists():
+            cls._cleanup_unlocked(repo_root, worktree_dir)
+            return
+        with exclusive_file_lock("worktree", cls._git_common_dir(repo_root)):
+            cls._cleanup_unlocked(repo_root, worktree_dir)

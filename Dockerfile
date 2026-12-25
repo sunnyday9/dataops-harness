@@ -25,7 +25,8 @@ COPY src/ ./src/
 COPY configs/ ./configs/
 COPY skills/ ./skills/
 
-RUN uv sync --frozen --no-dev --python /usr/local/bin/python3.12 \
+ARG UV_EXTRAS=""
+RUN uv sync --frozen --no-dev --python /usr/local/bin/python3.12 ${UV_EXTRAS} \
     && rm -rf /tmp/.cache/uv /root/.cache/uv
 
 RUN groupadd --gid 10001 dataops \

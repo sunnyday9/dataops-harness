@@ -219,15 +219,21 @@ two ServiceAccounts, and only namespace-scoped `Role`/`RoleBinding` resources:
 
 | ServiceAccount | Role verbs |
 | --- | --- |
-| `dataops-harness-spark-controller` | `batch/jobs`: `create`, `get`, `delete`; core `pods`: `get`, `list`, `delete`; core `pods/log`: `get`; core `configmaps`: `get`, `delete` |
-| `dataops-harness-spark-runner` | core `configmaps`: `create`, `get`, `update` |
+| `dataops-harness-spark-controller` | `batch/jobs`: `create`, `get`, `patch`, `delete`; core `pods`: `get`, `list`, `delete`; core `pods/log`: `get`; core `configmaps`: `create`, `get`, `update`, `delete`; `roles` and `rolebindings`: `create`, `get`, `delete` |
+| `dataops-harness-spark-runner` | no static Role; the controller creates a per-Job `Role` and `RoleBinding` granting core `configmaps`: `get`, `update` with `resourceNames: ["<job_name>-metrics"]` only |
 
 The controller ServiceAccount sets `automountServiceAccountToken: false`; local operators mint a
-short-lived token in `dataops-spark` and pass the restricted kubeconfig to the transport. The
-runner ServiceAccount mounts its token so the runner can upload the metrics ConfigMap through the
-Kubernetes REST API. There are no `ClusterRole`, `ClusterRoleBinding`, `pods/exec`, Secrets, or
-cross-namespace permissions. The kind gate asserts the manifest shape and verifies both positive
-and negative permissions live with `kubectl auth can-i --as`.
+short-lived token in `dataops-spark` and pass the restricted kubeconfig to the transport. At
+submit time the controller pre-creates an empty owned `<job_name>-metrics` ConfigMap plus a
+per-Job `Role` and `RoleBinding` scoped by `resourceNames` to that ConfigMap, and removes all
+three during teardown. The runner ServiceAccount mounts its token so the in-Pod runner can GET
+and PUT that pre-created ConfigMap through the Kubernetes REST API; it has no static
+namespace-wide `configmaps` permission and cannot create ConfigMaps. The runner executes the
+untrusted Spark script in an isolated subprocess with a minimal environment allowlist, so
+Kubernetes API variables and unrelated Secret environment variables never reach user code.
+There are no `ClusterRole`, `ClusterRoleBinding`, `pods/exec`, Secrets, or cross-namespace
+permissions. The kind gate asserts the manifest shape and verifies both positive and negative
+permissions live with `kubectl auth can-i --as`.
 
 ## Trusted pod configuration
 
@@ -257,6 +263,9 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
   before issuing the Job delete and caches them for the subsequent `fetch_logs`.
 - **`spark_metrics.json`**: the runner executes the configured Spark script, verifies the job
   path stays inside the container working directory, and optionally verifies `script_sha256`.
+  User code runs in a separate Python subprocess with a minimal environment allowlist that
+  excludes Kubernetes API variables and unrelated secret variables, and nonzero script exits
+  become bounded runner errors instead of crashing the runner process.
   After the script finishes, it requires the metrics file at `REMOTE_SPARK_METRICS_PATH`
   (default `/tmp/remote-spark/spark_metrics.json`), validates that it is a JSON object under
   900,000 bytes, and preserves the exact raw UTF-8 bytes, including CRLF line endings, without
@@ -270,11 +279,13 @@ a writable emptyDir at `/work/output` (`read_only=False`), sets `working_dir: /w
   authoritative content even when a response was lost after server-side apply. If the
   script raises after writing valid metrics, the runner performs a best-effort finalize/upload
   before re-raising the original script error; missing or invalid metrics never mask that error.
-  The runner POSTs a per-Job ConfigMap `<job_name>-metrics` through the Kubernetes REST API
-  (`/api/v1/namespaces/<ns>/configmaps`) using its ServiceAccount token and CA. On `409 Conflict`
-  it GETs the existing ConfigMap, verifies the `dataops-harness/remote-spark-job` label, payload
-  hash, and owning Job UID, and PUTs with the current `resourceVersion`. The ConfigMap stores the
-  exact raw JSON text under `data: {spark_metrics.json: "..."}` and is validated again on fetch.
+  The controller pre-creates the owned per-Job ConfigMap `<job_name>-metrics` and a
+  `resourceNames`-scoped `Role`/`RoleBinding` during submit. The runner GETs that ConfigMap
+  through the Kubernetes REST API (`/api/v1/namespaces/<ns>/configmaps/<job_name>-metrics`)
+  using its ServiceAccount token and CA, verifies the `dataops-harness/remote-spark-job` label,
+  payload hash, and owning Job UID, and PUTs with the current `resourceVersion`. The ConfigMap
+  stores the exact raw JSON text under `data: {spark_metrics.json: "..."}` and is validated again
+  on fetch.
 - **Lifecycle files**: terminal runs write `runs/<run_id>/remote_spark/<job_name>.log`,
   `<job_name>.metrics.json`, and `<job_name>.json` evidence. The `.metrics.json` file receives
   the exact raw bytes from the metrics ConfigMap when the transport exposes raw metrics (the
@@ -398,7 +409,7 @@ The job does not weaken or replace any existing `verify`, `ablation`, or `kind-a
 | `kubectl auth can-i` check fails | RBAC manifest was edited, applied to another namespace, or a ClusterRole was added. | Re-apply `deploy/k8s/spark-rbac.yaml`; keep rules equal to the least-privilege expectations in the table above and namespace `dataops-spark`. |
 | Pod stays `Pending` | Namespace/service account missing, resource requests exceed kind node capacity, or image tag not loaded. | Run `kubectl -n dataops-spark describe pod -l dataops-harness/remote-spark-job`; check ServiceAccount, events, and image preload. |
 | Pod exits before the action (`KUBERNETES_SPARK_ERROR`) | Script hash mismatch, job path escaped the working directory, Spark/JVM failure, or read-only path used for writes. | Read `kubectl -n dataops-spark logs <pod> -c spark`; keep script relative to the mounted ConfigMap, keep writes under `/tmp` or an emptyDir, and verify `script_sha256`. |
-| `KubernetesArtifactUploadError` in Pod logs | Runner ServiceAccount lacks `configmaps` `create/get/update`, `REMOTE_SPARK_*` env missing, or metrics JSON invalid/oversized. | Check runner RoleBinding and namespace, confirm the script writes `REMOTE_SPARK_METRICS_PATH` as a JSON object, and keep it under 900,000 bytes. |
+| `KubernetesArtifactUploadError` in Pod logs | Pre-created metrics ConfigMap is missing or foreign, the per-Job runner `RoleBinding` was not created, `REMOTE_SPARK_*` env is missing, or metrics JSON is invalid/oversized. | Inspect the Job's `<job_name>-metrics` ConfigMap and `<job_name>-metrics-writer` `Role`/`RoleBinding`; confirm the runner ServiceAccount matches the binding, the script writes `REMOTE_SPARK_METRICS_PATH` as a JSON object, and keep it under 900,000 bytes. |
 | Gate fails `Spark metrics ConfigMap ... was not produced` | Script did not finish the Spark action before cancel/timeout, or upload failed. | Inspect the captured Pod logs and diagnostic ConfigMap dump; increase `--hold-seconds` only if the action legitimately needs longer, and keep `--cancel-ready-timeout-seconds` above Spark startup + action time. |
 | Gate fails `belongs to a different Job payload` | Stale ConfigMap from another payload with the same name, or an external editor changed labels/annotations. | Delete the stale `<job_name>-metrics` ConfigMap in `dataops-spark` and rerun; do not reuse a Job name for a different payload. |
 | Submit reports `recovery identity check failed` or a create timeout | The API server accepted a Job but the client lost the response, or a same-name Job has conflicting annotations. | Inspect `kubectl -n dataops-spark get job <job_name> -o yaml`; a matching Job is adopted safely, while a conflicting Job must be investigated before retrying. |

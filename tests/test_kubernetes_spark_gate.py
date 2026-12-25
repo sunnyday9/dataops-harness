@@ -59,12 +59,20 @@ def test_validate_rbac_manifest_enforces_namespace_least_privilege(
         "create",
         "delete",
         "get",
+        "patch",
     ]
-    assert summary["rules"][gate.RUNNER_SERVICE_ACCOUNT]["core/configmaps"] == [
+    assert summary["rules"][gate.CONTROLLER_SERVICE_ACCOUNT]["core/configmaps"] == [
         "create",
+        "delete",
         "get",
         "update",
     ]
+    assert summary["rules"][gate.CONTROLLER_SERVICE_ACCOUNT]["rbac.authorization.k8s.io/roles"] == [
+        "create",
+        "delete",
+        "get",
+    ]
+    assert summary["rules"][gate.RUNNER_SERVICE_ACCOUNT] == {}
 
     documents = [doc for doc in yaml.safe_load_all(manifest.read_text(encoding="utf-8")) if doc]
 
@@ -86,17 +94,17 @@ def test_validate_rbac_manifest_enforces_namespace_least_privilege(
         for doc in broadened
         if doc["kind"] == "Role" and doc["metadata"]["name"] == gate.CONTROLLER_SERVICE_ACCOUNT
     )
-    controller_role["rules"][0]["verbs"].append("patch")
+    controller_role["rules"][0]["verbs"].append("deletecollection")
     with pytest.raises(AssertionError, match="least-privilege expectation"):
         gate.validate_rbac_manifest(_write_manifest(tmp_path, broadened))
 
     cross_namespace = copy.deepcopy(documents)
-    runner_role = next(
+    controller_role = next(
         doc
         for doc in cross_namespace
-        if doc["kind"] == "Role" and doc["metadata"]["name"] == gate.RUNNER_SERVICE_ACCOUNT
+        if doc["kind"] == "Role" and doc["metadata"]["name"] == gate.CONTROLLER_SERVICE_ACCOUNT
     )
-    runner_role["metadata"]["namespace"] = "default"
+    controller_role["metadata"]["namespace"] = "default"
     with pytest.raises(AssertionError, match="not scoped to namespace"):
         gate.validate_rbac_manifest(_write_manifest(tmp_path, cross_namespace))
 
@@ -261,16 +269,22 @@ def _fake_rbac_auth_exec(gate: ModuleType, *, flip: str | None = None):
     allowed = {
         (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "jobs", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "jobs", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "patch", "jobs", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "jobs", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "pods", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "list", "pods", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "pods", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "pods/log", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "configmaps", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "configmaps", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "update", "configmaps", gate.DEFAULT_NAMESPACE),
         (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "configmaps", gate.DEFAULT_NAMESPACE),
-        (gate.RUNNER_SERVICE_ACCOUNT, "create", "configmaps", gate.DEFAULT_NAMESPACE),
-        (gate.RUNNER_SERVICE_ACCOUNT, "get", "configmaps", gate.DEFAULT_NAMESPACE),
-        (gate.RUNNER_SERVICE_ACCOUNT, "update", "configmaps", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "roles", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "roles", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "roles", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "create", "rolebindings", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "get", "rolebindings", gate.DEFAULT_NAMESPACE),
+        (gate.CONTROLLER_SERVICE_ACCOUNT, "delete", "rolebindings", gate.DEFAULT_NAMESPACE),
     }
 
     def exec_fn(argv, input_text, timeout):  # type: ignore[no-untyped-def]
@@ -285,7 +299,11 @@ def _fake_rbac_auth_exec(gate: ModuleType, *, flip: str | None = None):
             if flip == f"{account}:{verb}:{resource}:{namespace}":
                 result = not result
         else:
-            result = verb == "create" and resource == "jobs" and namespace == gate.DEFAULT_NAMESPACE
+            result = (
+                verb == "create"
+                and resource in {"jobs", "configmaps", "roles", "rolebindings"}
+                and namespace == gate.DEFAULT_NAMESPACE
+            )
             if flip == "controller-create-jobs":
                 result = not result
         return _command(gate, stdout="yes\n" if result else "no\n")
@@ -567,7 +585,13 @@ def _valid_evidence(gate: ModuleType) -> dict[str, Any]:
         },
         "namespace_clean": {
             "ok": True,
-            "counts": {"jobs": 0, "pods": 0, "configmaps": 0},
+            "counts": {
+                "jobs": 0,
+                "pods": 0,
+                "configmaps": 0,
+                "roles": 0,
+                "rolebindings": 0,
+            },
         },
         "scenarios": scenarios,
         "baseline": {
@@ -648,3 +672,78 @@ def test_gate_text_artifact_writer_preserves_exact_bytes(
 
     assert path.read_bytes() == text.encode("utf-8")
     assert record["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_assert_no_remote_spark_resources_ignores_only_static_controller_rbac(
+    gate: ModuleType,
+) -> None:
+    def _kubectl(items_by_resource: dict[str, list[dict[str, Any]]]) -> Any:
+        class _Client:
+            def run(self, *args: str, timeout: float = 30.0) -> Any:
+                del timeout
+                return _command(gate, stdout=json.dumps({"items": items_by_resource[args[1]]}))
+
+        return _Client()
+
+    static_meta = {
+        "name": gate.CONTROLLER_SERVICE_ACCOUNT,
+        "labels": {
+            gate.NAME_LABEL: "dataops-harness",
+            gate.COMPONENT_LABEL: "remote-spark",
+        },
+    }
+    clean = gate.assert_no_remote_spark_resources(
+        _kubectl(
+            {
+                "jobs": [],
+                "pods": [],
+                "configmaps": [],
+                "roles": [{"metadata": static_meta}],
+                "rolebindings": [{"metadata": static_meta}],
+            }
+        ),
+        namespace=gate.DEFAULT_NAMESPACE,
+    )
+    assert clean["ok"] is True
+    assert clean["counts"] == {
+        "jobs": 0,
+        "pods": 0,
+        "configmaps": 0,
+        "roles": 0,
+        "rolebindings": 0,
+    }
+
+    with pytest.raises(AssertionError, match="roles/dsh-job-metrics-writer"):
+        gate.assert_no_remote_spark_resources(
+            _kubectl(
+                {
+                    "jobs": [],
+                    "pods": [],
+                    "configmaps": [],
+                    "roles": [
+                        {"metadata": static_meta},
+                        {"metadata": {"name": "dsh-job-metrics-writer", "labels": {}}},
+                    ],
+                    "rolebindings": [{"metadata": static_meta}],
+                }
+            ),
+            namespace=gate.DEFAULT_NAMESPACE,
+        )
+
+    managed_collision = {
+        "name": gate.CONTROLLER_SERVICE_ACCOUNT,
+        "labels": {**static_meta["labels"], gate.MANAGED_LABEL: "dataops-harness"},
+    }
+    with pytest.raises(AssertionError, match=f"rolebindings/{gate.CONTROLLER_SERVICE_ACCOUNT}"):
+        gate.assert_no_remote_spark_resources(
+            _kubectl(
+                {
+                    "jobs": [],
+                    "pods": [],
+                    "configmaps": [],
+                    "roles": [{"metadata": static_meta}],
+                    "rolebindings": [{"metadata": managed_collision}],
+                }
+            ),
+            namespace=gate.DEFAULT_NAMESPACE,
+        )
