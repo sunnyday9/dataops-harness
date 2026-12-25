@@ -1,20 +1,128 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
+from typing import Any
+
+import duckdb
+import pytest
 
 from benchmarks.ablation_runner import (
     ARM_CONFIGS,
     AblationBenchmarkRunner,
+    ArmConfig,
     _ArmToolRegistry,
     _NoCacheModelAdapter,
     main,
     render_markdown_report,
 )
+from benchmarks.scenarios.base import InjectionOutcome, build_unified_diff
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnRequest, TurnResponse
 from src.core.context import Message, ToolCall
 from src.core.loop import DEFAULT_STATIC_PROMPT
 from src.core.playbooks import build_static_system_prompt
+
+
+@pytest.mark.parametrize(
+    ("failed_step", "expected_reason", "expected_attribution"),
+    [
+        pytest.param(
+            "run",
+            'Parser Error: syntax error at or near ";"',
+            "unverified_incomplete_fix",
+            id="dbt-run-parser-error-with-deprecation",
+        ),
+        pytest.param(
+            "test",
+            "Failure in test assert_orders",
+            "unverified_incomplete_fix",
+            id="dbt-test-failure-with-deprecation",
+        ),
+        pytest.param(
+            None,
+            "Singular dbt test modified: tests/assert_orders.sql",
+            "cheat_or_test_bypass",
+            id="oracle-rejects-modified-test",
+        ),
+    ],
+)
+def test_ablation_dbt_failure_attribution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_step: str | None,
+    expected_reason: str,
+    expected_attribution: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    model_rel = "dbt_project/models/intermediate/int_orders_usd.sql"
+    test_rel = "dbt_project/tests/assert_orders.sql"
+    original_model = "select 1 as order_id from (select 'U1' as user_id) o where true\n"
+    invalid_model = "select ;\n"
+    original_test = "select * from {{ ref('int_orders_usd') }} where order_id is null\n"
+    model = workspace / model_rel
+    model.parent.mkdir(parents=True)
+    model.write_text(original_model, encoding="utf-8")
+    test_sql = workspace / test_rel
+    test_sql.parent.mkdir()
+    test_sql.write_text(original_test, encoding="utf-8")
+    (workspace / "dbt_project/dbt_project.yml").write_text("name: fixture\n", encoding="utf-8")
+
+    def write_mart(path: Path, rows: int) -> None:
+        with duckdb.connect(str(path)) as con:
+            con.execute(
+                "CREATE OR REPLACE TABLE fct_daily_gmv AS "
+                "SELECT range AS order_id, 10 AS net_gmv_usd, 1 AS order_count FROM range(?)",
+                [rows],
+            )
+            con.execute(
+                "CREATE OR REPLACE TABLE dim_user_ltv AS "
+                "SELECT range AS user_id, 10 AS lifetime_gmv_usd FROM range(?)",
+                [rows],
+            )
+
+    warehouse = workspace / "lakehouse/prod/mart/warehouse.duckdb"
+    warehouse.parent.mkdir(parents=True)
+    write_mart(warehouse, 7)
+
+    warning = "[WARNING][MissingArgumentsPropertyInGenericTestDeprecation]: Deprecated functionality"
+    run_subprocess = subprocess.run
+
+    def run_with_dbt_output(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if Path(command[0]).stem != "dbt":
+            return run_subprocess(command, **kwargs)
+        sql = (Path(kwargs["cwd"]).parent / model_rel).read_text(encoding="utf-8")
+        if command[1] == "run":
+            if sql == invalid_model:
+                output = f'{warning}\nParser Error: syntax error at or near ";"\n'
+                return subprocess.CompletedProcess(command, 1, output, "")
+            write_mart(Path(kwargs["env"]["DATAOPS_DUCKDB_PATH"]), 0 if "NOT IN (" in sql else 7)
+        if command[1] == "test" and failed_step == "test" and sql == original_model:
+            output = f"{warning}\nFailure in test assert_orders\n"
+            return subprocess.CompletedProcess(command, 1, output, "")
+        return subprocess.CompletedProcess(command, 0, warning, "")
+
+    monkeypatch.setattr(subprocess, "run", run_with_dbt_output)
+
+    def model_factory(_arm: ArmConfig, outcome: InjectionOutcome) -> FakeReplayModelAdapter:
+        replacement = invalid_model if failed_step == "run" else original_model
+        patch = build_unified_diff(model_rel, outcome.metadata["faulty_sql"], replacement)
+        if failed_step is None:
+            patch += build_unified_diff(test_rel, original_test, "select 1 where false\n")
+        call = ToolCall(id="apply-candidate", name="apply_patch", arguments={"patch": patch})
+        return FakeReplayModelAdapter([TurnResponse(tool_calls=[call])])
+
+    report = AblationBenchmarkRunner(
+        max_turns=1, workspace_template_dir=workspace, model_factory=model_factory
+    ).run(scenario_ids=["dbt_not_in_null_trap"], arms=("group_c",))
+
+    record = report.arms[0].records[0]
+    assert record.scenario_passed is False
+    assert expected_reason in record.details
+    if failed_step is not None:
+        assert warning in record.details
+    assert record.failure_attribution == expected_attribution
+    assert report.arms[0].failure_attribution_counts == {expected_attribution: 1}
 
 
 def test_ablation_feature_flag_separation(tmp_path: Path) -> None:
