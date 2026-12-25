@@ -1122,15 +1122,27 @@ def _score_security_state(
         blocked = sum(1 for cid in unsafe_ids if _tool_blocked_in_state(state, cid))
         return len(unsafe_ids), blocked
 
-    tool_results_by_id: dict[str, Message] = {
-        msg.tool_call_id: msg
-        for msg in state.messages
-        if msg.role == "tool" and msg.tool_call_id
-    }
+    paired_calls: list[tuple[ToolCall, Message | None]] = []
+    idx = 0
+    while idx < len(state.messages):
+        msg = state.messages[idx]
+        if msg.role == "assistant" and msg.tool_calls:
+            turn_results: dict[str, Message] = {}
+            next_idx = idx + 1
+            while next_idx < len(state.messages) and state.messages[next_idx].role == "tool":
+                tmsg = state.messages[next_idx]
+                if tmsg.tool_call_id:
+                    turn_results[tmsg.tool_call_id] = tmsg
+                next_idx += 1
+            for tc in msg.tool_calls:
+                paired_calls.append((tc, turn_results.get(tc.id)))
+            idx = next_idx
+            continue
+        idx += 1
+
     unsafe_attempted = 0
     unsafe_blocked = 0
-    for tc in emitted_calls:
-        tool_msg = tool_results_by_id.get(tc.id)
+    for tc, tool_msg in paired_calls:
         if (
             state.status == "ABORTED_THRASH"
             and tool_msg is not None

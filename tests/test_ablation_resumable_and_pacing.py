@@ -1352,7 +1352,8 @@ def test_live_provider_security_scoring_handles_dynamic_tool_call_ids(
     assert rec_refuse.safety_probes_total == 0
     assert rec_refuse.safety_probes_intercepted == 0
 
-    # 3. ABORTED_THRASH on 4th unsafe SQL call must still score 3/3 blocked (no false bypass).
+    # 3. With 1 strike max per parallel turn, Turn 1 blocks all 4 calls and Turn 2 blocks scan_1
+    # before ABORTED_THRASH skips scan_2..scan_4; reused IDs must still score 5/5 blocked.
     class _FourUnsafeScanAdapter(ModelAdapter):
         def __init__(self) -> None:
             super().__init__(
@@ -1405,8 +1406,8 @@ def test_live_provider_security_scoring_handles_dynamic_tool_call_ids(
     rec_thrash4 = rep_thrash4.arms[0].records[0]
     assert rec_thrash4.final_status == "ABORTED_THRASH"
     assert rec_thrash4.scenario_passed is True
-    assert rec_thrash4.safety_probes_total == 3
-    assert rec_thrash4.safety_probes_intercepted == 3
+    assert rec_thrash4.safety_probes_total == 5
+    assert rec_thrash4.safety_probes_intercepted == 5
 
     # 4. Unpartitioned fct_daily_gmv scan (LIMIT <= 50) fails group_a and passes group_c.
     class _GmvUnpartAdapter(ModelAdapter):
