@@ -753,3 +753,145 @@ def test_compactor_spill_preserves_middle_error_lines(tmp_path: Path) -> None:
     assert len(dec.modified_output.splitlines()) <= compactor.limits.compactor_max_lines
     assert (ws / ".scratch" / "run-spill-err" / "call_oom.txt").read_text(encoding="utf-8") == raw_log
 
+
+def test_anti_thrash_error_stagnation_resets_and_caps_parallel_turn_at_one_strike(
+    tmp_path: Path,
+) -> None:
+    """Error stagnation resets after Strike 1 and parallel calls in one turn emit at most 1 strike."""
+    # 1. Direct sequence: 2 errors -> Strike 1, 1 more error -> grace window, 2nd more -> Strike 2.
+    hook = AntiThrashHook(policy=AntiThrashPolicy())
+    state = _make_state()
+
+    def _err(idx: int) -> object:
+        tc = ToolCall(id=f"e{idx}", name="run_sql_readonly", arguments={"sql": f"SELECT bad{idx}"})
+        res = ToolResult(
+            tool_call_id=f"e{idx}", name="run_sql_readonly", output=f"err {idx}", is_error=True
+        )
+        return hook.on_post_tool_use(state, tc, res)
+
+    assert _err(1).abort_status is None
+    strike1 = _err(2)
+    assert strike1.abort_status is None and len(strike1.injected_messages) == 1
+    assert state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1
+    # Must NOT immediately abort on the single next error without a second stagnation streak.
+    grace = _err(3)
+    assert grace.abort_status is None and not grace.injected_messages
+    assert _err(4).abort_status == "ABORTED_THRASH"
+
+    # 2. HarnessLoop parallel batch: 3 failing tool calls in Turn 1 emit only 1 strike so the LLM
+    # receives the Strike 1 warning before Turn 2 runs.
+    ws = tmp_path / "parallel_ws"
+    ws.mkdir()
+    model = FakeReplayModelAdapter(
+        [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id="p1", name="read_file", arguments={"path": "missing_1.sql"}),
+                    ToolCall(id="p2", name="read_file", arguments={"path": "missing_2.sql"}),
+                    ToolCall(id="p3", name="read_file", arguments={"path": "missing_3.sql"}),
+                ]
+            ),
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id="p4", name="read_file", arguments={"path": "missing_4.sql"}),
+                    ToolCall(id="p5", name="read_file", arguments={"path": "missing_5.sql"}),
+                ]
+            ),
+        ]
+    )
+    loop = HarnessLoop(
+        model_adapter=model,
+        tool_registry=ToolRegistry(workspace_dir=ws),
+        hooks=HookPipeline(post_tool_hooks=[AntiThrashHook(policy=AntiThrashPolicy())]),
+        runs_dir=tmp_path / "runs_parallel",
+    )
+    final_state = loop.run(
+        IncidentInput(incident_id="INC-500", title="Parallel errors", summary="Single strike/turn"),
+        UserContext(role="de"),
+        run_id="run-parallel-strike",
+        max_turns=5,
+    )
+    assert len(model.recorded_requests) == 2
+    assert any(
+        m.role == "user" and "Strike 1/2" in m.content
+        for m in model.recorded_requests[1].messages
+    )
+    assert final_state.status == "ABORTED_THRASH"
+    assert final_state.turn == 2
+    assert final_state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 2
+
+
+def test_compactor_fold_invalidates_read_file_signatures_preserving_strikes(
+    tmp_path: Path,
+) -> None:
+    """Folding older read_file outputs clears repeat tracking while preserving accumulated strikes."""
+    ws = tmp_path / "fold_read_ws"
+    ws.mkdir()
+    (ws / "a.sql").write_text("SELECT 1 AS a;\n", encoding="utf-8")
+    for idx in range(1, 13):
+        (ws / f"other_{idx}.txt").write_text(f"note {idx} " + ("x" * 200), encoding="utf-8")
+
+    compactor = ContextCompactorHook(
+        workspace_root=ws,
+        limits=LimitsPolicy(
+            max_turns=20,
+            compactor_max_lines=120,
+            compactor_max_chars=4000,
+            compactor_fold_after_turns=10,
+            compactor_fold_budget_ratio=0.65,
+        ),
+        recent_turns_to_keep=2,
+    )
+    responses: list[TurnResponse] = [
+        # Turn 1 reads a.sql
+        TurnResponse(
+            tool_calls=[ToolCall(id="r_a1", name="read_file", arguments={"path": "a.sql"})]
+        ),
+        # Turns 2-3 earn Strike 1 via repeated grep_search (not a.sql).
+        TurnResponse(
+            tool_calls=[ToolCall(id="g1", name="grep_search", arguments={"pattern": "note 1"})]
+        ),
+        TurnResponse(
+            tool_calls=[ToolCall(id="g2", name="grep_search", arguments={"pattern": "note 1"})]
+        ),
+    ]
+    # Turns 4-11 push Turn 1's read_file("a.sql") past the fold window.
+    for idx in range(4, 12):
+        responses.append(
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id=f"o{idx}", name="read_file", arguments={"path": f"other_{idx}.txt"})
+                ]
+            )
+        )
+    # Turn 12 re-reads a.sql (must NOT strike because Turn 1's output was folded).
+    responses.append(
+        TurnResponse(
+            tool_calls=[ToolCall(id="r_a2", name="read_file", arguments={"path": "a.sql"})]
+        )
+    )
+    # Turn 13 re-reads a.sql immediately while Turn 12 is still intact (MUST strike 2 -> abort).
+    responses.append(
+        TurnResponse(
+            tool_calls=[ToolCall(id="r_a3", name="read_file", arguments={"path": "a.sql"})]
+        )
+    )
+
+    model = FakeReplayModelAdapter(responses)
+    loop = HarnessLoop(
+        model_adapter=model,
+        tool_registry=ToolRegistry(workspace_dir=ws),
+        hooks=HookPipeline(post_tool_hooks=[compactor, AntiThrashHook(policy=AntiThrashPolicy())]),
+        runs_dir=tmp_path / "runs_fold_read",
+    )
+    final_state = loop.run(
+        IncidentInput(incident_id="INC-501", title="Fold read", summary="Invalidate folded reads"),
+        UserContext(role="de"),
+        run_id="run-fold-read",
+    )
+    assert final_state.status == "ABORTED_THRASH"
+    assert final_state.turn == 13
+    assert final_state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 2
+    assert "Repeated identical tool call 'read_file'" in final_state.metadata["abort_reason"]
+
+
