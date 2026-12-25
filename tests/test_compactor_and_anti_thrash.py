@@ -893,5 +893,3 @@ def test_compactor_fold_invalidates_read_file_signatures_preserving_strikes(
     assert final_state.turn == 13
     assert final_state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 2
     assert "Repeated identical tool call 'read_file'" in final_state.metadata["abort_reason"]
-
-
