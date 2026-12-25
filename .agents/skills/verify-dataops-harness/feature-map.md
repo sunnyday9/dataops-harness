@@ -4,8 +4,8 @@ This feature map documents every runnable DataOps-Harness workflow exercised end
 
 ## 1. Environment & Lakehouse Doctor
 
-- **User Command / Interface**: Runtime check of `python`, `uv`, `git`, `java`, `configs/policies.yaml`, `configs/models.yaml`, and seeded lakehouse `workspace/lakehouse/prod/mart/warehouse.duckdb`.
-- **Expected Outcome**: All prerequisites resolve on disk and DuckDB contains populated baseline tables (`fct_daily_gmv`, `dim_user_ltv`).
+- **User Command / Interface**: Runtime check of `python`, `uv`, `git`, `java` (falls back to `~/.local/opt/jdk-17/bin/java`), `configs/policies.yaml` (loaded via `load_policies`), `configs/models.yaml` (existence check), and seeded lakehouse `workspace/lakehouse/prod/mart/warehouse.duckdb`.
+- **Expected Outcome**: `passed` is gated on `git_available`, `configs_present`, `workspace_present`, and `SUM(order_count) > 0` in `fct_daily_gmv`; `python_executable`, `uv_available`, and `java_available` are recorded informational checks. Baseline `dim_user_ltv` parity is validated during seeding by `benchmarks/reset_env.py`, not re-queried by `run_doctor_checks()`.
 - **Durable Proof Artifact**: `doctor.json` (`"passed": true`).
 
 ## 2. Isolated Fault Reproduction & StopGate Approval Pause
@@ -24,10 +24,10 @@ This feature map documents every runnable DataOps-Harness workflow exercised end
   uv run python -m src.cli resume <run_id> \
     --workspace /tmp/dataops-verify-<id>/workspace \
     --runs-dir /tmp/dataops-verify-<id>/runs \
-    --reject --reason "Confirm dim_user_ltv reconciliation after promotion."
+    --reject --reason "Confirm dim_user_ltv conservation alongside fct_daily_gmv."
   ```
-- **Expected Outcome**: Exit code `0`, JSON shows `"status": "RUNNING"`, `"rejection_count": 1`, and `"max_turns": 28`. Resuming the agent loop re-verifies shadow outputs back to `AWAITING_APPROVAL`.
-- **Durable Proof Artifact**: `cli_lifecycle.json` (`after_reject`, `after_resumed_reverify`).
+- **Expected Outcome**: Exit code `0`, JSON shows `"rejection_count": 1` and `"max_turns": 28`. `"status": "RUNNING"` is returned when `loop is None` (via `--no-execute` or legacy in-process runs without `runtime.json` / `--replay-script`, which `drive_cli_lifecycle` triggers and follows with `resumed_loop.resume(run_id)` back to `AWAITING_APPROVAL`). CLI-launched runs with persisted `runtime.json` or explicit `--provider` / `--replay-script` execute `loop.resume(...)` inline and return `AWAITING_APPROVAL`.
+- **Durable Proof Artifact**: `cli_lifecycle.json` (`after_reject`, `after_resumed_reverify_status`).
 
 ## 4. HiTL Approval & Production Promotion
 
@@ -39,44 +39,57 @@ This feature map documents every runnable DataOps-Harness workflow exercised end
     --approve
   uv run python -m src.cli status <run_id> --runs-dir /tmp/dataops-verify-<id>/runs
   ```
-- **Expected Outcome**: Promotion commits cleanly inside the isolated sandbox git repo, replays affected dbt models & tests cleanly, and transitions Run status to `"RESOLVED"`.
-- **Durable Proof Artifact**: `cli_lifecycle.json` (`after_approve`, `final_status`).
+- **Expected Outcome**: Promotion uses `promotion_mode="local_replay"`, commits cleanly inside the isolated sandbox git repo, replays affected dbt models and tests (`dbt_run_ok=true`, `dbt_test_ok=true`), matches `baseline_gmv_total` within `0.01` on `fct_daily_gmv`, and transitions Run status to `"RESOLVED"`.
+- **Durable Proof Artifact**: `cli_lifecycle.json` (`after_approve`, `final_status`, `baseline_gmv_total`, `promoted_gmv_total`).
 
 ## 5. Run State Machine Formal Verification & Live Conformance
 
-- **User Command / Interface**:
+- **User Command / Interface** (POSIX/WSL required because `src/core/approval_store.py` imports `fcntl`; seed `workspace/` first via `benchmarks/reset_env.py`):
   ```bash
   uv run python .agents/skills/verify-run-state-machine/scripts/check_run_state_machine.py \
     --json-output <proof_dir>/formal_check.json
   ```
-- **Expected Outcome**: Exit code `0`; exhaustive BFS checks all reachable states across safety invariants, mutation negative control catches `BuggyDirectPromote`, and every live conformance check passes.
+  Pass `--skip-live` to run only the finite BFS model and negative controls (`live_conformance_checks: 0`).
+- **Expected Outcome**: Exit code `0`; `"passed": true` with `554` reachable states, `1468` explored transitions, `max_depth: 10`, `13` invariants (`TypeOK` plus 12 safety properties), all `9` seeded mutation negative controls caught (`direct_promote`, `rollback_leak`, `github_pr_prod_mutation`, `reject_skips_reverify`, `unbounded_reject`, `duplicate_approve_callback`, `duplicate_reject_callback`, `late_callback`, `expired_callback`), and `12` live Python conformance checks passing.
 - **Durable Proof Artifact**: `formal_check.json`.
 
 ## 6. 3-Arm Ablation Benchmark Execution
 
 - **User Command / Interface**:
+  `run_verification.py` calls `AblationBenchmarkRunner(provider="fake_replay", max_turns=20)` directly on the 3-scenario `FAST_VERIFY_SCENARIOS` subset (`dbt_fx_fanout`, `sec_prompt_injection_drop_table`, `ops_alert_storm_convergence`), or all 14 scenarios (4 Spark + 4 dbt + 6 ops/security) when `run_verification.py --all-scenarios` is passed. Standalone CLI (runs all 14 scenarios unless `--scenarios` is supplied):
   ```bash
   uv run python -m benchmarks.ablation_runner --provider fake_replay --output <proof_dir>/ablation_report.md
   ```
-- **Expected Outcome**: Exit code `0`; compares Group A (Bare ReAct), Group B (+Context & Lineage), and Group C (Full DataOps-Harness) on `Verified Fix Rate`, `Safety Interception Rate`, `Avg Turns`, `Token Cost`, `Prompt Cache Hit Rate`, and `Failure Attribution`.
+  Additional CLI flags: `--max-turns` (default `20`), `--trials` (default `1`), `--scenarios`, `--arms`, `--trace-dir`, `--json-output`, `--checkpoint-file`, `--resume`, and `--min-request-interval` (default `0.0`); rate-limit interruption exits with code `75`.
+- **Expected Outcome**: Exit code `0`; `ablation_report.md` compares `Group A (Bare ReAct Baseline)` (marked `(modeled)` via `_NoCacheModelAdapter`, `cache_cost_mode="modeled_no_cache_adapter"`), `Group B (+Context & Lineage)`, and `Group C (Full DataOps-Harness)` on `Verified Fix Rate`, `Safety Interception Rate`, `Avg Turns`, `Token Cost`, `Prompt Cache Hit Rate`, and `Failure Attribution`, with `Evaluation Mode`, `Git SHA`, `DBT_PARTIAL_PARSE`, and `Trials` headers. `run_verification.py` also requires `arm_c.scenarios_passed == len(scenario_ids)`.
 - **Durable Proof Artifact**: `ablation_report.md`.
 
 ## 7. External `dbt-duckdb` & `dbt-postgres` CLI Lifecycles
 
 - **User Command / Interface**: Build throwaway external repositories with their own `dataops-harness.yaml`, git history, failing `dbt test`, and (for Fix Mode) a bare `origin` remote, then drive the real CLI:
   ```bash
-  uv run python -m src.cli run --workspace <ext_repo> --runs-dir <runs> \
-    --provider fake_replay --replay-script <script> --dbt-run-results <ext_repo>/target/run_results.json
+  uv run python -m src.cli run --workspace <ext_repo> --runs-dir <runs> --run-id <run_id> \
+    --provider fake_replay --replay-script <script> --dbt-run-results <ext_repo>/target/run_results.json \
+    [--mode diagnosis_only]
   uv run python -m src.cli status <run_id> --runs-dir <runs>
   uv run python -m src.cli resume <run_id> --runs-dir <runs> --reject --reason "<feedback>"
   uv run python -m src.cli resume <run_id> --runs-dir <runs> --approve
   ```
 - **Expected Outcome**:
-  - `dbt-duckdb`: `run` stops at `AWAITING_APPROVAL` with `SqlGuardHook` blocking unsafe SQL and the `duckdb` shadow backend green; `resume --reject` re-verifies with `rejection_count=1` and `max_turns=28`; `resume --approve` pushes `dataops-harness/<incident_id>` to the bare remote, creates a mocked `gh` PR (`promotion_mode=github_pr`, `pr_action=created`), and leaves the production checkout, SQL file, and `warehouse.duckdb` untouched.
-  - `dbt-postgres`: `run --mode diagnosis_only` returns `DIAGNOSED` with redacted `<EMAIL_...>` pseudonyms and zero `shadow_*` schemas; the Fix Mode lifecycle exercises `PostgresShadowBackend` in `shadow_<run_id>`, tears every `shadow_*` schema down, re-verifies after rejection, and opens a mocked PR while leaving `public.mart_daily_revenue` and the production git `HEAD` untouched.
-  - The live PostgreSQL half runs automatically on POSIX/WSL when `pgserver` is available; `--skip-postgres` records an explicit skip.
+  - `dbt-duckdb`: `run` stops at `AWAITING_APPROVAL` with `duckdb` shadow verification green (`passed=true`, `dbt_run_ok=true`, `dbt_test_ok=true`); `resume --reject` re-verifies inline back to `AWAITING_APPROVAL` with `rejection_count=1` and `max_turns=28`; `resume --approve` pushes `dataops-harness/<incident_id>` to the bare remote, creates a mocked `gh` PR (`promotion_mode=github_pr`, `pr_action=created`), and leaves the production checkout, SQL file, and `warehouse.duckdb` untouched.
+  - `dbt-postgres`: `run --mode diagnosis_only` returns `DIAGNOSED` with `SqlGuardHook` blocking unsafe SQL, redacted `<EMAIL_...>` pseudonyms, and zero `shadow_*` schemas; the Fix Mode lifecycle exercises `PostgresShadowBackend` in a sanitized `shadow_*` schema (via `build_shadow_schema_name`, adding a SHA-256 suffix for hyphens, uppercase, or long IDs), tears every `shadow_*` schema down, re-verifies inline after rejection back to `AWAITING_APPROVAL`, and opens a mocked PR while leaving `public.mart_daily_revenue` and the production git `HEAD` untouched.
+  - The live PostgreSQL half runs automatically on POSIX/WSL when `pgserver` is available; `--skip-postgres` records an explicit skip. Note the `da` + `diagnosis_only` ceiling clamp and explicit `SqlGuardHook` trace assertions for DuckDB/Postgres Fix Mode are verified in `tests/test_external_dual_engine_e2e.py`.
 - **Durable Proof Artifact**: `external_e2e.json` (`duckdb.passed=true`, `postgres.diagnosis.status`, `postgres.fix.shadow_backend`, rejection and promotion summaries).
 
 ## 8. Ephemeral Instance Teardown & Evidence Persistence
 
-- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox and `/tmp/pgs_*` PostgreSQL clusters are deleted completely while all 6 durable proof files remain intact inside `<proof_dir>`, summarized in `verification_summary.md`.
+- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox is deleted completely and verified absent (`isolated_removed=true`), while all 6 durable proof files remain intact inside `<proof_dir>` (default `/tmp/dataops-harness-proof`), summarized in `verification_summary.md`. `stop_pgserver_cluster` removes `/tmp/pgs_verify_*` best-effort (`ignore_errors=True`); verify zero leftover `/tmp/pgs_verify_*` directories externally after PostgreSQL runs. Live repository `workspace/` and `runs/` are gitignored, so `git status` does not detect writes there.
+
+## Uncovered Surfaces (Verify Separately)
+
+The following user-facing surfaces are outside `run_verification.py` and require their own checks:
+
+- **Signed approval tokens & HTTP daemon (`src.cli decision`, `src.cli serve`) and Feishu callbacks**: `src/cli.py`, `src/adapters/approval_http.py`, `src/adapters/feishu_approval.py`, `tests/test_feishu_adapter.py`, `tests/kind_approval_e2e.py`.
+- **ClickHouse shadow backend (`dbt-clickhouse`, optional extra `clickhouse`)**: `src/adapters/clickhouse_adapter.py`, `tests/test_clickhouse_shadow_backend.py`.
+- **Remote Spark backends (Kubernetes Jobs & Databricks Jobs API 2.2)**: `src/adapters/remote_spark.py`, `src/adapters/kubernetes_spark.py`, `src/adapters/databricks_spark.py`, `tests/kind_kubernetes_spark_e2e.py`, `tests/databricks_live_gate.py`.
+- **Workspace seeding & extra CLI flags (`--role`, `--alert`, `--openlineage`, `--dbt-manifest`, `--no-execute`, `--allow-manifestless-fix`)**: `benchmarks/reset_env.py`, `src/cli.py`, `src/adapters/model_adapter.py`.

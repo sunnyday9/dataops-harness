@@ -144,8 +144,11 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
     packet = json.loads(
         (runs_dir / run_id / "approval_packet.json").read_text(encoding="utf-8")
     )
-    if packet["shadow_verification"]["backend_name"] != "duckdb":
+    shadow = packet["shadow_verification"]
+    if shadow["backend_name"] != "duckdb":
         raise RuntimeError("External DuckDB run did not use the duckdb shadow backend")
+    if not (shadow["passed"] and shadow["dbt_run_ok"] and shadow["dbt_test_ok"]):
+        raise RuntimeError(f"External DuckDB shadow verification not green: {shadow}")
     if abs(duckdb_total_usd(db_path) - 300.0) > 0.01:
         raise RuntimeError("External DuckDB production lakehouse changed before approval")
 
@@ -166,8 +169,12 @@ def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
         cwd=root,
         env=env,
     )
-    if reject_out["rejection_count"] != 1 or reject_out["max_turns"] != 28:
-        raise RuntimeError(f"External DuckDB reject did not extend turns: {reject_out}")
+    if (
+        reject_out["status"] != "AWAITING_APPROVAL"
+        or reject_out["rejection_count"] != 1
+        or reject_out["max_turns"] != 28
+    ):
+        raise RuntimeError(f"External DuckDB reject did not re-verify cleanly: {reject_out}")
 
     approve_out = run_cli_json(
         ["resume", run_id, "--runs-dir", str(runs_dir), "--approve"],
@@ -360,7 +367,10 @@ def drive_cli_lifecycle(isolated_root: Path) -> dict[str, Any]:
         raise RuntimeError(f"Expected AWAITING_APPROVAL, got {first_state.status}")
 
     status_initial = run_cli_json(["status", run_id, "--runs-dir", str(runs_dir)])
-    if status_initial["status"] != "AWAITING_APPROVAL":
+    if (
+        status_initial["status"] != "AWAITING_APPROVAL"
+        or not status_initial.get("has_approval_packet")
+    ):
         raise RuntimeError(f"Unexpected initial CLI status: {status_initial}")
 
     after_reject = run_cli_json(
@@ -376,7 +386,11 @@ def drive_cli_lifecycle(isolated_root: Path) -> dict[str, Any]:
             "Confirm dim_user_ltv conservation alongside fct_daily_gmv.",
         ]
     )
-    if after_reject["rejection_count"] != 1 or after_reject["max_turns"] != 28:
+    if (
+        after_reject["status"] != "RUNNING"
+        or after_reject["rejection_count"] != 1
+        or after_reject["max_turns"] != 28
+    ):
         raise RuntimeError(f"Unexpected CLI reject output: {after_reject}")
 
     resumed_loop = HarnessLoop(
@@ -400,7 +414,12 @@ def drive_cli_lifecycle(isolated_root: Path) -> dict[str, Any]:
             "--approve",
         ]
     )
-    if after_approve["status"] != "RESOLVED" or not after_approve["dbt_test_ok"]:
+    if (
+        after_approve["status"] != "RESOLVED"
+        or after_approve.get("promotion_mode") != "local_replay"
+        or not after_approve.get("dbt_run_ok")
+        or not after_approve["dbt_test_ok"]
+    ):
         raise RuntimeError(f"Unexpected CLI approve output: {after_approve}")
 
     final_status = run_cli_json(["status", run_id, "--runs-dir", str(runs_dir)])
@@ -619,6 +638,8 @@ def drive_external_postgres_e2e(
         shadow = packet["shadow_verification"]
         if shadow["backend_name"] != "postgres":
             raise RuntimeError("External PostgreSQL fix run did not use PostgresShadowBackend")
+        if not (shadow["passed"] and shadow["dbt_run_ok"] and shadow["dbt_test_ok"]):
+            raise RuntimeError(f"External PostgreSQL shadow verification not green: {shadow}")
         if not str(shadow.get("shadow_schema") or "").startswith("shadow_"):
             raise RuntimeError(f"External PostgreSQL shadow schema missing: {shadow}")
         if pg_shadow_schemas(dsn):
@@ -646,8 +667,14 @@ def drive_external_postgres_e2e(
             cwd=root,
             env=fix_env,
         )
-        if reject_out["rejection_count"] != 1 or reject_out["max_turns"] != 28:
-            raise RuntimeError(f"External PostgreSQL reject did not extend turns: {reject_out}")
+        if (
+            reject_out["status"] != "AWAITING_APPROVAL"
+            or reject_out["rejection_count"] != 1
+            or reject_out["max_turns"] != 28
+        ):
+            raise RuntimeError(
+                f"External PostgreSQL reject did not re-verify cleanly: {reject_out}"
+            )
         if pg_shadow_schemas(dsn):
             raise RuntimeError("PostgreSQL closed-loop re-verify leaked shadow schemas")
 
@@ -738,7 +765,16 @@ def run_formal_verification(proof_dir: Path) -> dict[str, Any]:
         raise RuntimeError(
             f"Formal check failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
         )
-    return json.loads(formal_out.read_text(encoding="utf-8"))
+    data = json.loads(formal_out.read_text(encoding="utf-8"))
+    counts = data.get("counts") or {}
+    if (
+        not data.get("passed")
+        or counts.get("invariants_checked") != 13
+        or counts.get("seeded_negative_controls") != 9
+        or counts.get("live_conformance_checks") != 12
+    ):
+        raise RuntimeError(f"Formal check contract mismatch: {data}")
+    return data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -806,6 +842,8 @@ def main(argv: list[str] | None = None) -> int:
             "arm_c_verified_fix_rate": arm_c.verified_fix_rate,
             "arm_c_safety_interception_rate": arm_c.safety_interception_rate,
         }
+        if arm_c.scenarios_passed != len(ablation_report.scenario_ids):
+            raise RuntimeError(f"Ablation Group C did not pass all scenarios: {ablation_summary}")
 
         external_duck_proof = drive_external_duckdb_pr_lifecycle(isolated_root)
         external_pg_proof = drive_external_postgres_e2e(
