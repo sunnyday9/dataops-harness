@@ -25,9 +25,12 @@ from benchmarks.ablation_runner import (
     AblationCheckpoint,
     ArmConfig,
     RequestPacer,
+    _load_checkpoint,
     _make_rca_json,
     _NoCacheModelAdapter,
     _RatePacedModelAdapter,
+    _resolve_dbt_partial_parse,
+    _resolve_git_sha,
     _save_checkpoint_atomic,
     main,
     render_markdown_report,
@@ -1209,6 +1212,8 @@ def test_checkpoint_validation_symlinks_duplicate_scenarios_and_preflight_preser
         provider="gemini_free",
         model_name="gemini-3.5-flash-lite",
         max_turns=10,
+        git_sha=_resolve_git_sha(),
+        dbt_partial_parse=_resolve_dbt_partial_parse(),
         scenario_ids=["ops_alert_storm_convergence"],
         arms=["group_c"],
         created_at="2026-12-07T00:00:00Z",
@@ -1723,3 +1728,330 @@ def test_ops_hitl_isolates_local_errors_redacts_secrets_and_retains_session(
     assert len(session_ids) == 3
     assert all(session_ids)
     assert len(set(session_ids)) == 1
+
+
+def test_ablation_provenance_recorded_and_resume_rejects_drift_or_legacy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Checkpoint and report persist provenance and --resume rejects any drift or legacy nulls."""
+    monkeypatch.setenv("DBT_PARTIAL_PARSE", "true")
+    expected_sha = _resolve_git_sha()
+    assert expected_sha != "unknown"
+
+    ckpt_path = tmp_path / "prov_ckpt.json"
+    json_out = tmp_path / "prov_report.json"
+    md_out = tmp_path / "prov_report.md"
+
+    rc = main(
+        [
+            "--provider",
+            "fake_replay",
+            "--max-turns",
+            "10",
+            "--trials",
+            "1",
+            "--scenarios",
+            "ops_alert_storm_convergence",
+            "--arms",
+            "group_c",
+            "--checkpoint-file",
+            str(ckpt_path),
+            "--json-output",
+            str(json_out),
+            "--output",
+            str(md_out),
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+
+    ckpt_payload = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    report_payload = json.loads(json_out.read_text(encoding="utf-8"))
+    md_text = md_out.read_text(encoding="utf-8")
+    for payload in (ckpt_payload, report_payload):
+        assert payload["git_sha"] == expected_sha
+        assert payload["dbt_partial_parse"] == "true"
+        assert payload["trials"] == 1
+    assert "- **Trials (`--trials`)**: `1`" in md_text
+    assert f"- **Git SHA**: `{expected_sha}`" in md_text
+    assert "- **DBT_PARTIAL_PARSE**: `true`" in md_text
+
+    # Mismatched DBT_PARTIAL_PARSE fails with exit 2 and leaves checkpoint untouched.
+    snapshot = ckpt_path.read_bytes()
+    monkeypatch.setenv("DBT_PARTIAL_PARSE", "false")
+    rc_pp = main(
+        [
+            "--provider",
+            "fake_replay",
+            "--max-turns",
+            "10",
+            "--checkpoint-file",
+            str(ckpt_path),
+            "--resume",
+        ]
+    )
+    assert rc_pp == 2
+    assert "mismatch" in capsys.readouterr().err.lower()
+    assert ckpt_path.read_bytes() == snapshot
+
+    # Mismatched trials fails with exit 2 and leaves checkpoint untouched.
+    monkeypatch.setenv("DBT_PARTIAL_PARSE", "true")
+    rc_trials = main(
+        [
+            "--provider",
+            "fake_replay",
+            "--max-turns",
+            "10",
+            "--trials",
+            "2",
+            "--checkpoint-file",
+            str(ckpt_path),
+            "--resume",
+        ]
+    )
+    assert rc_trials == 2
+    assert "mismatch" in capsys.readouterr().err.lower()
+    assert ckpt_path.read_bytes() == snapshot
+
+    # Mismatched git_sha fails with exit 2 and leaves checkpoint untouched.
+    drifted_sha = tmp_path / "drifted_sha.json"
+    bad_sha_data = dict(ckpt_payload)
+    bad_sha_data["git_sha"] = "0000000000000000000000000000000000000000"
+    drifted_sha.write_text(json.dumps(bad_sha_data), encoding="utf-8")
+    drifted_before = drifted_sha.read_bytes()
+    rc_sha = main(
+        [
+            "--provider",
+            "fake_replay",
+            "--max-turns",
+            "10",
+            "--checkpoint-file",
+            str(drifted_sha),
+            "--resume",
+        ]
+    )
+    assert rc_sha == 2
+    assert "mismatch" in capsys.readouterr().err.lower()
+    assert drifted_sha.read_bytes() == drifted_before
+
+    # Legacy checkpoints missing git_sha / dbt_partial_parse parse and fail loudly with exit 2.
+    for missing_field in ("git_sha", "dbt_partial_parse"):
+        legacy_ckpt = tmp_path / f"legacy_missing_{missing_field}.json"
+        legacy_data = dict(ckpt_payload)
+        legacy_data.pop(missing_field)
+        legacy_ckpt.write_text(json.dumps(legacy_data), encoding="utf-8")
+        legacy_before = legacy_ckpt.read_bytes()
+        rc_legacy = main(
+            [
+                "--provider",
+                "fake_replay",
+                "--max-turns",
+                "10",
+                "--checkpoint-file",
+                str(legacy_ckpt),
+                "--resume",
+            ]
+        )
+        assert rc_legacy == 2
+        assert "mismatch" in capsys.readouterr().err.lower()
+        assert legacy_ckpt.read_bytes() == legacy_before
+
+    # --trials < 1 is rejected with exit 2.
+    for bad_trials in ("0", "-1"):
+        rc_bad = main(
+            [
+                "--provider",
+                "fake_replay",
+                "--trials",
+                bad_trials,
+                "--scenarios",
+                "ops_alert_storm_convergence",
+                "--arms",
+                "group_c",
+            ]
+        )
+        assert rc_bad == 2
+        assert "trials" in capsys.readouterr().err.lower()
+
+
+def test_ablation_multitrial_separates_traces_resumes_trial2_and_validates_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--trials 2 aggregates cleanly, isolates trial_1/trial_2 traces, resumes after 429, and rejects bad keys."""
+    ckpt_path = tmp_path / "mt_ckpt.json"
+    trace_dir = tmp_path / "mt_traces"
+    json_out = tmp_path / "mt_report.json"
+    md_out = tmp_path / "mt_report.md"
+
+    calls = [0]
+    fail_on_call = [True]
+    live_cfg = ProviderConfig(api_protocol="openai_chat", model="gemini-3.5-flash-lite")
+
+    def _trial2_429_adapter(
+        provider_name: str | None = None,
+        config_path: Path | None = None,
+        replay_responses: Any = None,
+        client: Any = None,
+    ) -> ModelAdapter:
+        del provider_name, config_path, client
+        calls[0] += 1
+        # Trial 1 dispatches 1 Run (1 adapter call) for group_c on ops_alert_storm_convergence.
+        if fail_on_call[0] and calls[0] == 2:
+            return _FailingModelAdapter(
+                lambda: _FakeRateLimitError("429 RESOURCE_EXHAUSTED", status_code=429),
+                config=live_cfg,
+            )
+        return FakeReplayModelAdapter(responses=replay_responses or [], config=live_cfg)
+
+    monkeypatch.setattr(ablation_mod, "build_model_adapter", _trial2_429_adapter)
+
+    rc1 = main(
+        [
+            "--provider",
+            "gemini_free",
+            "--max-turns",
+            "10",
+            "--trials",
+            "2",
+            "--scenarios",
+            "ops_alert_storm_convergence",
+            "--arms",
+            "group_c",
+            "--checkpoint-file",
+            str(ckpt_path),
+            "--trace-dir",
+            str(trace_dir),
+            "--json-output",
+            str(json_out),
+            "--output",
+            str(md_out),
+        ]
+    )
+    assert rc1 == EXIT_RATE_LIMITED
+    _ = capsys.readouterr()
+
+    partial_ckpt = AblationCheckpoint.model_validate_json(ckpt_path.read_text(encoding="utf-8"))
+    assert partial_ckpt.status == "rate_limited"
+    assert partial_ckpt.trials == 2
+    assert partial_ckpt.interrupted_pair == {
+        "scenario_id": "ops_alert_storm_convergence",
+        "arm_id": "group_c",
+        "trial_index": "2",
+    }
+    assert set(partial_ckpt.completed_records) == {
+        "ops_alert_storm_convergence::group_c::trial1"
+    }
+    partial_md = md_out.read_text(encoding="utf-8")
+    assert "1/2 PASS, 1 PENDING" in partial_md
+
+    # Resume finishes trial 2 without re-running trial 1 (only 1 new adapter call).
+    fail_on_call[0] = False
+    calls[0] = 0
+    rc2 = main(
+        [
+            "--provider",
+            "gemini_free",
+            "--max-turns",
+            "10",
+            "--trials",
+            "2",
+            "--checkpoint-file",
+            str(ckpt_path),
+            "--trace-dir",
+            str(trace_dir),
+            "--json-output",
+            str(json_out),
+            "--output",
+            str(md_out),
+            "--resume",
+        ]
+    )
+    assert rc2 == 0
+    _ = capsys.readouterr()
+    assert calls[0] == 1
+
+    final_ckpt = AblationCheckpoint.model_validate_json(ckpt_path.read_text(encoding="utf-8"))
+    assert final_ckpt.status == "completed"
+    assert set(final_ckpt.completed_records) == {
+        "ops_alert_storm_convergence::group_c::trial1",
+        "ops_alert_storm_convergence::group_c::trial2",
+    }
+
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert payload["completed_pairs"] == 2
+    assert payload["total_pairs"] == 2
+    arm_c = payload["arms"][0]
+    assert arm_c["scenarios_total"] == 2
+    assert arm_c["scenarios_passed"] == 2
+    recs = arm_c["records"]
+    assert [r["trial_index"] for r in recs] == [1, 2]
+    t1_trace = Path(recs[0]["trace_paths"][0])
+    t2_trace = Path(recs[1]["trace_paths"][0])
+    assert t1_trace.is_file() and t2_trace.is_file()
+    assert t1_trace != t2_trace
+    assert "trial_1" in t1_trace.parts
+    assert "trial_2" in t2_trace.parts
+
+    final_md = md_out.read_text(encoding="utf-8")
+    assert "PASS (2/2) [avg" in final_md
+    assert "`ops_alert_storm_convergence` / `group_c` / trial 1" in final_md
+    assert "`ops_alert_storm_convergence` / `group_c` / trial 2" in final_md
+
+    # _load_checkpoint rejects invalid trial_index and mismatched ::trialN key.
+    bad_idx_path = tmp_path / "bad_trial_idx.json"
+    bad_idx_data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    bad_idx_data["completed_records"]["ops_alert_storm_convergence::group_c::trial1"][
+        "trial_index"
+    ] = 3
+    bad_idx_path.write_text(json.dumps(bad_idx_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="trial_index"):
+        _load_checkpoint(bad_idx_path)
+
+    bad_key_path = tmp_path / "bad_trial_key.json"
+    bad_key_data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    rec_t2 = bad_key_data["completed_records"].pop(
+        "ops_alert_storm_convergence::group_c::trial2"
+    )
+    bad_key_data["completed_records"]["ops_alert_storm_convergence::group_c"] = rec_t2
+    bad_key_path.write_text(json.dumps(bad_key_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="record key"):
+        _load_checkpoint(bad_key_path)
+
+
+def test_ablation_report_labels_modeled_no_cache_adapter_only_for_uncached_arms() -> None:
+    """Group A reports mark cache/cost as modeled via _NoCacheModelAdapter; Group C does not."""
+    runner = AblationBenchmarkRunner(provider="fake_replay", max_turns=10)
+    rep_ac = runner.run(
+        scenario_ids=["ops_alert_storm_convergence"],
+        arms=("group_a", "group_c"),
+    )
+    by_arm = {arm.arm_id: arm for arm in rep_ac.arms}
+    assert by_arm["group_a"].cache_cost_mode == "modeled_no_cache_adapter"
+    assert by_arm["group_c"].cache_cost_mode == "reported"
+
+    md_ac = render_markdown_report(rep_ac)
+    assert "modeled via `_NoCacheModelAdapter` (not upstream-measured)" in md_ac
+    assert "`modeled_via_NoCacheModelAdapter` (not upstream-measured)" in md_ac
+    assert ARM_CONFIGS["group_a"].label in md_ac
+    group_a_row = next(
+        line for line in md_ac.splitlines() if line.startswith(f"| {ARM_CONFIGS['group_a'].label} |")
+    )
+    assert group_a_row.count(" (modeled)") == 2
+    # Group C row must not be tagged (modeled).
+    group_c_row = next(
+        line for line in md_ac.splitlines() if line.startswith(f"| {ARM_CONFIGS['group_c'].label} |")
+    )
+    assert "(modeled)" not in group_c_row
+
+    rep_c = runner.run(
+        scenario_ids=["ops_alert_storm_convergence"],
+        arms=("group_c",),
+    )
+    assert rep_c.arms[0].cache_cost_mode == "reported"
+    md_c = render_markdown_report(rep_c)
+    assert "_NoCacheModelAdapter" not in md_c
+    assert "(modeled)" not in md_c

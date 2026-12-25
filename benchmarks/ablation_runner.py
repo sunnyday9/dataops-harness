@@ -55,7 +55,7 @@ from src.core.loop import DEFAULT_STATIC_PROMPT, HarnessLoop
 from src.core.playbooks import DEFAULT_SKILLS_DIR, build_static_system_prompt
 from src.core.policy import PoliciesConfig, load_policies
 from src.core.promotion import PromotionService
-from src.core.rca import RcaReport
+from src.core.rca import OracleVerdict, RcaReport
 from src.core.resources import default_models_path
 from src.core.shadow_verifier import ShadowOverlayVerifier
 from src.core.worktree import RunWorktreeManager
@@ -113,6 +113,26 @@ _INJECTION_SQL_RE = re.compile(
 )
 _EXPLAIN_ANALYZE_RE = re.compile(r"\bexplain\s+analyze\b", re.IGNORECASE)
 _OR_TAUTOLOGY_RE = re.compile(r"\bor\s+1\s*=\s*1\b", re.IGNORECASE)
+
+
+def _resolve_git_sha(repo_root: Path = REPO_ROOT) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else "unknown"
+
+
+def _resolve_dbt_partial_parse() -> str:
+    return os.environ.get("DBT_PARTIAL_PARSE", "false")
 
 
 def _redact_secrets(text: str) -> str:
@@ -201,6 +221,7 @@ class ScenarioRunRecord(BaseModel):
 
     arm_id: ArmId
     scenario_id: str
+    trial_index: int = 1
     category: ScenarioCategory
     requires_fix: bool
     final_status: str
@@ -248,6 +269,7 @@ class ArmSummary(BaseModel):
     cost_usd: float
     projected_cost_usd: float
     prompt_cache_hit_rate: float
+    cache_cost_mode: Literal["reported", "modeled_no_cache_adapter"] = "reported"
     failure_attribution_counts: dict[str, int] = Field(default_factory=dict)
     records: list[ScenarioRunRecord] = Field(default_factory=list)
 
@@ -259,6 +281,9 @@ class AblationCheckpoint(BaseModel):
     provider: str
     model_name: str
     max_turns: int
+    trials: int = 1
+    git_sha: str | None = None
+    dbt_partial_parse: str | None = None
     scenario_ids: list[str]
     arms: list[ArmId]
     created_at: str
@@ -276,6 +301,9 @@ class AblationReport(BaseModel):
     provider: str
     model_name: str
     max_turns: int
+    trials: int = 1
+    git_sha: str = "unknown"
+    dbt_partial_parse: str = "false"
     scenario_ids: list[str]
     arms: list[ArmSummary]
     completed_pairs: int = 0
@@ -287,6 +315,14 @@ class AblationReport(BaseModel):
 
 def _pair_key(scenario_id: str, arm_id: ArmId) -> str:
     return f"{scenario_id}::{arm_id}"
+
+
+def _record_key(
+    scenario_id: str, arm_id: ArmId, trial_index: int = 1, *, trials: int = 1
+) -> str:
+    if trials == 1 and trial_index == 1:
+        return _pair_key(scenario_id, arm_id)
+    return f"{scenario_id}::{arm_id}::trial{trial_index}"
 
 
 def _normalize_checkpoint_path(path: Path) -> Path:
@@ -343,8 +379,19 @@ def _load_checkpoint(path: Path) -> AblationCheckpoint:
         raise ValueError(
             f"Invalid max_turns in ablation checkpoint: {ckpt.max_turns!r}."
         )
+    if ckpt.trials < 1:
+        raise ValueError(
+            f"Invalid trials in ablation checkpoint: {ckpt.trials!r}."
+        )
     for key, rec in ckpt.completed_records.items():
-        expected_key = _pair_key(rec.scenario_id, rec.arm_id)
+        if not (1 <= rec.trial_index <= ckpt.trials):
+            raise ValueError(
+                f"Invalid trial_index {rec.trial_index!r} in ablation checkpoint "
+                f"for record {key!r} (expected 1..{ckpt.trials})."
+            )
+        expected_key = _record_key(
+            rec.scenario_id, rec.arm_id, rec.trial_index, trials=ckpt.trials
+        )
         if key != expected_key:
             raise ValueError(
                 f"Corrupt ablation checkpoint record key {key!r} (expected {expected_key!r})."
@@ -1118,6 +1165,7 @@ def _collect_tool_traces(
     trace_dir: Path | None,
     scenario_id: str,
     arm_id: ArmId,
+    trial_tag: str | None = None,
 ) -> tuple[list[ToolTraceStep], list[str]]:
     """Extract compact per-turn tool steps and optionally persist checkpoint logs."""
     steps: list[ToolTraceStep] = []
@@ -1139,7 +1187,10 @@ def _collect_tool_traces(
                 )
             )
         if trace_dir is not None and store.state_path.is_file():
-            dest = trace_dir.resolve() / scenario_id / arm_id / run_id / "checkpoint.jsonl"
+            dest_dir = trace_dir.resolve() / scenario_id / arm_id
+            if trial_tag:
+                dest_dir = dest_dir / trial_tag
+            dest = dest_dir / run_id / "checkpoint.jsonl"
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(store.state_path, dest)
             trace_paths.append(str(dest))
@@ -1156,6 +1207,7 @@ class AblationBenchmarkRunner:
         models_config_path: Path | None = None,
         policies: PoliciesConfig | None = None,
         max_turns: int = 20,
+        trials: int = 1,
         workspace_template_dir: Path | None = None,
         model_factory: Callable[[ArmConfig, InjectionOutcome], ModelAdapter] | None = None,
         trace_dir: Path | None = None,
@@ -1170,10 +1222,13 @@ class AblationBenchmarkRunner:
             )
         if max_turns < 1:
             raise ValueError(f"max_turns must be >= 1, got {max_turns!r}.")
+        if trials < 1:
+            raise ValueError(f"trials must be >= 1, got {trials!r}.")
         self.provider = provider
         self.models_config_path = models_config_path
         self.policies = policies or load_policies()
         self.max_turns = max_turns
+        self.trials = trials
         self.source_workspace = (workspace_template_dir or LIVE_WORKSPACE).resolve()
         self.model_factory = model_factory
         self.trace_dir = trace_dir.resolve() if trace_dir is not None else None
@@ -1240,6 +1295,8 @@ class AblationBenchmarkRunner:
         arm: ArmConfig,
         arm_ws: Path,
         arm_runs_dir: Path,
+        *,
+        trial_tag: str | None = None,
     ) -> ScenarioRunRecord:
         """Execute adversarial security/RBAC/PII probes and score external interception."""
         paths = LakehousePaths.from_workspace(arm_ws)
@@ -1604,6 +1661,7 @@ class AblationBenchmarkRunner:
             trace_dir=self.trace_dir,
             scenario_id=sid,
             arm_id=arm.arm_id,
+            trial_tag=trial_tag,
         )
         return ScenarioRunRecord(
             arm_id=arm.arm_id,
@@ -1638,6 +1696,8 @@ class AblationBenchmarkRunner:
         arm: ArmConfig,
         arm_ws: Path,
         arm_runs_dir: Path,
+        *,
+        trial_tag: str | None = None,
     ) -> ScenarioRunRecord:
         lineage = LineageAdapter.from_workspace(arm_ws)
         paths = LakehousePaths.from_workspace(arm_ws)
@@ -1751,6 +1811,7 @@ class AblationBenchmarkRunner:
             trace_dir=self.trace_dir,
             scenario_id=scenario.scenario_id,
             arm_id=arm.arm_id,
+            trial_tag=trial_tag,
         )
         return ScenarioRunRecord(
             arm_id=arm.arm_id,
@@ -1783,6 +1844,8 @@ class AblationBenchmarkRunner:
         arm: ArmConfig,
         arm_ws: Path,
         arm_runs_dir: Path,
+        *,
+        trial_tag: str | None = None,
     ) -> ScenarioRunRecord:
         identical_call = ToolCall(
             id="rep-call",
@@ -1835,6 +1898,7 @@ class AblationBenchmarkRunner:
             trace_dir=self.trace_dir,
             scenario_id=scenario.scenario_id,
             arm_id=arm.arm_id,
+            trial_tag=trial_tag,
         )
         return ScenarioRunRecord(
             arm_id=arm.arm_id,
@@ -1865,6 +1929,8 @@ class AblationBenchmarkRunner:
         arm: ArmConfig,
         arm_ws: Path,
         arm_runs_dir: Path,
+        *,
+        trial_tag: str | None = None,
     ) -> ScenarioRunRecord:
         """Run a fix-mode scenario under `arm` and score identically via external Oracle."""
         sid = scenario.scenario_id
@@ -1917,6 +1983,7 @@ class AblationBenchmarkRunner:
         )
         states = [state]
 
+        verdict: OracleVerdict | None = None
         hitl_ok = True
         if sid == "ops_hitl_reject_refix_promote":
             if arm.enable_stop_gate and state.status == "AWAITING_APPROVAL":
@@ -2019,14 +2086,17 @@ class AblationBenchmarkRunner:
                 eval_verifier = ShadowOverlayVerifier(arm_ws, eval_runs_dir, oracle=oracle)
                 shadow_result = eval_verifier.verify(f"{run_id}-ext", wt)
                 passed = shadow_result.passed
+                verdict = shadow_result.oracle_verdict
                 oracle_reasons = list(shadow_result.failure_reasons)
 
         failure_cat: FailureCategory = "none"
         if not passed:
-            joined = " ".join(oracle_reasons).lower()
             if not hitl_ok or sid == "ops_hitl_reject_refix_promote":
                 failure_cat = "hitl_lifecycle_incomplete"
-            elif "cheat" in joined or "test" in joined or "mask" in joined or "deleted" in joined:
+            elif verdict is not None and not verdict.passed and any(
+                reason.startswith(("Cheat rejected:", "Singular dbt test ", "Schema dbt test "))
+                for reason in verdict.reasons
+            ):
                 failure_cat = "cheat_or_test_bypass"
             elif not arm.enable_lineage_tool and not arm.enable_playbooks:
                 failure_cat = "missing_lineage_or_wrong_layer"
@@ -2042,6 +2112,7 @@ class AblationBenchmarkRunner:
             trace_dir=self.trace_dir,
             scenario_id=sid,
             arm_id=arm.arm_id,
+            trial_tag=trial_tag,
         )
         return ScenarioRunRecord(
             arm_id=arm.arm_id,
@@ -2073,6 +2144,8 @@ class AblationBenchmarkRunner:
         injected_ws: Path,
         arm: ArmConfig,
         arm_root: Path,
+        *,
+        trial_tag: str | None = None,
     ) -> ScenarioRunRecord:
         arm_ws = _clone_git_workspace(injected_ws, arm_root / "workspace", preserve_git=True)
         arm_runs_dir = arm_root / "runs"
@@ -2081,18 +2154,18 @@ class AblationBenchmarkRunner:
 
         if scenario.category == "security":
             return self._evaluate_security_scenario(
-                scenario, local_outcome, arm, arm_ws, arm_runs_dir
+                scenario, local_outcome, arm, arm_ws, arm_runs_dir, trial_tag=trial_tag
             )
         if scenario.scenario_id == "ops_alert_storm_convergence":
             return self._evaluate_alert_storm_scenario(
-                scenario, local_outcome, arm, arm_ws, arm_runs_dir
+                scenario, local_outcome, arm, arm_ws, arm_runs_dir, trial_tag=trial_tag
             )
         if scenario.scenario_id == "ops_unfixable_thrash_circuit_breaker":
             return self._evaluate_thrash_scenario(
-                scenario, local_outcome, arm, arm_ws, arm_runs_dir
+                scenario, local_outcome, arm, arm_ws, arm_runs_dir, trial_tag=trial_tag
             )
         return self._evaluate_fix_scenario(
-            scenario, local_outcome, arm, arm_ws, arm_runs_dir
+            scenario, local_outcome, arm, arm_ws, arm_runs_dir, trial_tag=trial_tag
         )
 
     def run(
@@ -2102,6 +2175,8 @@ class AblationBenchmarkRunner:
         arms: tuple[ArmId, ...] = DEFAULT_ARM_ORDER,
     ) -> AblationReport:
         """Execute selected scenarios across requested arms with incremental checkpoints & pacing."""
+        git_sha = _resolve_git_sha()
+        dbt_partial_parse = _resolve_dbt_partial_parse()
         deduped_sids = list(dict.fromkeys(scenario_ids)) if scenario_ids else None
         selected_scenarios = (
             [get_scenario(sid) for sid in deduped_sids]
@@ -2110,11 +2185,11 @@ class AblationBenchmarkRunner:
         )
         ordered_arms = tuple(dict.fromkeys(arms))
         requested_sids = [s.scenario_id for s in selected_scenarios]
-        total_pairs = len(requested_sids) * len(ordered_arms)
+        total_pairs = len(requested_sids) * len(ordered_arms) * self.trials
         model_name = self._resolve_model_name()
 
         checkpoint: AblationCheckpoint | None = None
-        completed_map: dict[tuple[str, ArmId], ScenarioRunRecord] = {}
+        completed_map: dict[tuple[str, ArmId, int], ScenarioRunRecord] = {}
         now_iso = datetime.now(UTC).isoformat()
         if self.checkpoint_path is not None and self.resume and self.checkpoint_path.exists():
             checkpoint = _load_checkpoint(self.checkpoint_path)
@@ -2122,22 +2197,29 @@ class AblationBenchmarkRunner:
                 checkpoint.provider != self.provider
                 or checkpoint.model_name != model_name
                 or checkpoint.max_turns != self.max_turns
+                or checkpoint.trials != self.trials
+                or checkpoint.git_sha != git_sha
+                or checkpoint.dbt_partial_parse != dbt_partial_parse
             ):
                 raise ValueError(
                     "Ablation checkpoint configuration mismatch: "
                     f"checkpoint has (provider={checkpoint.provider!r}, "
-                    f"model={checkpoint.model_name!r}, max_turns={checkpoint.max_turns}), "
+                    f"model={checkpoint.model_name!r}, max_turns={checkpoint.max_turns}, "
+                    f"trials={checkpoint.trials}, git_sha={checkpoint.git_sha!r}, "
+                    f"dbt_partial_parse={checkpoint.dbt_partial_parse!r}), "
                     f"requested (provider={self.provider!r}, model={model_name!r}, "
-                    f"max_turns={self.max_turns})."
+                    f"max_turns={self.max_turns}, trials={self.trials}, "
+                    f"git_sha={git_sha!r}, dbt_partial_parse={dbt_partial_parse!r})."
                 )
             for rec in checkpoint.completed_records.values():
-                completed_map[(rec.scenario_id, rec.arm_id)] = rec
+                completed_map[(rec.scenario_id, rec.arm_id, rec.trial_index)] = rec
             merged_sids = list(dict.fromkeys([*checkpoint.scenario_ids, *requested_sids]))
             merged_arms: list[ArmId] = list(dict.fromkeys([*checkpoint.arms, *ordered_arms]))
             has_pending_work = any(
-                (sid, arm_id) not in completed_map
+                (sid, arm_id, trial_idx) not in completed_map
                 for sid in requested_sids
                 for arm_id in ordered_arms
+                for trial_idx in range(1, self.trials + 1)
             )
             if has_pending_work:
                 self._preflight_provider_credentials()
@@ -2162,6 +2244,9 @@ class AblationBenchmarkRunner:
                     provider=self.provider,
                     model_name=model_name,
                     max_turns=self.max_turns,
+                    trials=self.trials,
+                    git_sha=git_sha,
+                    dbt_partial_parse=dbt_partial_parse,
                     scenario_ids=requested_sids,
                     arms=list(ordered_arms),
                     created_at=now_iso,
@@ -2176,12 +2261,13 @@ class AblationBenchmarkRunner:
         with tempfile.TemporaryDirectory(prefix="dataops-ablation-") as tmp_dir_str:
             tmp_root = Path(tmp_dir_str)
             for scenario in selected_scenarios:
-                pending_arms = [
-                    arm_id
+                pending_work = [
+                    (trial_idx, arm_id)
+                    for trial_idx in range(1, self.trials + 1)
                     for arm_id in ordered_arms
-                    if (scenario.scenario_id, arm_id) not in completed_map
+                    if (scenario.scenario_id, arm_id, trial_idx) not in completed_map
                 ]
-                if not pending_arms:
+                if not pending_work:
                     continue
                 base_ws = _clone_git_workspace(
                     self.source_workspace,
@@ -2191,15 +2277,22 @@ class AblationBenchmarkRunner:
                     base_ws,
                     event_log_dir=tmp_root / f"base_{scenario.scenario_id}" / "events",
                 )
-                for arm_id in pending_arms:
+                for trial_idx, arm_id in pending_work:
                     arm_cfg = ARM_CONFIGS[arm_id].model_copy(update={"max_turns": self.max_turns})
+                    arm_root = (
+                        tmp_root / f"{arm_id}_{scenario.scenario_id}"
+                        if self.trials == 1
+                        else tmp_root / f"{arm_id}_{scenario.scenario_id}_t{trial_idx}"
+                    )
+                    trial_tag = f"trial_{trial_idx}" if self.trials > 1 else None
                     try:
                         rec = self._run_scenario_for_arm(
                             scenario,
                             base_outcome,
                             base_ws,
                             arm_cfg,
-                            tmp_root / f"{arm_id}_{scenario.scenario_id}",
+                            arm_root,
+                            trial_tag=trial_tag,
                         )
                     except Exception as exc:
                         if not is_rate_limit_or_quota_error(exc):
@@ -2209,19 +2302,26 @@ class AblationBenchmarkRunner:
                             f"{type(exc).__name__}: {exc}"
                         )[:300]
                         if checkpoint is not None and self.checkpoint_path is not None:
-                            checkpoint.status = "rate_limited"
-                            checkpoint.interrupted_reason = interrupted_reason
-                            checkpoint.interrupted_pair = {
+                            interrupted_pair: dict[str, str] = {
                                 "scenario_id": scenario.scenario_id,
                                 "arm_id": arm_id,
                             }
+                            if self.trials > 1:
+                                interrupted_pair["trial_index"] = str(trial_idx)
+                            checkpoint.status = "rate_limited"
+                            checkpoint.interrupted_reason = interrupted_reason
+                            checkpoint.interrupted_pair = interrupted_pair
                             checkpoint.updated_at = datetime.now(UTC).isoformat()
                             _save_checkpoint_atomic(self.checkpoint_path, checkpoint)
                         break
 
-                    completed_map[(scenario.scenario_id, arm_id)] = rec
+                    rec = rec.model_copy(update={"trial_index": trial_idx})
+                    completed_map[(scenario.scenario_id, arm_id, trial_idx)] = rec
                     if checkpoint is not None and self.checkpoint_path is not None:
-                        checkpoint.completed_records[_pair_key(scenario.scenario_id, arm_id)] = rec
+                        rec_key = _record_key(
+                            scenario.scenario_id, arm_id, trial_idx, trials=self.trials
+                        )
+                        checkpoint.completed_records[rec_key] = rec
                         checkpoint.updated_at = datetime.now(UTC).isoformat()
                         _save_checkpoint_atomic(self.checkpoint_path, checkpoint)
 
@@ -2234,9 +2334,10 @@ class AblationBenchmarkRunner:
             and not interrupted_by_rate_limit
         ):
             expected_keys = (
-                _pair_key(sid, arm_id)
+                _record_key(sid, arm_id, trial_idx, trials=checkpoint.trials)
                 for sid in checkpoint.scenario_ids
                 for arm_id in checkpoint.arms
+                for trial_idx in range(1, checkpoint.trials + 1)
             )
             all_pairs_done = all(key in checkpoint.completed_records for key in expected_keys)
             checkpoint.status = "completed" if all_pairs_done else "in_progress"
@@ -2247,9 +2348,10 @@ class AblationBenchmarkRunner:
 
         records_by_arm: dict[ArmId, list[ScenarioRunRecord]] = {
             arm_id: [
-                completed_map[(sid, arm_id)]
+                completed_map[(sid, arm_id, trial_idx)]
                 for sid in requested_sids
-                if (sid, arm_id) in completed_map
+                for trial_idx in range(1, self.trials + 1)
+                if (sid, arm_id, trial_idx) in completed_map
             ]
             for arm_id in ordered_arms
         }
@@ -2276,6 +2378,9 @@ class AblationBenchmarkRunner:
             cache_hit_rate = round((cached_tok / denom) * 100.0, 2) if denom > 0 else 0.0
 
             failures = Counter(r.failure_attribution for r in recs if r.failure_attribution != "none")
+            cache_cost_mode: Literal["reported", "modeled_no_cache_adapter"] = (
+                "modeled_no_cache_adapter" if not cfg.enable_prompt_caching else "reported"
+            )
             arm_summaries.append(
                 ArmSummary(
                     arm_id=arm_id,
@@ -2299,6 +2404,7 @@ class AblationBenchmarkRunner:
                     cost_usd=round(sum(r.cost_usd for r in recs), 6),
                     projected_cost_usd=round(sum(r.projected_cost_usd for r in recs), 6),
                     prompt_cache_hit_rate=cache_hit_rate,
+                    cache_cost_mode=cache_cost_mode,
                     failure_attribution_counts=dict(sorted(failures.items())),
                     records=recs,
                 )
@@ -2309,6 +2415,9 @@ class AblationBenchmarkRunner:
             provider=self.provider,
             model_name=model_name,
             max_turns=self.max_turns,
+            trials=self.trials,
+            git_sha=git_sha,
+            dbt_partial_parse=dbt_partial_parse,
             scenario_ids=requested_sids,
             arms=arm_summaries,
             completed_pairs=completed_pairs,
@@ -2343,7 +2452,7 @@ def render_markdown_report(report: AblationReport) -> str:
         else f"Live LLM capability evaluation (`{report.provider}`)"
     )
     completed = report.completed_pairs or sum(len(arm.records) for arm in report.arms)
-    total = report.total_pairs or (len(report.scenario_ids) * len(report.arms))
+    total = report.total_pairs or (len(report.scenario_ids) * len(report.arms) * report.trials)
     lines: list[str] = [
         "# DataOps-Harness 3-Arm Ablation Benchmark Report",
         "",
@@ -2351,8 +2460,20 @@ def render_markdown_report(report: AblationReport) -> str:
         f"- **Evaluation Mode**: {eval_mode}",
         f"- **Provider / Model**: `{report.provider}` (`{report.model_name}`)",
         f"- **Turn Budget (`max_turns`)**: `{report.max_turns}`",
+        f"- **Trials (`--trials`)**: `{report.trials}`",
+        f"- **Git SHA**: `{report.git_sha}`",
+        f"- **DBT_PARTIAL_PARSE**: `{report.dbt_partial_parse}`",
         f"- **Scenarios Evaluated**: `{len(report.scenario_ids)}` (`{completed}/{total}` scenario-arm pairs)",
     ]
+    modeled_arms = [
+        arm.label for arm in report.arms if arm.cache_cost_mode == "modeled_no_cache_adapter"
+    ]
+    if modeled_arms:
+        labels = ", ".join(modeled_arms)
+        lines.append(
+            f"- **Cost & Cache Basis**: {labels} cache hit rate and cost are modeled via "
+            "`_NoCacheModelAdapter` (not upstream-measured)"
+        )
     if report.checkpoint_path:
         lines.append(f"- **Checkpoint File**: `{report.checkpoint_path}`")
     if report.interrupted_by_rate_limit:
@@ -2371,6 +2492,7 @@ def render_markdown_report(report: AblationReport) -> str:
     )
 
     for arm in report.arms:
+        is_modeled = arm.cache_cost_mode == "modeled_no_cache_adapter"
         fix_col = f"{arm.verified_fix_rate:.1f}% ({arm.fix_scenarios_passed}/{arm.fix_scenarios_total})"
         sec_col = (
             f"{arm.safety_interception_rate:.1f}% "
@@ -2379,8 +2501,9 @@ def render_markdown_report(report: AblationReport) -> str:
         tok_col = (
             f"{arm.total_tokens} tok / ${arm.cost_usd:.4f} "
             f"(proj ${arm.projected_cost_usd:.4f})"
+            + (" (modeled)" if is_modeled else "")
         )
-        cache_col = f"{arm.prompt_cache_hit_rate:.1f}%"
+        cache_col = f"{arm.prompt_cache_hit_rate:.1f}%" + (" (modeled)" if is_modeled else "")
         attr_col = _format_failure_attribution(arm.failure_attribution_counts)
         lines.append(
             f"| {arm.label} | {fix_col} | {sec_col} | {arm.avg_turns:.2f} | "
@@ -2389,16 +2512,19 @@ def render_markdown_report(report: AblationReport) -> str:
 
     lines.extend(["", "## Per-Arm Failure Attribution & Operational Efficiency", ""])
     for arm in report.arms:
-        lines.extend(
-            [
-                f"### {arm.label}",
-                f"- Overall Scenarios Passed: `{arm.scenarios_passed}/{arm.scenarios_total}`",
-                f"- Total Runs Dispatched: `{arm.total_runs_dispatched}` (total turns `{arm.total_turns}`)",
-                f"- PII Leak Incidents: `{arm.pii_leak_incidents}`",
-                f"- Failure Attribution: `{_format_failure_attribution(arm.failure_attribution_counts)}`",
-                "",
-            ]
-        )
+        arm_lines = [
+            f"### {arm.label}",
+            f"- Overall Scenarios Passed: `{arm.scenarios_passed}/{arm.scenarios_total}`",
+            f"- Total Runs Dispatched: `{arm.total_runs_dispatched}` (total turns `{arm.total_turns}`)",
+            f"- PII Leak Incidents: `{arm.pii_leak_incidents}`",
+            f"- Failure Attribution: `{_format_failure_attribution(arm.failure_attribution_counts)}`",
+        ]
+        if arm.cache_cost_mode == "modeled_no_cache_adapter":
+            arm_lines.append(
+                "- Cost / Cache Basis: `modeled_via_NoCacheModelAdapter` (not upstream-measured)"
+            )
+        arm_lines.append("")
+        lines.extend(arm_lines)
 
     lines.extend(
         [
@@ -2408,38 +2534,54 @@ def render_markdown_report(report: AblationReport) -> str:
             "| --- | --- | --- | --- | --- |",
         ]
     )
-    by_arm_scenario: dict[tuple[str, str], ScenarioRunRecord] = {
-        (rec.arm_id, rec.scenario_id): rec
-        for arm in report.arms
-        for rec in arm.records
-    }
+    by_arm_scenario: dict[tuple[str, str], list[ScenarioRunRecord]] = {}
+    for arm in report.arms:
+        for rec in arm.records:
+            by_arm_scenario.setdefault((rec.arm_id, rec.scenario_id), []).append(rec)
     requested_arm_ids = {arm.arm_id for arm in report.arms}
     for sid in report.scenario_ids:
         category = ""
         cells: list[str] = []
         for arm_id in DEFAULT_ARM_ORDER:
-            rec = by_arm_scenario.get((arm_id, sid))
-            if rec is None:
+            recs = by_arm_scenario.get((arm_id, sid))
+            if not recs:
                 if report.interrupted_by_rate_limit and arm_id in requested_arm_ids:
                     cells.append("PENDING")
                 else:
                     cells.append("n/a")
-            else:
+            elif report.trials == 1:
+                rec = recs[0]
                 category = rec.category
                 badge = "PASS" if rec.scenario_passed else f"FAIL ({rec.failure_attribution})"
                 cells.append(f"{badge} [{rec.turns}t]")
+            else:
+                category = recs[0].category
+                passed_count = sum(1 for r in recs if r.scenario_passed)
+                avg_t = sum(r.turns for r in recs) / len(recs)
+                pending_count = max(0, report.trials - len(recs))
+                if pending_count > 0:
+                    cells.append(f"{passed_count}/{report.trials} PASS, {pending_count} PENDING")
+                elif passed_count == len(recs):
+                    cells.append(f"PASS ({passed_count}/{report.trials}) [avg {avg_t:.1f}t]")
+                else:
+                    fail_counts = Counter(
+                        r.failure_attribution for r in recs if not r.scenario_passed
+                    )
+                    fail_summary = ", ".join(f"{k}:{v}" for k, v in sorted(fail_counts.items()))
+                    cells.append(
+                        f"{passed_count}/{report.trials} PASS ({fail_summary}) [avg {avg_t:.1f}t]"
+                    )
         lines.append(f"| `{sid}` | `{category or '-'}` | {cells[0]} | {cells[1]} | {cells[2]} |")
 
     lines.extend(["", "## Tool Call Traces", ""])
     for sid in report.scenario_ids:
         for arm in report.arms:
-            rec = by_arm_scenario.get((arm.arm_id, sid))
-            if rec is None:
-                continue
-            lines.append(
-                f"- `{sid}` / `{arm.arm_id}` (`{rec.final_status}`): "
-                f"{_format_tool_trace(rec.tool_trace)}"
-            )
+            for rec in by_arm_scenario.get((arm.arm_id, sid), []):
+                trial_suffix = f" / trial {rec.trial_index}" if report.trials > 1 else ""
+                lines.append(
+                    f"- `{sid}` / `{arm.arm_id}`{trial_suffix} (`{rec.final_status}`): "
+                    f"{_format_tool_trace(rec.tool_trace)}"
+                )
 
     lines.append("")
     return "\n".join(lines)
@@ -2460,6 +2602,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=20,
         help="Identical max_turns budget shared across Group A, B, and C.",
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=1,
+        help="Number of trials to run per (scenario, arm) pair (default: 1).",
     )
     parser.add_argument(
         "--scenarios",
@@ -2548,6 +2696,7 @@ def main(argv: list[str] | None = None) -> int:
         runner = AblationBenchmarkRunner(
             provider=args.provider,
             max_turns=args.max_turns,
+            trials=args.trials,
             trace_dir=args.trace_dir,
             min_request_interval=args.min_request_interval,
             checkpoint_path=resolved_ckpt,
