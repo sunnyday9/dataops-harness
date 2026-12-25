@@ -893,3 +893,319 @@ def test_compactor_fold_invalidates_read_file_signatures_preserving_strikes(
     assert final_state.turn == 13
     assert final_state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 2
     assert "Repeated identical tool call 'read_file'" in final_state.metadata["abort_reason"]
+
+
+def test_compactor_fold_decrements_unfolded_read_and_invalidates_empty_path(
+    tmp_path: Path,
+) -> None:
+    """Folding an older read_file decrements counts without wiping newer reads or empty paths."""
+    ws = tmp_path / "fold_dec_ws"
+    ws.mkdir()
+    (ws / "a.sql").write_text("SELECT 1 AS a;\n", encoding="utf-8")
+    for idx in range(2, 12):
+        (ws / f"other_{idx}.txt").write_text(f"note {idx}", encoding="utf-8")
+
+    limits = LimitsPolicy(
+        max_turns=20,
+        compactor_max_lines=120,
+        compactor_max_chars=4000,
+        compactor_fold_after_turns=10,
+        compactor_fold_budget_ratio=0.65,
+    )
+
+    # 1. Folding Turn 1's a.sql decrements count 2 -> 1 while Turn 10's a.sql remains unfolded.
+    responses_unfolded = (
+        [
+            TurnResponse(
+                tool_calls=[ToolCall(id="r1", name="read_file", arguments={"path": "a.sql"})]
+            )
+        ]
+        + [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id=f"o{idx}", name="read_file", arguments={"path": f"other_{idx}.txt"})
+                ]
+            )
+            for idx in range(2, 10)
+        ]
+        + [
+            TurnResponse(
+                tool_calls=[ToolCall(id="r10", name="read_file", arguments={"path": "a.sql"})]
+            ),
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id="o11", name="read_file", arguments={"path": "other_11.txt"})
+                ]
+            ),
+            TurnResponse(
+                tool_calls=[ToolCall(id="r12", name="read_file", arguments={"path": "a.sql"})]
+            ),
+            TurnResponse(content="Done"),
+        ]
+    )
+    st_unfolded = HarnessLoop(
+        model_adapter=FakeReplayModelAdapter(responses_unfolded),
+        tool_registry=ToolRegistry(workspace_dir=ws),
+        hooks=HookPipeline(
+            post_tool_hooks=[
+                ContextCompactorHook(workspace_root=ws, limits=limits, recent_turns_to_keep=2),
+                AntiThrashHook(policy=AntiThrashPolicy()),
+            ]
+        ),
+        runs_dir=tmp_path / "runs_unfolded",
+    ).run(
+        IncidentInput(incident_id="INC-DEC", title="Unfolded read", summary="Decrement only"),
+        UserContext(role="de"),
+        run_id="run-dec",
+    )
+    r10_msg = next(m for m in st_unfolded.messages if m.role == "tool" and m.tool_call_id == "r10")
+    assert not r10_msg.content.startswith(FOLDED_MARKER)
+    assert st_unfolded.status == "ABORTED_THRASH"
+    assert st_unfolded.turn == 12
+    assert st_unfolded.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 2
+
+    # 2. Folding empty-path read_file decrements call_counts even though read_sig_targets omits it.
+    responses_empty = (
+        [
+            TurnResponse(
+                tool_calls=[ToolCall(id="e1", name="read_file", arguments={"path": ""})]
+            )
+        ]
+        + [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id=f"o{idx}", name="read_file", arguments={"path": f"other_{idx}.txt"})
+                ]
+            )
+            for idx in range(2, 12)
+        ]
+        + [
+            TurnResponse(
+                tool_calls=[ToolCall(id="e2", name="read_file", arguments={"path": ""})]
+            ),
+            TurnResponse(content="Done"),
+        ]
+    )
+    st_empty = HarnessLoop(
+        model_adapter=FakeReplayModelAdapter(responses_empty),
+        tool_registry=ToolRegistry(workspace_dir=ws),
+        hooks=HookPipeline(
+            post_tool_hooks=[
+                ContextCompactorHook(workspace_root=ws, limits=limits, recent_turns_to_keep=2),
+                AntiThrashHook(policy=AntiThrashPolicy()),
+            ]
+        ),
+        runs_dir=tmp_path / "runs_empty_path",
+    ).run(
+        IncidentInput(incident_id="INC-EMPTY", title="Empty path", summary="Clear empty path"),
+        UserContext(role="de"),
+        run_id="run-empty-path",
+    )
+    assert st_empty.messages[2].content.startswith(FOLDED_MARKER)
+    assert st_empty.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 0
+
+    # 3. A read_file already invalidated by an intervening apply_patch is not double-decremented
+    # when later folded while a newer identical read remains unfolded.
+    patch_a = "--- a/a.sql\n+++ a/a.sql\n@@ -1 +1 @@\n-SELECT 1 AS a;\n+SELECT 2 AS a;\n"
+    responses_patched = (
+        [
+            TurnResponse(
+                tool_calls=[ToolCall(id="rp1", name="read_file", arguments={"path": "a.sql"})]
+            ),
+            TurnResponse(
+                tool_calls=[ToolCall(id="pa2", name="apply_patch", arguments={"patch": patch_a})]
+            ),
+        ]
+        + [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id=f"op{idx}", name="read_file", arguments={"path": f"other_{idx}.txt"})
+                ]
+            )
+            for idx in range(3, 10)
+        ]
+        + [
+            TurnResponse(
+                tool_calls=[ToolCall(id="rp10", name="read_file", arguments={"path": "a.sql"})]
+            ),
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id="op11", name="read_file", arguments={"path": "other_11.txt"})
+                ]
+            ),
+            TurnResponse(
+                tool_calls=[ToolCall(id="rp12", name="read_file", arguments={"path": "a.sql"})]
+            ),
+            TurnResponse(content="Done"),
+        ]
+    )
+    st_patched = HarnessLoop(
+        model_adapter=FakeReplayModelAdapter(responses_patched),
+        tool_registry=ToolRegistry(workspace_dir=ws),
+        hooks=HookPipeline(
+            post_tool_hooks=[
+                ContextCompactorHook(workspace_root=ws, limits=limits, recent_turns_to_keep=2),
+                AntiThrashHook(policy=AntiThrashPolicy()),
+            ]
+        ),
+        runs_dir=tmp_path / "runs_patched_fold",
+    ).run(
+        IncidentInput(incident_id="INC-PATCH-DEC", title="Patched fold", summary="No double dec"),
+        UserContext(role="de", resolution_mode="diagnosis_only"),
+        run_id="run-patched-fold",
+    )
+    rp10_msg = next(m for m in st_patched.messages if m.role == "tool" and m.tool_call_id == "rp10")
+    assert not rp10_msg.content.startswith(FOLDED_MARKER)
+    assert st_patched.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1
+    assert st_patched.metadata[ANTI_THRASH_METADATA_KEY]["call_counts"]['read_file:{"path":"a.sql"}'] == 2
+
+
+def test_compactor_fold_pairs_reused_duplicate_and_empty_tool_call_ids(
+    tmp_path: Path,
+) -> None:
+    """Fold invalidation matches per assistant turn for reused, duplicate, and empty call IDs."""
+    ws = tmp_path / "fold_ids_ws"
+    ws.mkdir()
+    (ws / "a.sql").write_text("SELECT 1 AS a;\n", encoding="utf-8")
+    (ws / "b.sql").write_text("SELECT 2 AS b;\n", encoding="utf-8")
+    for idx in range(2, 13):
+        (ws / f"other_{idx}.txt").write_text(f"note {idx} " + ("x" * 200), encoding="utf-8")
+
+    limits = LimitsPolicy(
+        max_turns=20,
+        compactor_max_lines=120,
+        compactor_max_chars=4000,
+        compactor_fold_after_turns=10,
+        compactor_fold_budget_ratio=0.65,
+    )
+
+    def _run_case(run_id: str, responses: list[TurnResponse]) -> RunState:
+        return HarnessLoop(
+            model_adapter=FakeReplayModelAdapter(responses),
+            tool_registry=ToolRegistry(workspace_dir=ws),
+            hooks=HookPipeline(
+                post_tool_hooks=[
+                    ContextCompactorHook(workspace_root=ws, limits=limits, recent_turns_to_keep=2),
+                    AntiThrashHook(policy=AntiThrashPolicy()),
+                ]
+            ),
+            runs_dir=tmp_path / f"runs_{run_id}",
+        ).run(
+            IncidentInput(incident_id=run_id, title="ID pairing", summary=run_id),
+            UserContext(role="de"),
+            run_id=run_id,
+        )
+
+    # Reused ID across read_file (Turn 1) and grep_search (Turn 5).
+    reused_responses = [
+        TurnResponse(tool_calls=[ToolCall(id="tc-0", name="read_file", arguments={"path": "a.sql"})]),
+        TurnResponse(
+            tool_calls=[ToolCall(id="u2", name="read_file", arguments={"path": "other_2.txt"})]
+        ),
+        TurnResponse(
+            tool_calls=[ToolCall(id="u3", name="read_file", arguments={"path": "other_3.txt"})]
+        ),
+        TurnResponse(
+            tool_calls=[ToolCall(id="u4", name="read_file", arguments={"path": "other_4.txt"})]
+        ),
+        TurnResponse(
+            tool_calls=[ToolCall(id="tc-0", name="grep_search", arguments={"pattern": "note 2"})]
+        ),
+    ] + [
+        TurnResponse(
+            tool_calls=[
+                ToolCall(id=f"u{idx}", name="read_file", arguments={"path": f"other_{idx}.txt"})
+            ]
+        )
+        for idx in range(6, 12)
+    ] + [
+        TurnResponse(tool_calls=[ToolCall(id="tc-0", name="read_file", arguments={"path": "a.sql"})]),
+        TurnResponse(content="Done"),
+    ]
+    st_reused = _run_case("reused", reused_responses)
+    assert st_reused.messages[2].content.startswith(FOLDED_MARKER)
+    assert st_reused.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 0
+
+    # Same-turn duplicate IDs across two distinct read_file calls.
+    dup_responses = [
+        TurnResponse(
+            tool_calls=[
+                ToolCall(id="dup", name="read_file", arguments={"path": "a.sql"}),
+                ToolCall(id="dup", name="read_file", arguments={"path": "b.sql"}),
+            ]
+        )
+    ] + [
+        TurnResponse(
+            tool_calls=[
+                ToolCall(id=f"d{idx}", name="read_file", arguments={"path": f"other_{idx}.txt"})
+            ]
+        )
+        for idx in range(2, 12)
+    ] + [
+        TurnResponse(tool_calls=[ToolCall(id="r-a", name="read_file", arguments={"path": "a.sql"})]),
+        TurnResponse(tool_calls=[ToolCall(id="r-b", name="read_file", arguments={"path": "b.sql"})]),
+        TurnResponse(content="Done"),
+    ]
+    st_dup = _run_case("dup", dup_responses)
+    assert st_dup.messages[2].content.startswith(FOLDED_MARKER)
+    assert st_dup.messages[3].content.startswith(FOLDED_MARKER)
+    assert st_dup.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 0
+
+    # Empty tool_call_id="".
+    empty_id_responses = [
+        TurnResponse(tool_calls=[ToolCall(id="", name="read_file", arguments={"path": "a.sql"})])
+    ] + [
+        TurnResponse(
+            tool_calls=[
+                ToolCall(id=f"u{idx}", name="read_file", arguments={"path": f"other_{idx}.txt"})
+            ]
+        )
+        for idx in range(2, 12)
+    ] + [
+        TurnResponse(tool_calls=[ToolCall(id="", name="read_file", arguments={"path": "a.sql"})]),
+        TurnResponse(content="Done"),
+    ]
+    st_empty_id = _run_case("empty_id", empty_id_responses)
+    assert st_empty_id.messages[2].content.startswith(FOLDED_MARKER)
+    assert st_empty_id.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 0
+
+
+def test_anti_thrash_non_error_strike_preserves_error_streak_in_same_batch(
+    tmp_path: Path,
+) -> None:
+    """A repeat-call Strike 1 does not swallow errors occurring later in the same tool batch."""
+    ws = tmp_path / "mixed_strike_ws"
+    ws.mkdir()
+    (ws / "a.sql").write_text("SELECT 1;\n", encoding="utf-8")
+
+    model = FakeReplayModelAdapter(
+        [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id="r1", name="read_file", arguments={"path": "a.sql"}),
+                    ToolCall(id="r2", name="read_file", arguments={"path": "a.sql"}),
+                    ToolCall(id="m1", name="read_file", arguments={"path": "missing_1.sql"}),
+                ]
+            ),
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(id="m2", name="read_file", arguments={"path": "missing_2.sql"}),
+                ]
+            ),
+            TurnResponse(content="Done"),
+        ]
+    )
+    final_state = HarnessLoop(
+        model_adapter=model,
+        tool_registry=ToolRegistry(workspace_dir=ws),
+        hooks=HookPipeline(post_tool_hooks=[AntiThrashHook(policy=AntiThrashPolicy())]),
+        runs_dir=tmp_path / "runs_mixed_strike",
+    ).run(
+        IncidentInput(incident_id="INC-MIX", title="Mixed batch", summary="Keep error streak"),
+        UserContext(role="de"),
+        run_id="run-mixed-strike",
+    )
+    assert final_state.status == "ABORTED_THRASH"
+    assert final_state.turn == 2
+    assert final_state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 2
+    assert "Error stagnation" in final_state.metadata["abort_reason"]
