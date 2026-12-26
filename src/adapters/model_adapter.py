@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.core.context import Message, ToolCall, UsageMetrics
 from src.core.resources import default_models_path
@@ -24,6 +24,20 @@ ApiProtocol = Literal[
     "openai_responses",
     "fake_replay",
 ]
+
+ReasoningEffort = Literal[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+]
+
+_REASONING_EFFORT_PROTOCOLS: frozenset[ApiProtocol] = frozenset(
+    {"openai_chat", "openai_responses"}
+)
 
 
 class PricingConfig(BaseModel):
@@ -48,10 +62,24 @@ class ProviderConfig(BaseModel):
     store: bool = False
     max_tokens: int = 4096
     temperature: float = 0.0
+    reasoning_effort: ReasoningEffort | None = None
     max_retries: int = 3
     request_timeout_seconds: float = 120.0
     prompt_caching: dict[str, Any] = Field(default_factory=dict)
     pricing_per_1m_tokens: PricingConfig = Field(default_factory=PricingConfig)
+
+    @model_validator(mode="after")
+    def _validate_reasoning_effort_protocol(self) -> ProviderConfig:
+        if (
+            self.reasoning_effort is not None
+            and self.api_protocol not in _REASONING_EFFORT_PROTOCOLS
+        ):
+            supported = ", ".join(sorted(_REASONING_EFFORT_PROTOCOLS))
+            raise ValueError(
+                f"reasoning_effort is only supported for {supported}; "
+                f"got api_protocol={self.api_protocol!r}"
+            )
+        return self
 
 
 class ToolDefinition(BaseModel):
@@ -621,6 +649,8 @@ class OpenAIChatAdapter(ModelAdapter):
             "temperature": self.config.temperature,
             "messages": wire_messages,
         }
+        if self.config.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.config.reasoning_effort
         if request.tools:
             payload["tools"] = [
                 {
@@ -786,6 +816,8 @@ class OpenAIResponsesAdapter(ModelAdapter):
             "max_output_tokens": self.config.max_tokens,
             "temperature": self.config.temperature,
         }
+        if self.config.reasoning_effort is not None:
+            payload["reasoning"] = {"effort": self.config.reasoning_effort}
         if request.tools:
             payload["tools"] = [
                 {

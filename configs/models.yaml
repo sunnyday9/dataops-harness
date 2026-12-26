@@ -134,6 +134,28 @@ providers:
       cached_input: 0.003
       output: 0.60
 
+  opencode_go_ds_max:
+    api_protocol: openai_chat
+    model: deepseek-v4.1-flash
+    api_key_env: OPENCODE_API_KEY
+    base_url: https://opencode.ai/inference/go/openai/v1
+    base_url_env: OPENCODE_BASE_URL
+    extra_headers:
+      User-Agent: dataops-harness
+    session_header: x-opencode-session
+    max_tokens: 16384
+    temperature: 0.0
+    reasoning_effort: max
+    max_retries: 4
+    request_timeout_seconds: 180.0
+    prompt_caching:
+      enabled: true
+      automatic_prefix_caching: true
+    pricing_per_1m_tokens:
+      input: 0.15
+      cached_input: 0.003
+      output: 0.60
+
   gemini_free:
     api_protocol: openai_chat
     model: gemini-3.5-flash-lite

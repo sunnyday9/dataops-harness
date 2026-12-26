@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from src.adapters.base import LakehousePaths
 from src.adapters.duckdb_adapter import DuckDBAdapter
@@ -222,6 +223,7 @@ def test_model_config_loads_all_four_providers() -> None:
         "openrouter_free_router",
         "opencode_free",
         "opencode_go",
+        "opencode_go_ds_max",
         "gemini_free",
     }
     expected_urls = {
@@ -243,9 +245,27 @@ def test_model_config_loads_all_four_providers() -> None:
     assert go_cfg.base_url == "https://opencode.ai/inference/go/openai/v1"
     assert go_cfg.session_header == "x-opencode-session"
     assert go_cfg.extra_headers == {"User-Agent": "dataops-harness"}
+    assert go_cfg.reasoning_effort is None
     assert go_cfg.pricing_per_1m_tokens.input == pytest.approx(0.15)
     assert go_cfg.pricing_per_1m_tokens.cached_input == pytest.approx(0.003)
     assert go_cfg.pricing_per_1m_tokens.output == pytest.approx(0.60)
+
+    ds_max_cfg = providers["opencode_go_ds_max"]
+    assert ds_max_cfg.api_protocol == "openai_chat"
+    assert ds_max_cfg.model == "deepseek-v4.1-flash"
+    assert ds_max_cfg.api_key_env == "OPENCODE_API_KEY"
+    assert ds_max_cfg.base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert ds_max_cfg.base_url_env == "OPENCODE_BASE_URL"
+    assert ds_max_cfg.extra_headers == {"User-Agent": "dataops-harness"}
+    assert ds_max_cfg.session_header == "x-opencode-session"
+    assert ds_max_cfg.max_tokens == 16384
+    assert ds_max_cfg.temperature == 0.0
+    assert ds_max_cfg.reasoning_effort == "max"
+    assert ds_max_cfg.max_retries == 4
+    assert ds_max_cfg.request_timeout_seconds == 180.0
+    assert ds_max_cfg.pricing_per_1m_tokens.input == pytest.approx(0.15)
+    assert ds_max_cfg.pricing_per_1m_tokens.cached_input == pytest.approx(0.003)
+    assert ds_max_cfg.pricing_per_1m_tokens.output == pytest.approx(0.60)
 
     adapter = build_model_adapter(
         replay_responses=[TurnResponse(content="ok", tool_calls=[])]
@@ -425,6 +445,250 @@ def test_session_header_respects_explicit_override_and_omits_empty_default_heade
 
     assert [c["default_headers"] for c in openai_clients[-3:]] == [None, None, None]
     assert anthropic_clients[-1]["default_headers"] is None
+
+
+def test_unset_reasoning_effort_keeps_wire_payload_byte_identical(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENCODE_API_KEY", "test-opencode-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.delenv("OPENCODE_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    _, openai_calls, _ = _patch_sdk_clients(monkeypatch)
+    cfg_path = REPO_ROOT / "configs" / "models.yaml"
+    req = TurnRequest(
+        static_system_prompt="SYS",
+        messages=[Message(role="user", content="hello")],
+        tools=[
+            ToolDefinition(
+                name="read_file",
+                description="Read workspace file",
+                input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+            )
+        ],
+    )
+
+    chat_adapter = build_model_adapter("opencode_go", config_path=cfg_path)
+    assert isinstance(chat_adapter, OpenAIChatAdapter)
+    expected_chat_payload = {
+        "model": "deepseek-v4.1-flash",
+        "max_tokens": 4096,
+        "temperature": 0.0,
+        "messages": [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "hello"},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read workspace file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                    },
+                },
+            }
+        ],
+    }
+    chat_payload = chat_adapter.build_payload(req)
+    assert "reasoning_effort" not in chat_payload
+    assert json.dumps(chat_payload, sort_keys=True) == json.dumps(
+        expected_chat_payload, sort_keys=True
+    )
+    chat_adapter.complete(req)
+    assert json.dumps(openai_calls[-1]["payload"], sort_keys=True) == json.dumps(
+        expected_chat_payload, sort_keys=True
+    )
+
+    resp_adapter = build_model_adapter("openai_responses", config_path=cfg_path)
+    assert isinstance(resp_adapter, OpenAIResponsesAdapter)
+    expected_resp_payload = {
+        "model": "gpt-4.1",
+        "instructions": "SYS",
+        "input": [{"type": "message", "role": "user", "content": "hello"}],
+        "store": False,
+        "max_output_tokens": 4096,
+        "temperature": 0.0,
+        "tools": [
+            {
+                "type": "function",
+                "name": "read_file",
+                "description": "Read workspace file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                },
+            }
+        ],
+    }
+    resp_payload = resp_adapter.build_payload(req)
+    assert "reasoning" not in resp_payload
+    assert json.dumps(resp_payload, sort_keys=True) == json.dumps(
+        expected_resp_payload, sort_keys=True
+    )
+    resp_adapter.complete(req)
+    assert json.dumps(openai_calls[-1]["payload"], sort_keys=True) == json.dumps(
+        expected_resp_payload, sort_keys=True
+    )
+
+
+def test_openai_chat_reasoning_effort_emits_wire_field_and_preserves_other_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    _, openai_calls, _ = _patch_sdk_clients(monkeypatch)
+    req = TurnRequest(
+        static_system_prompt="SYS",
+        messages=[Message(role="user", content="diagnose")],
+    )
+
+    baseline = OpenAIChatAdapter(
+        ProviderConfig(
+            api_protocol="openai_chat",
+            model="gpt-4o",
+            api_key_env="OPENAI_API_KEY",
+        )
+    )
+    configured = OpenAIChatAdapter(
+        ProviderConfig(
+            api_protocol="openai_chat",
+            model="gpt-4o",
+            api_key_env="OPENAI_API_KEY",
+            reasoning_effort="max",
+        )
+    )
+
+    payload = configured.build_payload(req)
+    assert payload.get("reasoning_effort") == "max"
+    expected_payload = {**baseline.build_payload(req), "reasoning_effort": "max"}
+    assert json.dumps(payload, sort_keys=True) == json.dumps(
+        expected_payload, sort_keys=True
+    )
+
+    configured.complete(req)
+    assert json.dumps(openai_calls[-1]["payload"], sort_keys=True) == json.dumps(
+        expected_payload, sort_keys=True
+    )
+
+
+def test_openai_responses_reasoning_effort_emits_wire_field_and_preserves_other_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    _, openai_calls, _ = _patch_sdk_clients(monkeypatch)
+    req = TurnRequest(
+        static_system_prompt="SYS",
+        messages=[Message(role="user", content="diagnose")],
+    )
+
+    baseline = OpenAIResponsesAdapter(
+        ProviderConfig(
+            api_protocol="openai_responses",
+            model="gpt-4.1",
+            api_key_env="OPENAI_API_KEY",
+        )
+    )
+    configured = OpenAIResponsesAdapter(
+        ProviderConfig(
+            api_protocol="openai_responses",
+            model="gpt-4.1",
+            api_key_env="OPENAI_API_KEY",
+            reasoning_effort="high",
+        )
+    )
+
+    payload = configured.build_payload(req)
+    assert payload.get("reasoning") == {"effort": "high"}
+    expected_payload = {**baseline.build_payload(req), "reasoning": {"effort": "high"}}
+    assert json.dumps(payload, sort_keys=True) == json.dumps(
+        expected_payload, sort_keys=True
+    )
+
+    configured.complete(req)
+    assert json.dumps(openai_calls[-1]["payload"], sort_keys=True) == json.dumps(
+        expected_payload, sort_keys=True
+    )
+
+
+def test_opencode_go_ds_max_preset_emits_max_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENCODE_API_KEY", "test-opencode-key")
+    monkeypatch.delenv("OPENCODE_BASE_URL", raising=False)
+    _, openai_calls, _ = _patch_sdk_clients(monkeypatch)
+    req = TurnRequest(
+        static_system_prompt="SYS",
+        messages=[Message(role="user", content="diagnose")],
+    )
+
+    adapter = build_model_adapter(
+        "opencode_go_ds_max", config_path=REPO_ROOT / "configs" / "models.yaml"
+    )
+    assert isinstance(adapter, OpenAIChatAdapter)
+    expected_payload = {
+        "model": "deepseek-v4.1-flash",
+        "max_tokens": 16384,
+        "temperature": 0.0,
+        "reasoning_effort": "max",
+        "messages": [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "diagnose"},
+        ],
+    }
+    assert json.dumps(adapter.build_payload(req), sort_keys=True) == json.dumps(
+        expected_payload, sort_keys=True
+    )
+    adapter.complete(req)
+    assert json.dumps(openai_calls[-1]["payload"], sort_keys=True) == json.dumps(
+        expected_payload, sort_keys=True
+    )
+
+
+def test_provider_config_validates_reasoning_effort_values_and_protocols() -> None:
+    valid_levels = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+    for protocol in ("openai_chat", "openai_responses"):
+        for level in valid_levels:
+            cfg = ProviderConfig.model_validate(
+                {
+                    "api_protocol": protocol,
+                    "model": "test-model",
+                    "reasoning_effort": level,
+                }
+            )
+            assert cfg.reasoning_effort == level
+
+    for invalid_value in ("ultra", ""):
+        for protocol in ("openai_chat", "openai_responses"):
+            with pytest.raises(ValidationError):
+                ProviderConfig.model_validate(
+                    {
+                        "api_protocol": protocol,
+                        "model": "test-model",
+                        "reasoning_effort": invalid_value,
+                    }
+                )
+
+    for unsupported_protocol in ("anthropic_messages", "fake_replay"):
+        unset_cfg = ProviderConfig.model_validate(
+            {
+                "api_protocol": unsupported_protocol,
+                "model": "test-model",
+            }
+        )
+        assert unset_cfg.reasoning_effort is None
+        with pytest.raises(ValidationError):
+            ProviderConfig.model_validate(
+                {
+                    "api_protocol": unsupported_protocol,
+                    "model": "test-model",
+                    "reasoning_effort": "high",
+                }
+            )
 
 
 def test_openai_chat_adapter_records_requests_handles_bad_args_and_retries_429(
