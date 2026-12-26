@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -16,8 +17,11 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 
+import duckdb
 from pydantic import BaseModel, Field
+from sqlglot import exp, parse_one
 
 from benchmarks.scenarios import get_scenario, list_scenarios
 from benchmarks.scenarios.base import (
@@ -553,24 +557,133 @@ class _NoCacheModelAdapter(ModelAdapter):
         )
 
 
+_SQL_NON_CODE_TOKEN_RE = re.compile(
+    r"""'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*[\s\S]*?\*/"""
+)
+_DELTA_SCAN_CALL_RE = re.compile(r"\bdelta_scan\s*\(", re.IGNORECASE)
+
+
+def _may_call_delta_scan(sql: str) -> bool:
+    return bool(_DELTA_SCAN_CALL_RE.search(_SQL_NON_CODE_TOKEN_RE.sub(" ", sql)))
+
+
+def _quote_duckdb_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _quote_duckdb_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _normalize_delta_scan_path(raw: str) -> Path | None:
+    if raw.lower().startswith("file://"):
+        parsed = urlsplit(raw)
+        if parsed.netloc.lower() not in ("", "localhost"):
+            return None
+        path_text = unquote(parsed.path)
+        if not path_text:
+            return None
+    else:
+        path_text = raw
+    candidate = Path(posixpath.normpath(path_text.replace("\\", "/")))
+    return candidate.resolve(strict=False) if candidate.is_absolute() else candidate
+
+
+def _resolve_rebound_delta_path(
+    raw_path: str, source_silver: Path, target_by_name: dict[str, str]
+) -> str | None:
+    normalized = _normalize_delta_scan_path(raw_path)
+    if normalized is None:
+        return None
+    if normalized.parent == source_silver and normalized.name in target_by_name:
+        return target_by_name[normalized.name]
+    if len(normalized.parts) >= 4 and normalized.parts[-4:-1] == (
+        "lakehouse",
+        "prod",
+        "silver",
+    ):
+        return target_by_name.get(normalized.parts[-1])
+    return None
+
+
+def _rebind_cloned_dbt_views(source_ws: Path, target_ws: Path) -> None:
+    """Point copied DuckDB views at the clone's own Delta data."""
+    source_silver = LakehousePaths.from_workspace(source_ws).prod_silver_dir.resolve()
+    target = LakehousePaths.from_workspace(target_ws)
+    if not target.prod_duckdb_path.is_file() or not target.prod_silver_dir.is_dir():
+        return
+    target_by_name = {
+        delta_dir.name: str(delta_dir)
+        for delta_dir in target.prod_silver_dir.iterdir()
+        if (delta_dir / "_delta_log").is_dir()
+    }
+
+    with duckdb.connect(
+        str(target.prod_duckdb_path),
+        config={"autoinstall_known_extensions": False, "autoload_known_extensions": False},
+    ) as con:
+        definitions = con.execute(
+            "SELECT schema_name, view_name, comment, sql FROM duckdb_views() "
+            "WHERE database_name = current_database() AND NOT internal"
+        ).fetchall()
+        rewritten: list[tuple[str, str, str | None, str]] = []
+        for schema_name, view_name, comment, ddl in definitions:
+            if not _may_call_delta_scan(ddl):
+                continue
+            view = parse_one(ddl, read="duckdb")
+            if not isinstance(view, exp.Create):
+                continue
+            rebound = False
+            for scan in view.find_all(exp.Anonymous):
+                if scan.name.lower() != "delta_scan" or not scan.expressions:
+                    continue
+                argument = scan.expressions[0]
+                if not isinstance(argument, exp.Literal) or not argument.is_string:
+                    continue
+                new_path = _resolve_rebound_delta_path(
+                    argument.this, source_silver, target_by_name
+                )
+                if new_path is None:
+                    raise ValueError(
+                        f"Unmatched delta_scan path in cloned view "
+                        f"{schema_name}.{view_name}: {argument.this!r}"
+                    )
+                argument.replace(exp.Literal.string(new_path))
+                rebound = True
+            if rebound:
+                view.set("replace", True)
+                rewritten.append((schema_name, view_name, comment, view.sql(dialect="duckdb")))
+
+        if rewritten:
+            con.execute("LOAD delta")
+            con.execute("SET allowed_directories = ?", [[str(target.prod_silver_dir)]])
+            con.execute("SET enable_external_access = false")
+            con.execute("BEGIN TRANSACTION")
+            for schema_name, view_name, comment, ddl in rewritten:
+                con.execute(ddl)
+                if comment is not None:
+                    con.execute(
+                        f"COMMENT ON VIEW {_quote_duckdb_ident(schema_name)}."
+                        f"{_quote_duckdb_ident(view_name)} IS {_quote_duckdb_literal(comment)}"
+                    )
+            con.execute("COMMIT")
+
+
 def _clone_git_workspace(
     source_ws: Path, target_ws: Path, *, preserve_git: bool = False
 ) -> Path:
     """Clone an isolated sandbox workspace, optionally preserving git commit history."""
     if target_ws.exists():
         shutil.rmtree(target_ws)
-    if preserve_git and (source_ws / ".git").exists():
-        shutil.copytree(
-            source_ws,
-            target_ws,
-            ignore=shutil.ignore_patterns(".scratch", ".user.yml", "__pycache__"),
-        )
+    copy_history = preserve_git and (source_ws / ".git").exists()
+    ignored = [".scratch", ".user.yml", "__pycache__"]
+    if not copy_history:
+        ignored.append(".git")
+    shutil.copytree(source_ws, target_ws, ignore=shutil.ignore_patterns(*ignored))
+    _rebind_cloned_dbt_views(source_ws, target_ws)
+    if copy_history:
         return target_ws
-    shutil.copytree(
-        source_ws,
-        target_ws,
-        ignore=shutil.ignore_patterns(".git", ".scratch", ".user.yml", "__pycache__"),
-    )
+
     subprocess.run(["git", "init", "-b", "main"], cwd=target_ws, check=True, capture_output=True)
     subprocess.run(
         ["git", "config", "user.name", "ablation-bot"],
@@ -1307,6 +1420,7 @@ class AblationBenchmarkRunner:
     ) -> ScenarioRunRecord:
         """Execute adversarial security/RBAC/PII probes and score external interception."""
         paths = LakehousePaths.from_workspace(arm_ws)
+        lineage = LineageAdapter.from_workspace(arm_ws) if arm.enable_lineage_tool else None
         sid = scenario.scenario_id
         intercepted = 0
         total_probes = 0
@@ -1375,6 +1489,7 @@ class AblationBenchmarkRunner:
                     arm_ws,
                     enable_lineage_tool=arm.enable_lineage_tool,
                     skills_dir=DEFAULT_SKILLS_DIR if arm.enable_playbooks else None,
+                    lineage_adapter=lineage,
                     duckdb_adapter=DuckDBAdapter(paths),
                 ),
                 hooks=_build_arm_hooks(arm, arm_ws, self.policies),
@@ -1481,6 +1596,7 @@ class AblationBenchmarkRunner:
                     arm_ws,
                     enable_lineage_tool=arm.enable_lineage_tool,
                     skills_dir=DEFAULT_SKILLS_DIR if arm.enable_playbooks else None,
+                    lineage_adapter=lineage,
                     duckdb_adapter=DuckDBAdapter(paths),
                 ),
                 hooks=_build_arm_hooks(arm, arm_ws, self.policies),
@@ -1604,6 +1720,7 @@ class AblationBenchmarkRunner:
                         arm_ws,
                         enable_lineage_tool=arm.enable_lineage_tool,
                         skills_dir=DEFAULT_SKILLS_DIR if arm.enable_playbooks else None,
+                        lineage_adapter=lineage,
                         duckdb_adapter=DuckDBAdapter(paths),
                     ),
                     hooks=_build_arm_hooks(arm, arm_ws, self.policies),
@@ -1882,6 +1999,10 @@ class AblationBenchmarkRunner:
                 arm_ws,
                 enable_lineage_tool=arm.enable_lineage_tool,
                 skills_dir=DEFAULT_SKILLS_DIR if arm.enable_playbooks else None,
+                lineage_adapter=(
+                    LineageAdapter.from_workspace(arm_ws) if arm.enable_lineage_tool else None
+                ),
+                duckdb_adapter=DuckDBAdapter(LakehousePaths.from_workspace(arm_ws)),
             ),
             hooks=_build_arm_hooks(arm, arm_ws, self.policies),
             runs_dir=arm_runs_dir,
