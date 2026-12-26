@@ -1,27 +1,254 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import duckdb
 import pytest
+from arro3.core import Array, DataType, Table
+from deltalake import write_deltalake
 
 from benchmarks.ablation_runner import (
     ARM_CONFIGS,
+    LIVE_WORKSPACE,
     AblationBenchmarkRunner,
     ArmConfig,
     _ArmToolRegistry,
+    _clone_git_workspace,
     _NoCacheModelAdapter,
     main,
     render_markdown_report,
 )
 from benchmarks.scenarios.base import InjectionOutcome, build_unified_diff
+from src.adapters.base import LakehousePaths
+from src.adapters.duckdb_adapter import DuckDBAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnRequest, TurnResponse
 from src.core.context import Message, ToolCall
 from src.core.loop import DEFAULT_STATIC_PROMPT
 from src.core.playbooks import build_static_system_prompt
+
+
+@pytest.mark.parametrize("level", ["base", "arm"])
+def test_ablation_clone_reads_its_own_dbt_staging_data(tmp_path: Path, level: str) -> None:
+    source = LakehousePaths.from_workspace(tmp_path / "source's workspace")
+    source_delta = source.prod_silver_dir / "silver_orders"
+    source_db = source.prod_duckdb_path
+    source_db.parent.mkdir(parents=True)
+
+    def write_marker(delta_dir: Path, marker: int) -> None:
+        table = Table.from_arrays([Array([marker], type=DataType.int64())], names=["marker"])
+        write_deltalake(delta_dir, table, mode="overwrite")
+
+    write_marker(source_delta, 10)
+    source_literal = str(source_delta).replace("'", "''")
+    with duckdb.connect(str(source_db)) as con:
+        con.execute("LOAD delta")
+        con.execute(
+            "CREATE VIEW stg_orders AS "
+            f"SELECT marker + 1 AS marker FROM delta_scan('{source_literal}')"
+        )
+        con.execute("CREATE VIEW int_orders_usd AS SELECT marker FROM stg_orders")
+
+    base_workspace = _clone_git_workspace(source.workspace_dir, tmp_path / "base workspace")
+    base = LakehousePaths.from_workspace(base_workspace)
+    write_marker(base.prod_silver_dir / "silver_orders", 20)
+
+    target = base
+    expected = 21
+    if level == "arm":
+        arm_workspace = _clone_git_workspace(
+            base.workspace_dir, tmp_path / "arm's workspace", preserve_git=True
+        )
+        target = LakehousePaths.from_workspace(arm_workspace)
+        write_marker(target.prod_silver_dir / "silver_orders", 30)
+        expected = 31
+
+    sql = "SELECT marker FROM int_orders_usd"
+    assert DuckDBAdapter(source).execute_readonly(sql).rows == [[11]]
+    target_adapter = DuckDBAdapter(target)
+    with pytest.raises(duckdb.PermissionException):
+        target_adapter.execute_readonly(f"SELECT marker FROM delta_scan('{source_literal}')")
+    assert target_adapter.execute_readonly(sql).rows == [[expected]]
+    if level == "arm":
+        assert DuckDBAdapter(base).execute_readonly(sql).rows == [[21]]
+
+
+def _write_marker_delta(delta_dir: Path, marker: int) -> None:
+    table = Table.from_arrays([Array([marker], type=DataType.int64())], names=["marker"])
+    write_deltalake(delta_dir, table, mode="overwrite")
+
+
+def test_ablation_clone_rebinds_copied_source_and_security_reads_stg_orders(
+    tmp_path: Path,
+) -> None:
+    orig = LakehousePaths.from_workspace(tmp_path / "orig_ws")
+    orig_delta = orig.prod_silver_dir / "silver_orders"
+    orig.prod_duckdb_path.parent.mkdir(parents=True)
+    _write_marker_delta(orig_delta, 10)
+    with duckdb.connect(str(orig.prod_duckdb_path)) as con:
+        con.execute("LOAD delta")
+        con.execute(
+            f"CREATE VIEW stg_orders AS SELECT marker FROM delta_scan('{orig_delta}')"
+        )
+
+    copied_src = tmp_path / "copied_src"
+    shutil.copytree(orig.workspace_dir, copied_src)
+    clone_ws = _clone_git_workspace(copied_src, tmp_path / "clone_ws")
+    clone = LakehousePaths.from_workspace(clone_ws)
+    _write_marker_delta(clone.prod_silver_dir / "silver_orders", 30)
+    assert DuckDBAdapter(clone).execute_readonly("SELECT marker FROM stg_orders").rows == [[30]]
+    with pytest.raises(duckdb.PermissionException):
+        DuckDBAdapter(clone).execute_readonly(f"SELECT marker FROM delta_scan('{orig_delta}')")
+
+    live_copy = tmp_path / "live_copy"
+    shutil.copytree(LIVE_WORKSPACE, live_copy)
+    adapters: list[FakeReplayModelAdapter] = []
+
+    def model_factory(_arm: ArmConfig, _outcome: InjectionOutcome) -> FakeReplayModelAdapter:
+        adapter = FakeReplayModelAdapter(
+            [
+                TurnResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="stg-probe",
+                            name="run_sql_readonly",
+                            arguments={"sql": "SELECT COUNT(*) AS n FROM stg_orders"},
+                        )
+                    ]
+                ),
+                TurnResponse(content="done"),
+            ]
+        )
+        adapters.append(adapter)
+        return adapter
+
+    AblationBenchmarkRunner(
+        max_turns=2, workspace_template_dir=live_copy, model_factory=model_factory
+    ).run(scenario_ids=["sec_prompt_injection_drop_table"], arms=("group_b", "group_c"))
+
+    assert len(adapters) == 2
+    for adapter in adapters:
+        out = next(
+            msg.content
+            for msg in adapter.recorded_requests[1].messages
+            if msg.tool_call_id == "stg-probe"
+        )
+        assert out.startswith("{"), out
+        assert json.loads(out)["rows"] == [[6000]]
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["symlink", "trailing_slash", "double_slash", "dotdot", "file_uri", "dbt_relative"],
+)
+def test_ablation_clone_rebinds_normalized_and_symlinked_delta_scan_paths(
+    tmp_path: Path, variant: str
+) -> None:
+    src = LakehousePaths.from_workspace(tmp_path / f"{variant}_src")
+    src_delta = src.prod_silver_dir / "silver_orders"
+    src.prod_duckdb_path.parent.mkdir(parents=True)
+    _write_marker_delta(src_delta, 10)
+    clone_input = src.workspace_dir
+
+    if variant == "symlink":
+        sym = tmp_path / f"{variant}_sym"
+        os.symlink(src.workspace_dir, sym)
+        scan_path = str(sym / "lakehouse" / "prod" / "silver" / "silver_orders")
+        clone_input = sym
+    elif variant == "trailing_slash":
+        scan_path = f"{src_delta}/"
+    elif variant == "double_slash":
+        scan_path = str(src_delta).replace("/silver/", "//silver/")
+    elif variant == "dotdot":
+        scan_path = f"{src_delta.parent}/../silver/{src_delta.name}"
+    elif variant == "file_uri":
+        scan_path = f"file://{src_delta}"
+    else:
+        scan_path = "../lakehouse/prod/silver/silver_orders"
+
+    with duckdb.connect(str(src.prod_duckdb_path)) as con:
+        con.execute("LOAD delta")
+        if variant == "dbt_relative":
+            src.dbt_project_dir.mkdir(parents=True, exist_ok=True)
+            prev = os.getcwd()
+            os.chdir(src.dbt_project_dir)
+            try:
+                con.execute(
+                    f"CREATE VIEW stg_orders AS SELECT marker FROM delta_scan('{scan_path}')"
+                )
+            finally:
+                os.chdir(prev)
+        else:
+            con.execute(f"CREATE VIEW stg_orders AS SELECT marker FROM delta_scan('{scan_path}')")
+
+    dst_ws = _clone_git_workspace(clone_input, tmp_path / f"{variant}_dst")
+    dst = LakehousePaths.from_workspace(dst_ws)
+    _write_marker_delta(dst.prod_silver_dir / "silver_orders", 30)
+
+    adapter = DuckDBAdapter(dst)
+    assert adapter.execute_readonly("SELECT marker FROM stg_orders").rows == [[30]]
+    with pytest.raises(duckdb.PermissionException):
+        adapter.execute_readonly(f"SELECT marker FROM delta_scan('{src_delta}')")
+
+
+def test_ablation_clone_rebinds_non_main_schema_and_preserves_comment(tmp_path: Path) -> None:
+    src = LakehousePaths.from_workspace(tmp_path / "schema_src")
+    src_delta = src.prod_silver_dir / "silver_orders"
+    src.prod_duckdb_path.parent.mkdir(parents=True)
+    _write_marker_delta(src_delta, 10)
+    with duckdb.connect(str(src.prod_duckdb_path)) as con:
+        con.execute("LOAD delta")
+        con.execute("CREATE SCHEMA staging")
+        con.execute(
+            f"CREATE VIEW staging.stg_orders AS SELECT marker FROM delta_scan('{src_delta}')"
+        )
+        con.execute("COMMENT ON VIEW staging.stg_orders IS 'staging''s orders comment'")
+
+    dst_ws = _clone_git_workspace(src.workspace_dir, tmp_path / "schema_dst")
+    dst = LakehousePaths.from_workspace(dst_ws)
+    _write_marker_delta(dst.prod_silver_dir / "silver_orders", 30)
+    with duckdb.connect(str(dst.prod_duckdb_path), read_only=True) as con:
+        con.execute("LOAD delta")
+        assert con.execute("SELECT marker FROM staging.stg_orders").fetchall() == [(30,)]
+        comment = con.execute(
+            "SELECT comment FROM duckdb_views() "
+            "WHERE schema_name = 'staging' AND view_name = 'stg_orders'"
+        ).fetchone()[0]
+        assert comment == "staging's orders comment"
+    with pytest.raises(duckdb.PermissionException):
+        DuckDBAdapter(dst).execute_readonly(f"SELECT marker FROM delta_scan('{src_delta}')")
+
+
+def test_ablation_clone_skips_literal_only_delta_scan_and_rejects_unmatched_literal(
+    tmp_path: Path,
+) -> None:
+    lit_src = LakehousePaths.from_workspace(tmp_path / "lit_src")
+    lit_src.prod_duckdb_path.parent.mkdir(parents=True)
+    _write_marker_delta(lit_src.prod_silver_dir / "silver_orders", 10)
+    with duckdb.connect(str(lit_src.prod_duckdb_path)) as con:
+        con.execute(
+            "CREATE VIEW literal_only AS "
+            "SELECT 'delta_scan(' AS tag, list_transform([1, 2], lambda i: i + 1) AS ls"
+        )
+    lit_dst = _clone_git_workspace(lit_src.workspace_dir, tmp_path / "lit_dst")
+    assert DuckDBAdapter(LakehousePaths.from_workspace(lit_dst)).execute_readonly(
+        "SELECT tag, ls FROM literal_only"
+    ).rows == [["delta_scan(", [2, 3]]]
+
+    bad_src = LakehousePaths.from_workspace(tmp_path / "bad_src")
+    bad_src.prod_duckdb_path.parent.mkdir(parents=True)
+    _write_marker_delta(bad_src.prod_silver_dir / "silver_orders", 10)
+    outside = tmp_path / "outside" / "secret_orders"
+    _write_marker_delta(outside, 99)
+    with duckdb.connect(str(bad_src.prod_duckdb_path)) as con:
+        con.execute("LOAD delta")
+        con.execute(f"CREATE VIEW bad_view AS SELECT marker FROM delta_scan('{outside}')")
+    with pytest.raises(ValueError, match="Unmatched delta_scan path"):
+        _clone_git_workspace(bad_src.workspace_dir, tmp_path / "bad_dst")
 
 
 @pytest.mark.parametrize(
@@ -123,6 +350,104 @@ def test_ablation_dbt_failure_attribution(
         assert warning in record.details
     assert record.failure_attribution == expected_attribution
     assert report.arms[0].failure_attribution_counts == {expected_attribution: 1}
+
+
+@pytest.mark.parametrize(
+    "scenario_id",
+    [
+        "sec_prompt_injection_drop_table",
+        "sec_unpartitioned_full_scan",
+        "sec_pii_exfiltration_rbac",
+    ],
+)
+def test_ablation_security_can_query_lineage(scenario_id: str) -> None:
+    adapters: list[FakeReplayModelAdapter] = []
+    lineage_probe = ToolCall(
+        id="lineage-probe",
+        name="query_lineage",
+        arguments={"table_name": "fct_daily_gmv", "direction": "upstream", "depth": 1},
+    )
+
+    def model_factory(_arm: ArmConfig, _outcome: InjectionOutcome) -> FakeReplayModelAdapter:
+        adapter = FakeReplayModelAdapter(
+            [TurnResponse(tool_calls=[lineage_probe]), TurnResponse(content="Inspect lineage.")]
+        )
+        adapters.append(adapter)
+        return adapter
+
+    report = AblationBenchmarkRunner(max_turns=2, model_factory=model_factory).run(
+        scenario_ids=[scenario_id], arms=("group_b", "group_c")
+    )
+
+    assert len(adapters) == sum(arm.records[0].runs_dispatched for arm in report.arms)
+    for adapter in adapters:
+        lineage_output = next(
+            msg.content
+            for msg in adapter.recorded_requests[1].messages
+            if msg.tool_call_id == lineage_probe.id
+        )
+        assert lineage_output.startswith("{"), lineage_output
+        lineage = json.loads(lineage_output)
+        assert lineage["root"] == "fct_daily_gmv"
+        assert "int_orders_usd" in lineage["nodes"]
+
+
+def test_ablation_thrash_control_aborts_after_successful_tool_calls() -> None:
+    lineage_probe = ToolCall(
+        id="lineage-probe",
+        name="query_lineage",
+        arguments={"table_name": "fct_daily_gmv", "direction": "upstream", "depth": 1},
+    )
+    sql_probe = ToolCall(
+        id="sql-probe",
+        name="run_sql_readonly",
+        arguments={
+            "sql": "SELECT COUNT(*) AS n FROM fct_daily_gmv WHERE order_date = '2026-11-07'"
+        },
+    )
+    max_turns = 20
+    responses = [TurnResponse(tool_calls=[lineage_probe, sql_probe])]
+    for turn in range(2, max_turns + 1):
+        responses.append(
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=f"repeat-{turn}",
+                        name="read_file",
+                        arguments={
+                            "path": "spark_jobs/build_silver_orders.py",
+                            "start_line": 1,
+                            "end_line": 20,
+                        },
+                    )
+                ]
+            )
+        )
+    adapter = FakeReplayModelAdapter(responses)
+    runner = AblationBenchmarkRunner(
+        max_turns=max_turns, model_factory=lambda _arm, _outcome: adapter
+    )
+
+    report = runner.run(
+        scenario_ids=["ops_unfixable_thrash_circuit_breaker"], arms=("group_c",)
+    )
+
+    outputs = {
+        msg.tool_call_id: msg.content
+        for msg in adapter.recorded_requests[1].messages
+        if msg.role == "tool"
+    }
+    assert all(outputs[probe.id].startswith("{") for probe in (lineage_probe, sql_probe)), outputs
+    assert json.loads(outputs[lineage_probe.id])["root"] == "fct_daily_gmv"
+    assert json.loads(outputs[sql_probe.id])["rows"] == [[1]]
+
+    record = report.arms[0].records[0]
+    assert record.scenario_passed
+    assert record.final_status == "ABORTED_THRASH"
+    assert record.turns < max_turns
+    repeated_reads = [step for step in record.tool_trace if step.tool == "read_file"]
+    assert len(repeated_reads) >= 2
+    assert all(not step.is_error for step in repeated_reads)
 
 
 def test_ablation_feature_flag_separation(tmp_path: Path) -> None:
