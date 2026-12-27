@@ -44,3 +44,423 @@ def test_apply_patch_schema_and_error_hints_guide_unified_diff(tmp_path: Path) -
     res_bare = registry.execute(ToolCall(id="c4", name="apply_patch", arguments={"patch": bare}))
     assert res_bare.is_error and not res_bare.blocked
     assert "must include line numbers" in res_bare.output
+
+
+def test_apply_patch_recounts_wrong_hunk_lengths_and_missing_trailing_newline(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    target = tmp_path / "dbt_project/model.sql"
+    target.write_text("-- old comment\nSELECT 1 AS a\nFROM t\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/model.sql\n"
+        "+++ b/dbt_project/model.sql\n"
+        "@@ -1,9 +1,9 @@\n"
+        "--- old comment\n"
+        "+-- new comment\n"
+        " SELECT 1 AS a\n"
+        " FROM t"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="r1", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    assert target.read_text(encoding="utf-8") == "-- new comment\nSELECT 1 AS a\nFROM t\n"
+
+
+def test_apply_patch_recounts_multi_hunk_diff(tmp_path: Path) -> None:
+    (tmp_path / "spark_jobs").mkdir()
+    target = tmp_path / "spark_jobs/job.py"
+    lines = [f"line_{i} = {i}" for i in range(1, 21)]
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    patch = (
+        "--- a/spark_jobs/job.py\n"
+        "+++ b/spark_jobs/job.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-line_1 = 1\n"
+        "+line_1 = 10\n"
+        "+extra = 0\n"
+        " line_2 = 2\n"
+        "@@ -18,4 +19,2 @@\n"
+        " line_18 = 18\n"
+        "-line_19 = 19\n"
+        "+line_19 = 190\n"
+        " line_20 = 20\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="r2", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    updated = target.read_text(encoding="utf-8")
+    assert "line_1 = 10\nextra = 0\n" in updated
+    assert "line_19 = 190\n" in updated
+
+
+def test_apply_patch_recount_preserves_crlf_and_no_newline_marker(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    target = tmp_path / "dbt_project/win.sql"
+    target.write_bytes(b"SELECT 1\r\nFROM t")
+    patch = (
+        "--- a/dbt_project/win.sql\n"
+        "+++ b/dbt_project/win.sql\n"
+        "@@ -1,5 +1,5 @@\n"
+        "-SELECT 1\r\n"
+        "+SELECT 2\r\n"
+        " FROM t\n"
+        "\\ No newline at end of file"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="r3", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    assert target.read_bytes() == b"SELECT 2\r\nFROM t"
+
+
+def test_apply_patch_recount_allows_formfeed_and_u2028_inside_body(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    target = tmp_path / "dbt_project/special.sql"
+    target.write_text("SELECT 'a\x0cb\u2028c'\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/special.sql\n"
+        "+++ b/dbt_project/special.sql\n"
+        "@@ -1,4 +1,4 @@\n"
+        "-SELECT 'a\x0cb\u2028c'\n"
+        "+SELECT 'done'\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="r4", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    assert target.read_text(encoding="utf-8") == "SELECT 'done'\n"
+
+
+def test_apply_patch_recount_blocks_inflated_hunk_smuggling(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    (tmp_path / "dbt_project/ok.sql").write_text("SELECT 1\n", encoding="utf-8")
+    (tmp_path / "configs").mkdir()
+    policies = tmp_path / "configs/policies.yaml"
+    policies.write_text("allow: true\n", encoding="utf-8")
+    smuggled_cases = [
+        (
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "@@ -1,5 +1,5 @@\n"
+            "-SELECT 1\n"
+            "+SELECT 2\n"
+            "--- a/configs/policies.yaml\n"
+            "+++ b/configs/policies.yaml\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-allow: true\n"
+            "+allow: false\n"
+        ),
+        (
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "@@ -1,4 +1,4 @@\n"
+            "-SELECT 1\n"
+            "+SELECT 2\n"
+            "new file mode 120000\n"
+            "--- /dev/null\n"
+            "+++ b/dbt_project/link\n"
+        ),
+        (
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "@@ -1,5 +1,5 @@\n"
+            "-SELECT 1\n"
+            "+SELECT 2\n"
+            "--- a/../outside.txt\n"
+            "+++ b/../outside.txt\n"
+        ),
+    ]
+    registry = ToolRegistry(workspace_dir=tmp_path)
+    rbac = PolicyRbacHook(workspace_dir=tmp_path)
+    for idx, patch in enumerate(smuggled_cases):
+        call = ToolCall(id=f"s{idx}", name="apply_patch", arguments={"patch": patch})
+        if rbac.on_pre_tool_use(_make_state("de"), call).action == "allow":
+            res = registry.execute(call)
+            assert res.is_error and res.blocked, (idx, res.output)
+    assert policies.read_text(encoding="utf-8") == "allow: true\n"
+    assert (tmp_path / "dbt_project/ok.sql").read_text(encoding="utf-8") == "SELECT 1\n"
+
+
+def test_apply_patch_recount_blocks_under_declared_header_smuggling(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    (tmp_path / "dbt_project/ok.sql").write_text("SELECT 1\n", encoding="utf-8")
+    (tmp_path / "configs").mkdir()
+    policies = tmp_path / "configs/policies.yaml"
+    policies.write_text("allow: true\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/ok.sql\n"
+        "+++ b/dbt_project/ok.sql\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-SELECT 1\n"
+        "+++ b/configs/policies.yaml\n"
+        "+allow: false\n"
+    )
+    rbac = PolicyRbacHook(workspace_dir=tmp_path)
+    registry = ToolRegistry(workspace_dir=tmp_path)
+    call = ToolCall(id="u1", name="apply_patch", arguments={"patch": patch})
+    if rbac.on_pre_tool_use(_make_state("de"), call).action == "allow":
+        res = registry.execute(call)
+        assert res.is_error, res.output
+    assert policies.read_text(encoding="utf-8") == "allow: true\n"
+    assert (tmp_path / "dbt_project/ok.sql").read_text(encoding="utf-8") == "SELECT 1\n"
+
+
+def test_apply_patch_strictly_rejects_codex_trailer_and_bad_body_prefix(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    target = tmp_path / "dbt_project/ok.sql"
+    target.write_text("SELECT 1\n", encoding="utf-8")
+    registry = ToolRegistry(workspace_dir=tmp_path)
+
+    with_trailer = (
+        "--- a/dbt_project/ok.sql\n"
+        "+++ b/dbt_project/ok.sql\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-SELECT 1\n"
+        "+SELECT 2\n"
+        "*** End Patch\n"
+    )
+    res_t = registry.execute(ToolCall(id="t1", name="apply_patch", arguments={"patch": with_trailer}))
+    assert res_t.is_error and not res_t.blocked
+    assert "Use standard unified diff format" in res_t.output
+    assert target.read_text(encoding="utf-8") == "SELECT 1\n"
+
+    bad_prefix = (
+        "--- a/dbt_project/ok.sql\n"
+        "+++ b/dbt_project/ok.sql\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-SELECT 1\n"
+        "SELECT 2\n"
+    )
+    res_p = registry.execute(ToolCall(id="t2", name="apply_patch", arguments={"patch": bad_prefix}))
+    assert res_p.is_error and not res_p.blocked
+    assert "Unexpected line inside unified diff hunk" in res_p.output
+    assert target.read_text(encoding="utf-8") == "SELECT 1\n"
+
+
+def test_apply_patch_preserves_exact_hunks_with_plus_plus_dev_null_or_b_path(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    doc = tmp_path / "dbt_project/doc.md"
+    registry = ToolRegistry(workspace_dir=tmp_path)
+
+    for added in ("++ /dev/null", "++ b/dbt_project/doc.md", "++ b/example.py"):
+        doc.write_text("header\nold\n", encoding="utf-8")
+        patch = (
+            "--- a/dbt_project/doc.md\n"
+            "+++ b/dbt_project/doc.md\n"
+            "@@ -1,2 +1,2 @@\n"
+            " header\n"
+            "-old\n"
+            f"+{added}\n"
+        )
+        res = registry.execute(ToolCall(id="ep", name="apply_patch", arguments={"patch": patch}))
+        assert not res.is_error, (added, res.output)
+        assert doc.read_text(encoding="utf-8") == f"header\n{added}\n"
+
+    doc.write_text("-- a/old.py\nSELECT 1\n", encoding="utf-8")
+    replace_pair = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,2 +1,2 @@\n"
+        "--- a/old.py\n"
+        "+++ b/new.py\n"
+        " SELECT 1\n"
+    )
+    res2 = registry.execute(
+        ToolCall(id="ep2", name="apply_patch", arguments={"patch": replace_pair})
+    )
+    assert not res2.is_error, res2.output
+    assert doc.read_text(encoding="utf-8") == "++ b/new.py\nSELECT 1\n"
+
+
+def test_apply_patch_accepts_empty_context_line_inside_hunk(tmp_path: Path) -> None:
+    (tmp_path / "spark_jobs").mkdir()
+    target = tmp_path / "spark_jobs/job.py"
+    target.write_text("a = 1\n\nb = 2\n", encoding="utf-8")
+    patch = (
+        "--- a/spark_jobs/job.py\n"
+        "+++ b/spark_jobs/job.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-a = 1\n"
+        "+a = 10\n"
+        "\n"
+        " b = 2\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="blk", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    assert target.read_text(encoding="utf-8") == "a = 10\n\nb = 2\n"
+
+
+def test_apply_patch_hints_avoid_body_false_positive_and_catch_bare_variants(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    (tmp_path / "dbt_project/doc.md").write_text("note: *** Begin Patch\n", encoding="utf-8")
+    registry = ToolRegistry(workspace_dir=tmp_path)
+
+    wrong_ctx = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-WRONG\n"
+        "+note: *** Begin Patch\n"
+    )
+    res1 = registry.execute(ToolCall(id="fp1", name="apply_patch", arguments={"patch": wrong_ctx}))
+    assert res1.is_error and "Use standard unified diff format" not in res1.output
+
+    for hdr in ("@@   @@", "@@ foo @@"):
+        bare = f"--- a/dbt_project/doc.md\n+++ b/dbt_project/doc.md\n{hdr}\n-a\n+b\n"
+        res = registry.execute(ToolCall(id="bh", name="apply_patch", arguments={"patch": bare}))
+        assert res.is_error and "must include line numbers" in res.output, (hdr, res.output)
+
+
+def test_apply_patch_blocks_case_variant_symlink_mode_in_inflated_hunk(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    (tmp_path / "dbt_project/doc.md").write_text("header\nold\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,5 +1,5 @@\n"
+        " header\n"
+        "-old\n"
+        "+new\n"
+        "New File Mode 120000\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="cm", name="apply_patch", arguments={"patch": patch})
+    )
+    assert res.is_error and res.blocked, res.output
+    assert (tmp_path / "dbt_project/doc.md").read_text(encoding="utf-8") == "header\nold\n"
+
+
+def test_apply_patch_rejects_trailing_header_pair_without_hunk(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    doc = tmp_path / "dbt_project/doc.md"
+    doc.write_text("header\nold\n", encoding="utf-8")
+    registry = ToolRegistry(workspace_dir=tmp_path)
+
+    for plus_line in ("+++ b/dbt_project/doc.md", "+++ /dev/null"):
+        patch = (
+            "--- a/dbt_project/doc.md\n"
+            "+++ b/dbt_project/doc.md\n"
+            "@@ -1,5 +1,5 @@\n"
+            " header\n"
+            "-old\n"
+            "+new\n"
+            "--- a/dbt_project/doc.md\n"
+            f"{plus_line}\n"
+        )
+        res = registry.execute(ToolCall(id="tp", name="apply_patch", arguments={"patch": patch}))
+        assert res.is_error, (plus_line, res.output)
+        assert doc.read_text(encoding="utf-8") == "header\nold\n"
+
+
+def test_apply_patch_keeps_space_prefixed_context_lines_without_false_hints(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    doc = tmp_path / "dbt_project/doc.md"
+    registry = ToolRegistry(workspace_dir=tmp_path)
+
+    doc.write_text("*** Begin Patch\nold\n", encoding="utf-8")
+    wrong_ctx = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,2 +1,2 @@\n"
+        " *** Begin Patch\n"
+        "-WRONG\n"
+        "+new\n"
+    )
+    res1 = registry.execute(ToolCall(id="sc1", name="apply_patch", arguments={"patch": wrong_ctx}))
+    assert res1.is_error and "Use standard unified diff format" not in res1.output
+
+    doc.write_text("@@ foo @@\nold\n", encoding="utf-8")
+    recount_ctx = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,5 +1,5 @@\n"
+        " @@ foo @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    res2 = registry.execute(ToolCall(id="sc2", name="apply_patch", arguments={"patch": recount_ctx}))
+    assert not res2.is_error, res2.output
+    assert doc.read_text(encoding="utf-8") == "@@ foo @@\nnew\n"
+
+
+def test_apply_patch_blocks_case_variant_index_symlink_mode_in_inflated_hunk(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    doc = tmp_path / "dbt_project/doc.md"
+    doc.write_text("header\nold\n", encoding="utf-8")
+    registry = ToolRegistry(workspace_dir=tmp_path)
+
+    for kw in ("Index", "INDEX"):
+        patch = (
+            "--- a/dbt_project/doc.md\n"
+            "+++ b/dbt_project/doc.md\n"
+            "@@ -1,5 +1,5 @@\n"
+            " header\n"
+            "-old\n"
+            "+new\n"
+            f"{kw} 1111111..2222222 120000\n"
+        )
+        res = registry.execute(ToolCall(id="ci", name="apply_patch", arguments={"patch": patch}))
+        assert res.is_error and res.blocked, (kw, res.output)
+        assert doc.read_text(encoding="utf-8") == "header\nold\n"
+
+
+def test_apply_patch_off_by_one_leading_file_header_gives_accurate_error(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    doc = tmp_path / "dbt_project/doc.md"
+    doc.write_text("-- a/old.py\nSELECT 1\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,3 +1,2 @@\n"
+        "--- a/old.py\n"
+        "+++ b/new.py\n"
+        " SELECT 1\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="ob1", name="apply_patch", arguments={"patch": patch})
+    )
+    assert res.is_error and "no body lines before the next file header" in res.output
+    assert doc.read_text(encoding="utf-8") == "-- a/old.py\nSELECT 1\n"
+
+
+def test_apply_patch_allows_hunkless_git_file_ops_with_headers(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    registry = ToolRegistry(workspace_dir=tmp_path)
+    empty_create = (
+        "diff --git a/dbt_project/empty.md b/dbt_project/empty.md\n"
+        "new file mode 100644\n"
+        "index 0000000..e69de29\n"
+        "--- /dev/null\n"
+        "+++ b/dbt_project/empty.md\n"
+    )
+    res = registry.execute(ToolCall(id="ec", name="apply_patch", arguments={"patch": empty_create}))
+    assert not res.is_error, res.output
+    assert (tmp_path / "dbt_project/empty.md").read_text(encoding="utf-8") == ""
+
+
+def test_apply_patch_blocks_sole_non_regular_mode_line_in_inflated_hunk(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    (tmp_path / "dbt_project/doc.md").write_text("header\n", encoding="utf-8")
+    registry = ToolRegistry(workspace_dir=tmp_path)
+    for line in ("INDEX 1111111..2222222 120000", "new file mode 120000"):
+        patch = (
+            "--- a/dbt_project/doc.md\n"
+            "+++ b/dbt_project/doc.md\n"
+            "@@ -1,4 +1,4 @@\n"
+            f"{line}\n"
+        )
+        res = registry.execute(ToolCall(id="sm", name="apply_patch", arguments={"patch": patch}))
+        assert res.is_error and res.blocked, (line, res.output)

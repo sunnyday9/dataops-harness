@@ -21,7 +21,7 @@ from src.core.context import ToolCall, ToolResult
 from src.core.worktree import (
     extract_raw_patch_paths,
     format_patch_error,
-    normalize_unified_diff_headers,
+    normalize_and_recount_unified_diff,
 )
 
 ALLOWED_GIT_SUBCOMMANDS = frozenset({"log", "diff", "blame", "show"})
@@ -170,21 +170,6 @@ def _has_catastrophic_quantifier(pattern: str) -> bool:
             continue
         index += 1
     return False
-
-
-def _normalize_unified_diff_headers(patch_text: str) -> str:
-    """Ensure prefix-less diff file headers carry standard a/ and b/ prefixes outside hunks."""
-    return normalize_unified_diff_headers(patch_text)
-
-
-def extract_raw_patch_targets_safe_order(
-    registry: ToolRegistry, patch_text: str
-) -> tuple[list[str], str]:
-    """Validate original patch targets before normalization, then re-validate normalized diff."""
-    targets = registry._extract_patch_targets(patch_text)
-    normalized_patch = _normalize_unified_diff_headers(patch_text)
-    registry._extract_patch_targets(normalized_patch)
-    return targets, normalized_patch
 
 
 class ToolRegistry:
@@ -811,7 +796,9 @@ class ToolRegistry:
                 is_error=True,
             )
         try:
-            targets, normalized_patch = extract_raw_patch_targets_safe_order(self, patch_text)
+            validated = normalize_and_recount_unified_diff(
+                patch_text, validate_targets=self._extract_patch_targets
+            )
         except ValueError as exc:
             return ToolResult(
                 tool_call_id="",
@@ -820,7 +807,8 @@ class ToolRegistry:
                 is_error=True,
             )
 
-        patch_bytes = normalized_patch.encode("utf-8")
+        targets = list(validated.targets)
+        patch_bytes = validated.patch_text.encode("utf-8")
         check_proc = subprocess.run(
             ["git", "apply", "--check", "-"],
             cwd=str(self.workspace_dir),

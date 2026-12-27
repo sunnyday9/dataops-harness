@@ -4,6 +4,8 @@ import re
 import shlex
 import shutil
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from src.core.approval_store import exclusive_file_lock
@@ -11,6 +13,32 @@ from src.core.approval_store import exclusive_file_lock
 GIT_WORKTREE_TIMEOUT_SECONDS = 30.0
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_RECOUNT_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+_ALLOWED_OUTSIDE_HUNK_PREFIXES = (
+    "diff --git ",
+    "index ",
+    "old mode ",
+    "new mode ",
+    "new file mode ",
+    "deleted file mode ",
+    "old file mode ",
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "--- ",
+    "+++ ",
+    "Binary files ",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedPatch:
+    targets: tuple[str, ...]
+    patch_text: str
+    recounted_hunks: int
 _UNIFIED_DIFF_EXAMPLE = (
     "Use standard unified diff format (not '*** Begin Patch' / '*** End Patch'), "
     "with line numbers on every hunk header, e.g.:\n"
@@ -23,15 +51,26 @@ _UNIFIED_DIFF_EXAMPLE = (
 )
 
 
+_CODEX_PATCH_LINE_PREFIXES = ("*** Begin Patch", "*** Update File:", "*** End Patch")
+_BARE_HUNK_RE = re.compile(r"^@@(?:.*@@)?$")
+
+
 def format_patch_error(patch_text: str, error: str | Exception) -> str:
     msg = str(error)
-    lines = [ln.removesuffix("\r").strip() for ln in _split_diff_lines(patch_text)]
-    if any(
-        marker in patch_text
-        for marker in ("*** Begin Patch", "*** Update File:", "*** End Patch")
-    ):
+    unprefixed = [
+        ln.removesuffix("\r").strip()
+        for ln in _split_diff_lines(patch_text)
+        if not ln.startswith((" ", "+", "-"))
+    ]
+    if any(ln.startswith(_CODEX_PATCH_LINE_PREFIXES) for ln in unprefixed):
         return f"{msg}\n{_UNIFIED_DIFF_EXAMPLE}"
-    if "@@" in lines or "No valid patches in input" in msg:
+    if (
+        any(
+            _BARE_HUNK_RE.match(ln) is not None and _RECOUNT_HUNK_HEADER_RE.match(ln) is None
+            for ln in unprefixed
+        )
+        or "No valid patches in input" in msg
+    ):
         return (
             f"{msg}\nUnified diff hunk headers must include line numbers "
             "(e.g. '@@ -10,3 +10,3 @@'); use read_file first to get line numbers."
@@ -416,6 +455,274 @@ def normalize_unified_diff_headers(patch_text: str) -> str:
         idx += 1
 
     return ("\n".join(out) + "\n") if out else ""
+
+
+def _is_file_header_boundary(lines: list[str], idx: int, *, in_declared_hunk: bool) -> bool:
+    hdr = lines[idx].removesuffix("\r")
+    if hdr.startswith(
+        (
+            "diff --git ",
+            "index ",
+            "rename ",
+            "copy ",
+            "similarity ",
+            "dissimilarity ",
+            "Binary files ",
+        )
+    ):
+        return True
+    if _MODE_HEADER_RE.match(hdr) is not None or _INDEX_HEADER_RE.match(hdr) is not None:
+        return True
+    if hdr.startswith(("+++ b/", "+++ /dev/null")):
+        return True
+    if (
+        hdr.startswith(("--- a/", "--- /dev/null"))
+        and idx + 1 < len(lines)
+        and lines[idx + 1].removesuffix("\r").startswith(("+++ b/", "+++ /dev/null"))
+    ):
+        return True
+    if in_declared_hunk:
+        return False
+    if hdr.startswith("+++ "):
+        return True
+    return (
+        hdr.startswith("--- ")
+        and idx + 1 < len(lines)
+        and lines[idx + 1].removesuffix("\r").startswith("+++ ")
+    )
+
+
+def _try_consume_exact_hunk(
+    lines: list[str], start_idx: int, orig_old_len: int, orig_new_len: int
+) -> tuple[list[str], int] | None:
+    old_rem = orig_old_len
+    new_rem = orig_new_len
+    idx = start_idx
+    body: list[str] = []
+    while old_rem > 0 or new_rem > 0:
+        if idx >= len(lines):
+            return None
+        line = lines[idx]
+        line_hdr = line.removesuffix("\r")
+        if line.startswith("-"):
+            if old_rem == 0:
+                return None
+            old_rem -= 1
+        elif line.startswith("+"):
+            if new_rem == 0:
+                return None
+            new_rem -= 1
+        elif line.startswith(" ") or line_hdr == "":
+            if old_rem == 0 or new_rem == 0:
+                return None
+            old_rem -= 1
+            new_rem -= 1
+        elif line_hdr.startswith("\\ No newline"):
+            pass
+        else:
+            return None
+        body.append(line)
+        idx += 1
+    if idx < len(lines) and lines[idx].removesuffix("\r").startswith("\\ No newline"):
+        body.append(lines[idx])
+        idx += 1
+    if idx < len(lines):
+        nxt = lines[idx].removesuffix("\r")
+        if not (
+            nxt == ""
+            or _RECOUNT_HUNK_HEADER_RE.match(nxt) is not None
+            or _is_file_header_boundary(lines, idx, in_declared_hunk=False)
+        ):
+            return None
+    if not body:
+        return None
+    return body, idx
+
+
+def _reject_non_regular_mode(hdr: str) -> bool:
+    mode_match = _MODE_HEADER_RE.match(hdr)
+    if mode_match is not None:
+        mode_val = (mode_match.group(1) or "").strip()
+        if mode_val not in _ALLOWED_PATCH_MODES:
+            raise PermissionError(
+                "Symbolic link or submodule (non-regular file mode) in apply_patch is forbidden."
+            )
+        return True
+    index_match = _INDEX_HEADER_RE.match(hdr)
+    if index_match is not None:
+        index_mode = (index_match.group(1) or "").strip()
+        if index_mode and index_mode not in _ALLOWED_PATCH_MODES:
+            raise PermissionError(
+                "Symbolic link or submodule (non-regular file mode) in apply_patch is forbidden."
+            )
+        return True
+    return False
+
+
+def _recount_unified_diff_hunks(patch_text: str) -> tuple[str, int, bool]:
+    lines = _split_diff_lines(patch_text)
+    out: list[str] = []
+    recounted_hunks = 0
+    saw_minus_header = False
+    saw_plus_without_hunk = False
+    saw_git_file_op = False
+    missing_hunk = False
+    idx = 0
+
+    while idx < len(lines):
+        hdr = lines[idx].removesuffix("\r")
+        match = _RECOUNT_HUNK_HEADER_RE.match(hdr)
+        if match is None:
+            if _BARE_HUNK_RE.match(hdr.strip()) is not None:
+                raise ValueError("Unified diff hunk header is missing line numbers.")
+            if _reject_non_regular_mode(hdr):
+                if _MODE_HEADER_RE.match(hdr) is not None and not saw_plus_without_hunk:
+                    saw_git_file_op = True
+                saw_minus_header = False
+                out.append(hdr)
+                idx += 1
+                continue
+            if hdr.startswith("+++ "):
+                if not saw_minus_header:
+                    raise ValueError(
+                        f"Unexpected dangling '+++ ' header outside unified diff hunk: {hdr!r}"
+                    )
+                saw_minus_header = False
+                saw_plus_without_hunk = True
+                out.append(hdr)
+                idx += 1
+                continue
+            if hdr.startswith(("diff --git ", "--- ")):
+                if saw_plus_without_hunk and not saw_git_file_op:
+                    missing_hunk = True
+                saw_plus_without_hunk = False
+                if hdr.startswith("diff --git "):
+                    saw_git_file_op = False
+            if hdr.startswith(("rename ", "copy ")):
+                saw_git_file_op = True
+            if hdr == "" or hdr.startswith(_ALLOWED_OUTSIDE_HUNK_PREFIXES):
+                saw_minus_header = hdr.startswith("--- ")
+                out.append(hdr)
+                idx += 1
+                continue
+            raise ValueError(f"Unexpected line outside unified diff hunk: {hdr!r}")
+
+        saw_minus_header = False
+        saw_plus_without_hunk = False
+        saw_git_file_op = False
+        old_start = int(match.group(1))
+        orig_old_len = int(match.group(2)) if match.group(2) is not None else 1
+        new_start = int(match.group(3))
+        orig_new_len = int(match.group(4)) if match.group(4) is not None else 1
+        tail = match.group(5)
+        idx += 1
+
+        exact = _try_consume_exact_hunk(lines, idx, orig_old_len, orig_new_len)
+        if exact is not None:
+            body, idx = exact
+            out.append(hdr)
+            out.extend(body)
+            continue
+
+        orig_old_rem = orig_old_len
+        orig_new_rem = orig_new_len
+        body = []
+        while idx < len(lines):
+            body_line = lines[idx]
+            body_hdr = body_line.removesuffix("\r")
+            if (
+                _RECOUNT_HUNK_HEADER_RE.match(body_hdr) is not None
+                or (
+                    not body_line.startswith((" ", "+", "-"))
+                    and _BARE_HUNK_RE.match(body_hdr.strip()) is not None
+                )
+            ):
+                break
+            if _is_file_header_boundary(
+                lines, idx, in_declared_hunk=(orig_old_rem > 0 or orig_new_rem > 0)
+            ):
+                break
+            if body_line.startswith("-"):
+                orig_old_rem = max(orig_old_rem - 1, 0)
+                body.append(body_line)
+                idx += 1
+                continue
+            if body_line.startswith("+"):
+                orig_new_rem = max(orig_new_rem - 1, 0)
+                body.append(body_line)
+                idx += 1
+                continue
+            if body_line.startswith(" "):
+                orig_old_rem = max(orig_old_rem - 1, 0)
+                orig_new_rem = max(orig_new_rem - 1, 0)
+                body.append(body_line)
+                idx += 1
+                continue
+            if body_hdr == "":
+                if idx + 1 >= len(lines) or _is_file_header_boundary(
+                    lines, idx + 1, in_declared_hunk=False
+                ) or _RECOUNT_HUNK_HEADER_RE.match(lines[idx + 1].removesuffix("\r")) is not None:
+                    break
+                orig_old_rem = max(orig_old_rem - 1, 0)
+                orig_new_rem = max(orig_new_rem - 1, 0)
+                body.append(body_line)
+                idx += 1
+                continue
+            if body_hdr.startswith("\\ No newline"):
+                body.append(body_line)
+                idx += 1
+                continue
+            raise ValueError(f"Unexpected line inside unified diff hunk: {body_hdr!r}")
+
+        if not body:
+            if idx < len(lines):
+                _reject_non_regular_mode(lines[idx].removesuffix("\r"))
+                if _is_file_header_boundary(lines, idx, in_declared_hunk=False):
+                    raise ValueError(
+                        "Unified diff hunk contains no body lines before the next file header."
+                    )
+            raise ValueError("Unified diff hunk must not be empty.")
+        old_len = sum(
+            1 for line in body if line.startswith((" ", "-")) or line.removesuffix("\r") == ""
+        )
+        new_len = sum(
+            1 for line in body if line.startswith((" ", "+")) or line.removesuffix("\r") == ""
+        )
+        if old_len != orig_old_len or new_len != orig_new_len:
+            recounted_hunks += 1
+        out.append(f"@@ -{old_start},{old_len} +{new_start},{new_len} @@{tail}")
+        out.extend(body)
+
+    if saw_plus_without_hunk and not saw_git_file_op:
+        missing_hunk = True
+    rebuilt = ("\n".join(out) + "\n") if out else ""
+    return rebuilt, recounted_hunks, missing_hunk
+
+
+def normalize_and_recount_unified_diff(
+    patch_text: str,
+    *,
+    validate_targets: Callable[[str], list[str]],
+) -> ValidatedPatch:
+    original_targets = validate_targets(patch_text)
+    header_normalized = normalize_unified_diff_headers(patch_text)
+    header_targets = validate_targets(header_normalized)
+    if set(header_targets) != set(original_targets):
+        raise PermissionError("Unified diff target set changed after header normalization.")
+    recounted_patch, recounted_hunks, missing_hunk = _recount_unified_diff_hunks(
+        header_normalized
+    )
+    final_targets = validate_targets(recounted_patch)
+    if set(final_targets) != set(original_targets):
+        raise PermissionError("Unified diff target set changed after hunk recount.")
+    if missing_hunk:
+        raise ValueError("Unified diff file header is missing a hunk.")
+    return ValidatedPatch(
+        targets=tuple(original_targets),
+        patch_text=recounted_patch,
+        recounted_hunks=recounted_hunks,
+    )
+
 
 _IGNORED_PREFIXES = (
     ".scratch/",
