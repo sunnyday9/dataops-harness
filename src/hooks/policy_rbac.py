@@ -9,7 +9,7 @@ from sqlglot import exp
 
 from src.core.context import RunState, ToolCall
 from src.core.policy import PoliciesConfig, RolePolicy, load_policies, normalize_sql_dialect
-from src.core.worktree import extract_raw_patch_paths
+from src.core.worktree import extract_raw_patch_paths, format_patch_error
 from src.hooks.base import PreToolDecision, PreToolUseHook
 from src.hooks.sql_guard import (
     extract_referenced_tables,
@@ -454,8 +454,10 @@ class PolicyRbacHook(PreToolUseHook):
 
         try:
             targets = self._extract_patch_targets(patch_text)
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return PreToolDecision(action="block", reason=str(exc))
+        except ValueError as exc:
+            return PreToolDecision(action="block", reason=format_patch_error(patch_text, exc))
 
         for rel in targets:
             if not _patch_target_allowed(rel, role_policy.allow_patch_paths):

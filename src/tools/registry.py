@@ -18,7 +18,11 @@ from src.adapters.model_adapter import ToolDefinition
 from src.adapters.postgres_adapter import PostgresAdapter
 from src.adapters.spark_adapter import discover_java_home
 from src.core.context import ToolCall, ToolResult
-from src.core.worktree import extract_raw_patch_paths, normalize_unified_diff_headers
+from src.core.worktree import (
+    extract_raw_patch_paths,
+    format_patch_error,
+    normalize_unified_diff_headers,
+)
 
 ALLOWED_GIT_SUBCOMMANDS = frozenset({"log", "diff", "blame", "show"})
 _SPARK_SUBPROCESS_ENV_VARS = (
@@ -299,7 +303,11 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="apply_patch",
-                description="Apply a unified diff patch strictly inside workspace/.",
+                description=(
+                    "Apply a standard unified diff strictly inside workspace/. "
+                    "Do not use '*** Begin Patch'. Every hunk header must include line numbers, "
+                    "e.g.:\n--- a/file.py\n+++ b/file.py\n@@ -10,3 +10,3 @@\n context\n-old\n+new"
+                ),
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -802,7 +810,15 @@ class ToolRegistry:
                 output=f"Patch exceeds maximum size of {MAX_PATCH_BYTES} bytes.",
                 is_error=True,
             )
-        targets, normalized_patch = extract_raw_patch_targets_safe_order(self, patch_text)
+        try:
+            targets, normalized_patch = extract_raw_patch_targets_safe_order(self, patch_text)
+        except ValueError as exc:
+            return ToolResult(
+                tool_call_id="",
+                name="apply_patch",
+                output=format_patch_error(patch_text, exc),
+                is_error=True,
+            )
 
         patch_bytes = normalized_patch.encode("utf-8")
         check_proc = subprocess.run(
@@ -818,7 +834,9 @@ class ToolRegistry:
             return ToolResult(
                 tool_call_id="",
                 name="apply_patch",
-                output=f"git apply --check failed:\n{check_err}",
+                output=format_patch_error(
+                    patch_text, f"git apply --check failed:\n{check_err}"
+                ),
                 is_error=True,
             )
 

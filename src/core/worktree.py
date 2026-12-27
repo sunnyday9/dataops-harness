@@ -11,6 +11,32 @@ from src.core.approval_store import exclusive_file_lock
 GIT_WORKTREE_TIMEOUT_SECONDS = 30.0
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_UNIFIED_DIFF_EXAMPLE = (
+    "Use standard unified diff format (not '*** Begin Patch' / '*** End Patch'), "
+    "with line numbers on every hunk header, e.g.:\n"
+    "--- a/path/to/file.py\n"
+    "+++ b/path/to/file.py\n"
+    "@@ -10,3 +10,3 @@\n"
+    " context\n"
+    "-old\n"
+    "+new"
+)
+
+
+def format_patch_error(patch_text: str, error: str | Exception) -> str:
+    msg = str(error)
+    lines = [ln.removesuffix("\r").strip() for ln in _split_diff_lines(patch_text)]
+    if any(
+        marker in patch_text
+        for marker in ("*** Begin Patch", "*** Update File:", "*** End Patch")
+    ):
+        return f"{msg}\n{_UNIFIED_DIFF_EXAMPLE}"
+    if "@@" in lines or "No valid patches in input" in msg:
+        return (
+            f"{msg}\nUnified diff hunk headers must include line numbers "
+            "(e.g. '@@ -10,3 +10,3 @@'); use read_file first to get line numbers."
+        )
+    return msg
 _ALLOWED_PATCH_MODES = frozenset({"100644", "100755"})
 _MODE_HEADER_RE = re.compile(
     r"^(?:new\s+file\s+|deleted\s+file\s+|old\s+file\s+|old\s+|new\s+)?mode(?:\s+(.*))?$",
