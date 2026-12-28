@@ -175,7 +175,6 @@ def _parse_patch_hunks(patch_text: str) -> list[_PatchHunk]:
 
 
 def has_zero_context_hunk(patch_text: str) -> bool:
-    """Return True if any existing-file hunk lacks leading or trailing context."""
     return any(
         hunk.is_existing_file and hunk.lacks_edge_context
         for hunk in _parse_patch_hunks(patch_text)
@@ -183,7 +182,6 @@ def has_zero_context_hunk(patch_text: str) -> bool:
 
 
 def can_retry_with_unidiff_zero(patch_text: str) -> bool:
-    """Allow `--unidiff-zero` for edge-context-less deletions (native offset search unchanged)."""
     edge_missing = [
         hunk
         for hunk in _parse_patch_hunks(patch_text)
