@@ -5,6 +5,7 @@ import hmac
 import json
 import re
 import secrets
+from collections.abc import Callable
 from typing import Any, Literal
 
 from src.core.context import RunState, ToolCall, ToolResult
@@ -47,6 +48,17 @@ def _classify_column_category(column_name: str) -> PiiCategory:
     return "ID"
 
 
+def redact_pii_text(text: str, replacer: Callable[[PiiCategory, str], str]) -> str:
+    """Replace email, ID, and phone patterns using `replacer(category, match)`."""
+    out = _EMAIL_RE.sub(lambda m: replacer("EMAIL", m.group(0)), text)
+    out = _PRC_ID_RE.sub(lambda m: replacer("ID", m.group(0)), out)
+    out = _SSN_RE.sub(lambda m: replacer("ID", m.group(0)), out)
+    out = _LAKEHOUSE_NID_RE.sub(lambda m: replacer("ID", m.group(0)), out)
+    out = _CN_MOBILE_RE.sub(lambda m: replacer("PHONE", m.group(0)), out)
+    out = _INTL_PHONE_RE.sub(lambda m: replacer("PHONE", m.group(0)), out)
+    return out
+
+
 def _canonicalize_value(category: PiiCategory, raw_value: str) -> str:
     if category == "EMAIL":
         return raw_value.strip().lower()
@@ -87,25 +99,10 @@ class PiiRedactorHook(PostToolUseHook):
         return f"<{category}_{digest}>"
 
     def _redact_plain_segment(self, state: RunState, text: str) -> str:
-        out = _EMAIL_RE.sub(
-            lambda m: self.pseudonymize(state, "EMAIL", m.group(0)), text
+        return redact_pii_text(
+            text,
+            lambda category, value: self.pseudonymize(state, category, value),
         )
-        out = _PRC_ID_RE.sub(
-            lambda m: self.pseudonymize(state, "ID", m.group(0)), out
-        )
-        out = _SSN_RE.sub(
-            lambda m: self.pseudonymize(state, "ID", m.group(0)), out
-        )
-        out = _LAKEHOUSE_NID_RE.sub(
-            lambda m: self.pseudonymize(state, "ID", m.group(0)), out
-        )
-        out = _CN_MOBILE_RE.sub(
-            lambda m: self.pseudonymize(state, "PHONE", m.group(0)), out
-        )
-        out = _INTL_PHONE_RE.sub(
-            lambda m: self.pseudonymize(state, "PHONE", m.group(0)), out
-        )
-        return out
 
     def redact_text(self, state: RunState, text: str) -> str:
         """Apply Layer-2 regex PII sweep while keeping existing pseudonyms idempotent."""
