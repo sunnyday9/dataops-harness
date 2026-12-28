@@ -62,6 +62,14 @@ _BARE_HUNK_RE = re.compile(r"^@@(?:.*@@)?$")
 _ZERO_CONTEXT_HINT = (
     "Include at least 1 unchanged context line before and after changes in each hunk."
 )
+_RETRYABLE_PATCH_FAILED_RE = re.compile(r"error:\s+patch failed:\s+.+:\d+")
+_RETRYABLE_PATCH_DOES_NOT_APPLY_RE = re.compile(r"error:\s+.+:\s+patch does not apply")
+_END_PATCH_UNEXPECTED_MSGS = frozenset(
+    {
+        "Unexpected line inside unified diff hunk: '*** End Patch'",
+        "Unexpected line outside unified diff hunk: '*** End Patch'",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,13 +183,27 @@ def has_zero_context_hunk(patch_text: str) -> bool:
 
 
 def can_retry_with_unidiff_zero(patch_text: str) -> bool:
-    """Allow `--unidiff-zero` only when edge-context-less existing-file hunks remove a line."""
+    """Allow `--unidiff-zero` for edge-context-less deletions (native offset search unchanged)."""
     edge_missing = [
         hunk
         for hunk in _parse_patch_hunks(patch_text)
         if hunk.is_existing_file and hunk.lacks_edge_context
     ]
     return bool(edge_missing) and all(hunk.removed_lines >= 1 for hunk in edge_missing)
+
+
+def is_retryable_patch_apply_error(stderr: str) -> bool:
+    """Return True only when every non-empty git apply stderr line is a context mismatch."""
+    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    saw_does_not_apply = False
+    for line in lines:
+        if _RETRYABLE_PATCH_DOES_NOT_APPLY_RE.fullmatch(line):
+            saw_does_not_apply = True
+        elif not _RETRYABLE_PATCH_FAILED_RE.fullmatch(line):
+            return False
+    return saw_does_not_apply
 
 
 def format_patch_error(patch_text: str, error: str | Exception) -> str:
@@ -192,33 +214,43 @@ def format_patch_error(patch_text: str, error: str | Exception) -> str:
         for ln in diff_lines
         if not ln.startswith((" ", "+", "-"))
     ]
+    has_bare_hunk = any(
+        _BARE_HUNK_RE.match(ln) is not None and _RECOUNT_HUNK_HEADER_RE.match(ln) is None
+        for ln in unprefixed
+    )
     codex_lines = [ln for ln in unprefixed if ln.startswith(_CODEX_PATCH_LINE_PREFIXES)]
     if codex_lines:
-        non_empty = [ln.removesuffix("\r").strip() for ln in diff_lines if ln.removesuffix("\r").strip()]
+        non_empty = [
+            ln.removesuffix("\r").strip()
+            for ln in diff_lines
+            if ln.removesuffix("\r").strip()
+        ]
         if (
-            len(codex_lines) == 1
-            and codex_lines[0] == "*** End Patch"
+            codex_lines == ["*** End Patch"]
             and non_empty
             and non_empty[-1] == "*** End Patch"
         ):
-            return (
-                f"{msg}\n"
-                "Remove only the trailing '*** End Patch' line and resubmit the unified diff.\n"
-                f"{_UNIFIED_DIFF_EXAMPLE}"
-            )
+            if has_bare_hunk:
+                return (
+                    f"{msg}\n"
+                    "Remove the trailing '*** End Patch' line and add line numbers "
+                    "to every hunk header.\n"
+                    f"{_UNIFIED_DIFF_EXAMPLE}"
+                )
+            if msg in _END_PATCH_UNEXPECTED_MSGS:
+                return (
+                    f"{msg}\n"
+                    "Remove only the trailing '*** End Patch' line and resubmit the unified diff.\n"
+                    f"{_UNIFIED_DIFF_EXAMPLE}"
+                )
         return f"{msg}\n{_UNIFIED_DIFF_EXAMPLE}"
-    if (
-        any(
-            _BARE_HUNK_RE.match(ln) is not None and _RECOUNT_HUNK_HEADER_RE.match(ln) is None
-            for ln in unprefixed
-        )
-        or "No valid patches in input" in msg
-    ):
+    if has_bare_hunk or "No valid patches in input" in msg:
         return (
             f"{msg}\nUnified diff hunk headers must include line numbers "
             "(e.g. '@@ -10,3 +10,3 @@'); use read_file first to get line numbers."
         )
-    if "patch does not apply" in msg.lower() and has_zero_context_hunk(patch_text):
+    apply_err = msg.removeprefix("git apply --check failed:\n")
+    if is_retryable_patch_apply_error(apply_err) and has_zero_context_hunk(patch_text):
         return f"{msg}\n{_ZERO_CONTEXT_HINT}"
     return msg
 _ALLOWED_PATCH_MODES = frozenset({"100644", "100755"})

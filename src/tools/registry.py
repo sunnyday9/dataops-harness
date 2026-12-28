@@ -23,21 +23,11 @@ from src.core.worktree import (
     can_retry_with_unidiff_zero,
     extract_raw_patch_paths,
     format_patch_error,
+    is_retryable_patch_apply_error,
     normalize_and_recount_unified_diff,
 )
 
 ALLOWED_GIT_SUBCOMMANDS = frozenset({"log", "diff", "blame", "show"})
-_NON_RETRYABLE_APPLY_ERRORS = (
-    "corrupt patch",
-    "permission",
-    "symlink",
-    "symbolic link",
-    "file mode",
-    "invalid mode",
-    "mode change",
-    "cannot change mode",
-    "has type ",
-)
 _SPARK_SUBPROCESS_ENV_VARS = (
     "PATH",
     "HOME",
@@ -835,10 +825,8 @@ class ToolRegistry:
         apply_args: tuple[str, ...] = ()
         if check_proc.returncode != 0:
             check_err = check_proc.stderr.decode("utf-8", errors="replace").strip()
-            check_err_lower = check_err.lower()
             can_retry = (
-                "patch does not apply" in check_err_lower
-                and not any(tok in check_err_lower for tok in _NON_RETRYABLE_APPLY_ERRORS)
+                is_retryable_patch_apply_error(check_err)
                 and can_retry_with_unidiff_zero(validated.patch_text)
             )
             if can_retry:
