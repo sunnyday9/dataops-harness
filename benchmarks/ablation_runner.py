@@ -60,6 +60,7 @@ from src.core.loop import DEFAULT_STATIC_PROMPT, HarnessLoop
 from src.core.playbooks import DEFAULT_SKILLS_DIR, build_static_system_prompt
 from src.core.policy import PoliciesConfig, load_policies
 from src.core.promotion import PromotionService
+from src.core.raw_manifest import find_raw_manifest_hint, write_raw_sample_manifest
 from src.core.rca import OracleVerdict, RcaReport
 from src.core.resources import default_models_path
 from src.core.shadow_verifier import ShadowOverlayVerifier
@@ -2077,6 +2078,18 @@ class AblationBenchmarkRunner:
         wt = RunWorktreeManager.create(arm_ws, arm_runs_dir, run_id)
         if (arm_ws / "incidents").is_dir():
             shutil.copytree(arm_ws / "incidents", wt / "incidents", dirs_exist_ok=True)
+        incident = base_outcome.incident
+        manifest_path = write_raw_sample_manifest(
+            arm_ws / "lakehouse" / "raw",
+            wt / "incidents",
+            incident.incident_id,
+            self.policies,
+            role=scenario.default_role,
+        )
+        if manifest_path is not None and (hint := find_raw_manifest_hint(wt)) is not None:
+            incident = incident.model_copy(
+                update={"summary": f"{incident.summary}\n{hint}"}
+            )
         oracle = scenario.build_oracle(base_outcome)
         lineage = LineageAdapter.from_workspace(arm_ws)
         paths = LakehousePaths.from_workspace(arm_ws)
@@ -2115,7 +2128,7 @@ class AblationBenchmarkRunner:
             ),
         )
         state = loop.run(
-            base_outcome.incident,
+            incident,
             UserContext(role=scenario.default_role, resolution_mode="fix"),
             run_id=run_id,
             max_turns=arm.max_turns,

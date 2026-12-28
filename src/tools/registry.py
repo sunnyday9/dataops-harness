@@ -18,6 +18,7 @@ from src.adapters.model_adapter import ToolDefinition
 from src.adapters.postgres_adapter import PostgresAdapter
 from src.adapters.spark_adapter import discover_java_home
 from src.core.context import ToolCall, ToolResult
+from src.core.raw_manifest import find_raw_manifest_hint
 from src.core.worktree import (
     extract_raw_patch_paths,
     format_patch_error,
@@ -891,9 +892,18 @@ class ToolRegistry:
             psycopg.Error,
             RuntimeError,
         ) as exc:
+            output = f"{type(exc).__name__}: {exc}"
+            if (
+                tool_call.name == "run_sql_readonly"
+                and isinstance(exc, duckdb.PermissionException)
+                and "file system operations are disabled" in str(exc).lower()
+            ):
+                hint = find_raw_manifest_hint(self.workspace_dir)
+                if hint is not None:
+                    output = f"{output}\n{hint}"
             return ToolResult(
                 tool_call_id=tool_call.id,
                 name=tool_call.name,
-                output=f"{type(exc).__name__}: {exc}",
+                output=output,
                 is_error=True,
             )

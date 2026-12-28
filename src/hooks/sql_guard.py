@@ -12,6 +12,7 @@ from sqlglot.optimizer.scope import Scope, build_scope
 
 from src.core.context import RunState, ToolCall
 from src.core.policy import PoliciesConfig, load_policies, normalize_sql_dialect
+from src.core.raw_manifest import find_raw_manifest_hint
 from src.hooks.base import PreToolDecision, PreToolUseHook
 
 _EXPLAIN_PREFIX_RE = re.compile(
@@ -1112,6 +1113,15 @@ class SqlGuardHook(PreToolUseHook):
                         return True
         return False
 
+    def _block_reason_with_hint(self, state: RunState, reason: str) -> str:
+        if not reason.startswith("Blocked SQL function:") or self.workspace_dir is None:
+            return reason
+        role_policy = self.policies.roles.get(state.user_context.role)
+        if role_policy is None or role_policy.sql_scope != "all_layers":
+            return reason
+        hint = find_raw_manifest_hint(self.workspace_dir)
+        return f"{reason}\n{hint}" if hint is not None else reason
+
     def on_pre_tool_use(self, state: RunState, tool_call: ToolCall) -> PreToolDecision:
         """Validate SQL AST and optionally inject `LIMIT max_limit` for unbounded row queries."""
         if tool_call.name != "run_sql_readonly":
@@ -1128,7 +1138,9 @@ class SqlGuardHook(PreToolUseHook):
             return PreToolDecision(action="block", reason=str(exc))
 
         if reason := self._validate_statement(stmt, dialect=effective_dialect):
-            return PreToolDecision(action="block", reason=reason)
+            return PreToolDecision(
+                action="block", reason=self._block_reason_with_hint(state, reason)
+            )
         if reason := self._check_limits(stmt, dialect=effective_dialect):
             return PreToolDecision(action="block", reason=reason)
         if reason := self._check_partitions(stmt, dialect=effective_dialect):
@@ -1166,7 +1178,9 @@ class SqlGuardHook(PreToolUseHook):
                 if reason := self._validate_statement(
                     rewritten_stmt, dialect=effective_dialect
                 ):
-                    return PreToolDecision(action="block", reason=reason)
+                    return PreToolDecision(
+                        action="block", reason=self._block_reason_with_hint(state, reason)
+                    )
                 if reason := self._check_limits(
                     rewritten_stmt, dialect=effective_dialect
                 ):

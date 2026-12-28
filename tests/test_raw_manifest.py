@@ -287,3 +287,302 @@ def test_write_and_find_raw_sample_manifest_sanitizes_and_rejects_symlinks(tmp_p
     sym_inc.mkdir(parents=True)
     (sym_inc / "raw_sample_manifest.json").symlink_to(written)
     assert find_raw_manifest_hint(sym_ws) is None
+
+
+def test_policy_rbac_blocks_da_from_raw_manifest_variants_and_allows_de_sre(
+    tmp_path: Path,
+) -> None:
+    from src.hooks.policy_rbac import PolicyRbacHook
+
+    ws = tmp_path / "ws"
+    manifest = ws / "incidents" / "inc1" / "raw_sample_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"visibility": "redacted_samples", "files": []}\n', encoding="utf-8")
+    (ws / "dbt_project" / "models" / "marts").mkdir(parents=True)
+    (ws / "dbt_project" / "models" / "marts" / "fct_daily_gmv.sql").write_text(
+        "SELECT 1\n", encoding="utf-8"
+    )
+    (ws / "manifest_link.json").symlink_to(manifest)
+
+    policies = load_policies()
+    hook = PolicyRbacHook(policies=policies, workspace_dir=ws)
+    da_state = _make_state(role="da")
+    de_state = _make_state(role="de")
+    sre_state = _make_state(role="sre")
+
+    for target in (
+        "incidents/inc1/raw_sample_manifest.json",
+        "./incidents/inc1/raw_sample_manifest.json",
+        "incidents/other/../inc1/raw_sample_manifest.json",
+        r"incidents\inc1\raw_sample_manifest.json",
+        "manifest_link.json",
+    ):
+        for tool in ("read_file", "grep_search"):
+            args = {"path": target} if tool == "read_file" else {"pattern": "files", "path": target}
+            decision = hook.on_pre_tool_use(da_state, ToolCall(id="t1", name=tool, arguments=args))
+            assert decision.action == "block", f"Expected da blocked for {tool}({target!r})"
+
+    allowed_da = hook.on_pre_tool_use(
+        da_state,
+        ToolCall(
+            id="t2",
+            name="read_file",
+            arguments={"path": "dbt_project/models/marts/fct_daily_gmv.sql"},
+        ),
+    )
+    assert allowed_da.action == "allow"
+
+    for allowed_state in (de_state, sre_state):
+        decision = hook.on_pre_tool_use(
+            allowed_state,
+            ToolCall(
+                id="t3",
+                name="read_file",
+                arguments={"path": "incidents/inc1/raw_sample_manifest.json"},
+            ),
+        )
+        assert decision.action == "allow"
+
+    custom_policies = policies.model_copy(deep=True)
+    custom_policies.roles["da"].allow_read_spark_event_logs = True
+    custom_hook = PolicyRbacHook(policies=custom_policies, workspace_dir=ws)
+    decision = custom_hook.on_pre_tool_use(
+        da_state,
+        ToolCall(
+            id="t4",
+            name="read_file",
+            arguments={"path": "incidents/inc1/raw_sample_manifest.json"},
+        ),
+    )
+    assert decision.action == "block"
+
+
+def test_sql_guard_still_blocks_and_appends_manifest_hint_only_for_all_layers(
+    tmp_path: Path,
+) -> None:
+    from src.hooks.sql_guard import SqlGuardHook
+
+    ws = tmp_path / "ws"
+    manifest = ws / "incidents" / "inc1" / "raw_sample_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"visibility": "redacted_samples", "files": []}\n', encoding="utf-8")
+    expected_hint = (
+        'Hint: inspect read-only raw schema/samples with '
+        'read_file(path="incidents/inc1/raw_sample_manifest.json").'
+    )
+
+    hook = SqlGuardHook(policies=load_policies(), workspace_dir=ws)
+    for blocked_sql in (
+        "SELECT * FROM read_json_auto('lakehouse/raw/orders/part-000.json') LIMIT 5",
+        "SELECT * FROM glob('lakehouse/raw/*') LIMIT 5",
+    ):
+        de_dec = hook.on_pre_tool_use(
+            _make_state("de"), ToolCall(id="s1", name="run_sql_readonly", arguments={"sql": blocked_sql})
+        )
+        assert de_dec.action == "block"
+        assert de_dec.reason.startswith("Blocked SQL function:")
+        assert de_dec.reason.endswith(f"\n{expected_hint}")
+
+        sre_dec = hook.on_pre_tool_use(
+            _make_state("sre"), ToolCall(id="s2", name="run_sql_readonly", arguments={"sql": blocked_sql})
+        )
+        assert sre_dec.action == "block"
+        assert sre_dec.reason.endswith(f"\n{expected_hint}")
+
+        da_dec = hook.on_pre_tool_use(
+            _make_state("da"), ToolCall(id="s3", name="run_sql_readonly", arguments={"sql": blocked_sql})
+        )
+        assert da_dec.action == "block"
+        assert "raw_sample_manifest.json" not in da_dec.reason
+
+    no_manifest_ws = tmp_path / "empty_ws"
+    no_manifest_ws.mkdir()
+    empty_hook = SqlGuardHook(policies=load_policies(), workspace_dir=no_manifest_ws)
+    plain_dec = empty_hook.on_pre_tool_use(
+        _make_state("de"),
+        ToolCall(
+            id="s4",
+            name="run_sql_readonly",
+            arguments={"sql": "SELECT * FROM read_json_auto('lakehouse/raw/a.json') LIMIT 5"},
+        ),
+    )
+    assert plain_dec.action == "block"
+    assert "\nHint:" not in plain_dec.reason
+
+
+def test_tool_registry_appends_manifest_hint_on_duckdb_fs_disabled(tmp_path: Path) -> None:
+    import duckdb
+
+    from src.adapters.base import SqlQueryResult
+    from src.adapters.duckdb_adapter import DuckDBAdapter
+    from src.tools.registry import ToolRegistry
+
+    class _BlockedFsDuckDB(DuckDBAdapter):
+        def __init__(self) -> None:
+            pass
+
+        def execute_readonly(self, sql: str) -> SqlQueryResult:
+            raise duckdb.PermissionException(
+                "Permission Error: Cannot access file '/tmp/x.json' - "
+                "file system operations are disabled by configuration"
+            )
+
+    ws = tmp_path / "ws"
+    manifest = ws / "incidents" / "inc1" / "raw_sample_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"visibility": "redacted_samples", "files": []}\n', encoding="utf-8")
+    expected_hint = (
+        'Hint: inspect read-only raw schema/samples with '
+        'read_file(path="incidents/inc1/raw_sample_manifest.json").'
+    )
+
+    registry = ToolRegistry(ws, duckdb_adapter=_BlockedFsDuckDB())
+    res = registry.execute(
+        ToolCall(id="r1", name="run_sql_readonly", arguments={"sql": "SELECT 1"})
+    )
+    assert res.is_error is True
+    assert "file system operations are disabled" in res.output.lower()
+    assert res.output.endswith(f"\n{expected_hint}")
+
+    empty_ws = tmp_path / "empty_ws"
+    empty_ws.mkdir()
+    empty_registry = ToolRegistry(empty_ws, duckdb_adapter=_BlockedFsDuckDB())
+    res_empty = empty_registry.execute(
+        ToolCall(id="r2", name="run_sql_readonly", arguments={"sql": "SELECT 1"})
+    )
+    assert res_empty.is_error is True
+    assert "raw_sample_manifest.json" not in res_empty.output
+
+
+
+def test_ablation_runner_writes_identical_manifest_across_arms_without_mutating_incident(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    from benchmarks.ablation_runner import ARM_CONFIGS, AblationBenchmarkRunner
+    from src.adapters.model_adapter import (
+        FakeReplayModelAdapter,
+        ModelAdapter,
+        TurnRequest,
+        TurnResponse,
+    )
+    from src.core.rca import OracleVerdict, ShadowVerificationResult
+
+    arm_ws = tmp_path / "arm_ws"
+    raw_dir = arm_ws / "lakehouse" / "raw" / "orders"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "part-000.json").write_text(
+        "\n".join(
+            [
+                json.dumps({"order_id": "O1", "amount": 10.0}),
+                json.dumps({"order_id": "O2", "amount": 12.0}),
+                json.dumps({"order_id": "O3", "amount": "$99.00"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init"], cwd=arm_ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=arm_ws, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=arm_ws, check=True)
+    subprocess.run(["git", "add", "."], cwd=arm_ws, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=arm_ws, check=True, capture_output=True)
+
+    original_summary = "Orders revenue mismatch."
+    base_incident = IncidentInput(
+        incident_id="inc-ablation-1",
+        title="Orders drift",
+        summary=original_summary,
+    )
+    base_outcome = SimpleNamespace(
+        workspace_dir=arm_ws,
+        incident=base_incident,
+        reproduction_summary="repro",
+        expected_root_cause="drift",
+        expected_layers=[],
+        expected_assets=[],
+    )
+    scenario = SimpleNamespace(
+        scenario_id="synthetic_raw_manifest_check",
+        category="spark",
+        default_role="de",
+        reference_fix_patch=lambda _o: "",
+        build_oracle=lambda _o: SimpleNamespace(
+            verify=lambda **_kw: OracleVerdict(passed=True, reasons=[])
+        ),
+    )
+
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        "benchmarks.ablation_runner.ShadowOverlayVerifier.verify",
+        lambda self, run_id, wt: ShadowVerificationResult(
+            run_id=run_id,
+            worktree_path=str(wt),
+            passed=True,
+            failure_reasons=[],
+            oracle_verdict=OracleVerdict(passed=True, reasons=[]),
+        ),
+    )
+
+    seen_summaries: dict[str, str] = {}
+    manifest_contents: dict[str, str] = {}
+
+    def _model_factory(arm: object, _outcome: object) -> ModelAdapter:
+        arm_id = arm.arm_id  # type: ignore[attr-defined]
+
+        def _respond(request: TurnRequest) -> TurnResponse:
+            seen_summaries[arm_id] = request.messages[0].content or ""
+            return TurnResponse(
+                content=json.dumps(
+                    {
+                        "incident_id": "inc-ablation-1",
+                        "root_cause_summary": "done",
+                        "suspected_assets": [],
+                        "evidence": ["ok"],
+                        "proposed_fix_summary": "ok",
+                        "patched_files": [],
+                        "engine": "spark",
+                        "confidence": 0.9,
+                    }
+                )
+            )
+
+        return FakeReplayModelAdapter(_respond)
+
+    runner = AblationBenchmarkRunner(
+        provider="fake_replay",
+        model_factory=_model_factory,
+    )
+    for arm_id in ("group_a", "group_b", "group_c"):
+        arm = ARM_CONFIGS[arm_id]
+        arm_runs_dir = tmp_path / "runs" / arm_id
+        arm_runs_dir.mkdir(parents=True)
+        runner._evaluate_fix_scenario(
+            scenario,  # type: ignore[arg-type]
+            base_outcome,  # type: ignore[arg-type]
+            arm,
+            arm_ws,
+            arm_runs_dir,
+        )
+        manifest_path = (
+            arm_runs_dir
+            / f"{arm_id}-synthetic_raw_manifest_check"
+            / "worktree"
+            / "incidents"
+            / "inc-ablation-1"
+            / "raw_sample_manifest.json"
+        )
+        assert manifest_path.is_file(), f"Missing manifest for {arm_id}"
+        manifest_contents[arm_id] = manifest_path.read_text(encoding="utf-8")
+
+    assert base_outcome.incident.summary == original_summary
+    assert not (arm_ws / "incidents").exists()
+    assert len(set(manifest_contents.values())) == 1
+    expected_hint = (
+        'Hint: inspect read-only raw schema/samples with '
+        'read_file(path="incidents/inc-ablation-1/raw_sample_manifest.json").'
+    )
+    for arm_id in ("group_a", "group_b", "group_c"):
+        payload = json.loads(seen_summaries[arm_id].split("\n", 1)[1])
+        assert expected_hint in payload["summary"]
