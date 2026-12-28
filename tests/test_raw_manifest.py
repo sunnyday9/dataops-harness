@@ -1382,3 +1382,57 @@ def test_default_manifest_budget_preserves_nine_file_sre_histograms(tmp_path: Pa
     assert manifest.workspace_access_note == (
         "lakehouse/raw/ is not mounted in workspace/; do not read_file it."
     )
+
+
+def test_policy_rbac_preserves_dot_prefixed_paths_and_blocks_hidden_symlinks(
+    tmp_path: Path,
+) -> None:
+    from src.hooks.policy_rbac import PolicyRbacHook, _normalize_patch_entry
+
+    ws = tmp_path / "ws"
+    raw = ws / "lakehouse" / "raw" / "orders" / "orders.json"
+    raw.parent.mkdir(parents=True)
+    raw.write_text('{"order_id":"o1","phone":"555-0100"}\n', encoding="utf-8")
+    manifest = ws / "incidents" / "INC-1" / "raw_sample_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"visibility":"redacted_samples"}\n', encoding="utf-8")
+    (ws / ".raw").symlink_to(raw)
+    (ws / ".probe").symlink_to(ws / "lakehouse" / "raw" / "missing.json")
+    (ws / ".man").symlink_to(manifest)
+
+    hook = PolicyRbacHook(policies=load_policies(), workspace_dir=ws)
+    assert hook._resolve_relative_path(".env") == ".env"
+    assert hook._resolve_relative_path(".git/config") == ".git/config"
+    assert hook._resolve_relative_path("./.raw") == ".raw"
+    assert hook._resolve_relative_path("././.man") == ".man"
+    assert _normalize_patch_entry("./.github/workflows/") == ".github/workflows/"
+
+    for path in (".raw", "./.raw", ".probe", ".man", "./.man"):
+        for tool in ("read_file", "grep_search"):
+            args = {"path": path, "pattern": "o1"} if tool == "grep_search" else {"path": path}
+            da_dec = hook.on_pre_tool_use(_make_state("da"), ToolCall(id="d1", name=tool, arguments=args))
+            assert da_dec.action == "block", (tool, path, da_dec)
+    assert hook.on_pre_tool_use(
+        _make_state("de"), ToolCall(id="e1", name="read_file", arguments={"path": ".raw"})
+    ).action == "allow"
+    assert hook.on_pre_tool_use(
+        _make_state("sre"), ToolCall(id="s1", name="read_file", arguments={"path": ".man"})
+    ).action == "allow"
+
+
+def test_policy_rbac_blocks_da_git_inspect_tracked_raw_lakehouse(tmp_path: Path) -> None:
+    from src.hooks.policy_rbac import PolicyRbacHook
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    hook = PolicyRbacHook(policies=load_policies(), workspace_dir=ws)
+    for sub, args in (
+        ("show", ["HEAD:lakehouse/raw/orders/orders.json"]),
+        ("show", ["lakehouse/raw/orders/orders.json"]),
+        ("show", [":0:lakehouse/raw/orders/orders.json"]),
+        ("blame", ["lakehouse/raw/orders/orders.json"]),
+    ):
+        call = ToolCall(id="g1", name="git_inspect", arguments={"subcommand": sub, "args": args})
+        assert hook.on_pre_tool_use(_make_state("da"), call).action == "block", (sub, args)
+        assert hook.on_pre_tool_use(_make_state("de"), call).action == "allow", (sub, args)
+        assert hook.on_pre_tool_use(_make_state("sre"), call).action == "allow", (sub, args)
