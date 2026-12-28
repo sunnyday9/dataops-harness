@@ -336,6 +336,16 @@ class PolicyRbacHook(PreToolUseHook):
                             f"allowed to read raw sample manifest ({raw_path!r})."
                         ),
                     )
+                if role_policy.sql_scope != "all_layers" and targets_raw_lakehouse_path(
+                    raw_path, skill_rel
+                ):
+                    return PreToolDecision(
+                        action="block",
+                        reason=(
+                            f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
+                            f"allowed to access raw lakehouse paths ({raw_path!r})."
+                        ),
+                    )
                 if not role_policy.allow_read_spark_event_logs and self._targets_spark_event_log(
                     skill_rel, None
                 ):

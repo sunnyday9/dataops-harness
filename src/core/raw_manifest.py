@@ -53,7 +53,7 @@ class RawSampleManifest(BaseModel):
 
     generated_from: str = "lakehouse/raw"
     workspace_access_note: str = (
-        "lakehouse/raw is not mounted in workspace/; do not read_file it."
+        "lakehouse/raw/ is not mounted in workspace/; do not read_file it."
     )
     visibility: SampleVisibility
     truncated: bool
@@ -531,7 +531,7 @@ def build_raw_sample_manifest(
     max_bytes_per_file: int = 2_000_000,
     max_samples_per_file: int = 5,
     max_value_chars: int = 80,
-    max_manifest_chars: int = 3500,
+    max_manifest_chars: int = 3650,
 ) -> RawSampleManifest | None:
     """Build a bounded, role-gated, PII-redacted manifest for `raw_dir`."""
     role_policy = policies.roles.get(role)
