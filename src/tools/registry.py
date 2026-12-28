@@ -20,12 +20,24 @@ from src.adapters.spark_adapter import discover_java_home
 from src.core.context import ToolCall, ToolResult
 from src.core.raw_manifest import find_raw_manifest_hint
 from src.core.worktree import (
+    can_retry_with_unidiff_zero,
     extract_raw_patch_paths,
     format_patch_error,
     normalize_and_recount_unified_diff,
 )
 
 ALLOWED_GIT_SUBCOMMANDS = frozenset({"log", "diff", "blame", "show"})
+_NON_RETRYABLE_APPLY_ERRORS = (
+    "corrupt patch",
+    "permission",
+    "symlink",
+    "symbolic link",
+    "file mode",
+    "invalid mode",
+    "mode change",
+    "cannot change mode",
+    "has type ",
+)
 _SPARK_SUBPROCESS_ENV_VARS = (
     "PATH",
     "HOME",
@@ -820,19 +832,41 @@ class ToolRegistry:
             check=False,
             timeout=GIT_SUBPROCESS_TIMEOUT_SECONDS,
         )
+        apply_args: tuple[str, ...] = ()
         if check_proc.returncode != 0:
             check_err = check_proc.stderr.decode("utf-8", errors="replace").strip()
-            return ToolResult(
-                tool_call_id="",
-                name="apply_patch",
-                output=format_patch_error(
-                    patch_text, f"git apply --check failed:\n{check_err}"
-                ),
-                is_error=True,
+            check_err_lower = check_err.lower()
+            can_retry = (
+                "patch does not apply" in check_err_lower
+                and not any(tok in check_err_lower for tok in _NON_RETRYABLE_APPLY_ERRORS)
+                and can_retry_with_unidiff_zero(validated.patch_text)
             )
+            if can_retry:
+                retry_proc = subprocess.run(
+                    ["git", "apply", "--unidiff-zero", "--check", "-"],
+                    cwd=str(self.workspace_dir),
+                    input=patch_bytes,
+                    capture_output=True,
+                    check=False,
+                    timeout=GIT_SUBPROCESS_TIMEOUT_SECONDS,
+                )
+                if retry_proc.returncode == 0:
+                    apply_args = ("--unidiff-zero",)
+                else:
+                    retry_err = retry_proc.stderr.decode("utf-8", errors="replace").strip()
+                    check_err = retry_err or check_err
+            if not apply_args:
+                return ToolResult(
+                    tool_call_id="",
+                    name="apply_patch",
+                    output=format_patch_error(
+                        validated.patch_text, f"git apply --check failed:\n{check_err}"
+                    ),
+                    is_error=True,
+                )
 
         apply_proc = subprocess.run(
-            ["git", "apply", "-"],
+            ["git", "apply", *apply_args, "-"],
             cwd=str(self.workspace_dir),
             input=patch_bytes,
             capture_output=True,
