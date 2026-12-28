@@ -469,6 +469,19 @@ class PolicyRbacHook(PreToolUseHook):
                 targets.append(rel)
         return targets
 
+    @staticmethod
+    def _targets_manifest_or_incidents_git_arg(arg: str) -> bool:
+        stripped_magic = re.sub(r"^:\([^)]*\)", "", arg.strip())
+        for candidate in (arg, stripped_magic):
+            parts = [
+                part.strip().lower()
+                for part in re.split(r"[/\\:=]", candidate)
+                if part.strip() and part.strip() != "."
+            ]
+            if "raw_sample_manifest.json" in parts or "incidents" in parts:
+                return True
+        return False
+
     def _check_git_inspect(
         self, role: str, role_policy: RolePolicy, arguments: dict[str, Any]
     ) -> PreToolDecision:
@@ -486,6 +499,16 @@ class PolicyRbacHook(PreToolUseHook):
                 return PreToolDecision(
                     action="block",
                     reason=f"git_inspect path outside workspace is forbidden: {arg!r}",
+                )
+            if role_policy.sql_scope != "all_layers" and self._targets_manifest_or_incidents_git_arg(
+                arg
+            ):
+                return PreToolDecision(
+                    action="block",
+                    reason=(
+                        f"Role {role!r} with sql_scope={role_policy.sql_scope!r} cannot "
+                        f"inspect raw sample manifest or incidents via git ({arg!r})."
+                    ),
                 )
             if not role_policy.allow_read_spark_event_logs and self._targets_spark_event_log(
                 arg, None

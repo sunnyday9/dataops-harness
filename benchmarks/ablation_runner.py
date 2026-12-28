@@ -60,7 +60,7 @@ from src.core.loop import DEFAULT_STATIC_PROMPT, HarnessLoop
 from src.core.playbooks import DEFAULT_SKILLS_DIR, build_static_system_prompt
 from src.core.policy import PoliciesConfig, load_policies
 from src.core.promotion import PromotionService
-from src.core.raw_manifest import find_raw_manifest_hint, write_raw_sample_manifest
+from src.core.raw_manifest import write_raw_sample_manifest
 from src.core.rca import OracleVerdict, RcaReport
 from src.core.resources import default_models_path
 from src.core.shadow_verifier import ShadowOverlayVerifier
@@ -2086,7 +2086,9 @@ class AblationBenchmarkRunner:
             self.policies,
             role=scenario.default_role,
         )
-        if manifest_path is not None and (hint := find_raw_manifest_hint(wt)) is not None:
+        if manifest_path is not None:
+            rel = manifest_path.resolve().relative_to(wt.resolve()).as_posix()
+            hint = f'Hint: inspect read-only raw schema/samples with read_file(path="{rel}").'
             incident = incident.model_copy(
                 update={"summary": f"{incident.summary}\n{hint}"}
             )

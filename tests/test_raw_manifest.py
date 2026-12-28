@@ -3,7 +3,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from src.core.context import IncidentInput, RunState, ToolCall, ToolResult, UserContext
+import pytest
+
+from benchmarks.ablation_runner import ArmConfig
+from benchmarks.scenarios.base import FaultScenario, InjectionOutcome
+from src.core.context import (
+    IncidentInput,
+    PrincipalRole,
+    RunState,
+    ToolCall,
+    ToolResult,
+    UserContext,
+)
 from src.core.policy import load_policies
 from src.core.raw_manifest import (
     RawSampleManifest,
@@ -11,10 +22,48 @@ from src.core.raw_manifest import (
     find_raw_manifest_hint,
     write_raw_sample_manifest,
 )
+from src.core.rca import OracleVerdict
+from src.core.shadow_verifier import HiddenRegressionOracle, ReadonlyQueryFn
 from src.hooks.pii_redactor import PiiRedactorHook, redact_pii_text
 
 
-def _make_state(role: str = "de", run_id: str = "run-raw-manifest") -> RunState:
+class _PassingOracle:
+    def verify(
+        self,
+        *,
+        prod_workspace: Path,
+        worktree_dir: Path,
+        shadow_silver_dir: Path,
+        shadow_duckdb_path: Path,
+        changed_files: list[str],
+        unified_diff: str,
+        query_fn: ReadonlyQueryFn | None = None,
+    ) -> OracleVerdict:
+        return OracleVerdict(passed=True, reasons=[])
+
+
+class _SyntheticScenario(FaultScenario):
+    title = "Synthetic raw manifest check"
+    category = "spark"
+    default_role: PrincipalRole = "de"
+
+    def __init__(self, scenario_id: str, outcome: InjectionOutcome) -> None:
+        self.scenario_id = scenario_id
+        self._outcome = outcome
+
+    def inject(
+        self, workspace_dir: Path, *, event_log_dir: Path | None = None
+    ) -> InjectionOutcome:
+        return self._outcome
+
+    def build_oracle(self, outcome: InjectionOutcome) -> HiddenRegressionOracle:
+        return _PassingOracle()
+
+    def reference_fix_patch(self, outcome: InjectionOutcome) -> str | None:
+        return ""
+
+
+def _make_state(role: PrincipalRole = "de", run_id: str = "run-raw-manifest") -> RunState:
     return RunState(
         run_id=run_id,
         incident=IncidentInput(
@@ -22,7 +71,7 @@ def _make_state(role: str = "de", run_id: str = "run-raw-manifest") -> RunState:
             title="Raw drift",
             summary="Investigate schema drift.",
         ),
-        user_context=UserContext(role=role),  # type: ignore[arg-type]
+        user_context=UserContext(role=role),
     )
 
 
@@ -456,10 +505,9 @@ def test_tool_registry_appends_manifest_hint_on_duckdb_fs_disabled(tmp_path: Pat
 
 
 def test_ablation_runner_writes_identical_manifest_across_arms_without_mutating_incident(
-    tmp_path: Path, monkeypatch: object
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import subprocess
-    from types import SimpleNamespace
 
     from benchmarks.ablation_runner import ARM_CONFIGS, AblationBenchmarkRunner
     from src.adapters.model_adapter import (
@@ -468,7 +516,7 @@ def test_ablation_runner_writes_identical_manifest_across_arms_without_mutating_
         TurnRequest,
         TurnResponse,
     )
-    from src.core.rca import OracleVerdict, ShadowVerificationResult
+    from src.core.rca import ShadowVerificationResult
 
     arm_ws = tmp_path / "arm_ws"
     raw_dir = arm_ws / "lakehouse" / "raw" / "orders"
@@ -496,25 +544,16 @@ def test_ablation_runner_writes_identical_manifest_across_arms_without_mutating_
         title="Orders drift",
         summary=original_summary,
     )
-    base_outcome = SimpleNamespace(
+    base_outcome = InjectionOutcome(
+        scenario_id="synthetic_raw_manifest_check",
+        category="spark",
         workspace_dir=arm_ws,
         incident=base_incident,
         reproduction_summary="repro",
-        expected_root_cause="drift",
-        expected_layers=[],
-        expected_assets=[],
     )
-    scenario = SimpleNamespace(
-        scenario_id="synthetic_raw_manifest_check",
-        category="spark",
-        default_role="de",
-        reference_fix_patch=lambda _o: "",
-        build_oracle=lambda _o: SimpleNamespace(
-            verify=lambda **_kw: OracleVerdict(passed=True, reasons=[])
-        ),
-    )
+    scenario = _SyntheticScenario("synthetic_raw_manifest_check", base_outcome)
 
-    monkeypatch.setattr(  # type: ignore[attr-defined]
+    monkeypatch.setattr(
         "benchmarks.ablation_runner.ShadowOverlayVerifier.verify",
         lambda self, run_id, wt: ShadowVerificationResult(
             run_id=run_id,
@@ -528,8 +567,8 @@ def test_ablation_runner_writes_identical_manifest_across_arms_without_mutating_
     seen_summaries: dict[str, str] = {}
     manifest_contents: dict[str, str] = {}
 
-    def _model_factory(arm: object, _outcome: object) -> ModelAdapter:
-        arm_id = arm.arm_id  # type: ignore[attr-defined]
+    def _model_factory(arm: ArmConfig, _outcome: InjectionOutcome) -> ModelAdapter:
+        arm_id = arm.arm_id
 
         def _respond(request: TurnRequest) -> TurnResponse:
             seen_summaries[arm_id] = request.messages[0].content or ""
@@ -559,8 +598,8 @@ def test_ablation_runner_writes_identical_manifest_across_arms_without_mutating_
         arm_runs_dir = tmp_path / "runs" / arm_id
         arm_runs_dir.mkdir(parents=True)
         runner._evaluate_fix_scenario(
-            scenario,  # type: ignore[arg-type]
-            base_outcome,  # type: ignore[arg-type]
+            scenario,
+            base_outcome,
             arm,
             arm_ws,
             arm_runs_dir,
@@ -665,17 +704,13 @@ def test_multi_partition_budget_preserves_anomaly_samples_and_blocks_da_grep(
     written_text = written.read_text(encoding="utf-8")
     loaded = RawSampleManifest.model_validate_json(written_text)
 
-    # (a) Written file matches compact budget (<= 3500 + trailing newline).
     assert len(written_text) <= 3501
-    # (d) Over-budget multi-partition fixture sets truncated=True.
     assert loaded.truncated is True
-    # (b) Anomalous partition keeps minority histogram and drifted samples.
     anom = next(f for f in loaded.files if f.rel_path == "orders/dt=2026-11-07/orders.json")
     assert anom.type_histogram["amount_local"] == {"numeric_str": 12, "str": 2}
     sample_amounts = [row["amount_local"] for row in anom.untrusted_sample_values]
     assert "$1,200.00" in sample_amounts
     assert "CORRUPT" in sample_amounts
-    # (c) Zero PII from users.csv leaks into written manifest.
     for secret in (
         "alice.secret@example.com",
         "bob.private@example.com",
@@ -686,7 +721,6 @@ def test_multi_partition_budget_preserves_anomaly_samples_and_blocks_da_grep(
     ):
         assert secret not in written_text
 
-    # (e) da cannot read or grep raw_sample_manifest.json directly or via incidents/ or '.'.
     hook = PolicyRbacHook(policies=policies, workspace_dir=ws)
     da_state = _make_state(role="da")
     de_state = _make_state(role="de")
@@ -740,7 +774,6 @@ def test_multi_partition_budget_preserves_anomaly_samples_and_blocks_da_grep(
         assert "raw_sample_manifest.json" not in res.output
         assert "CORRUPT" not in res.output
 
-    # de/sre can still grep explicit manifest file and legitimate workspace notes.
     (ws / "incidents" / "inc1" / "dirty_note.txt").write_text("NOTE_MARKER\n", encoding="utf-8")
     for role_state in (de_state, sre_state):
         assert (
@@ -770,3 +803,333 @@ def test_multi_partition_budget_preserves_anomaly_samples_and_blocks_da_grep(
         )
     )
     assert "CORRUPT" in direct_res.output
+
+
+def test_control_c1_bidi_and_zero_width_chars_stripped_before_pii_redaction(
+    tmp_path: Path,
+) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    row = {
+        "email_nul": "alice\x00@example.com",
+        "phone_nul": "555-\x00123-4567",
+        "nid_bel": "NID-123\x07456-78",
+        "ssn_del": "123-45\x7f-6789",
+        "cn_nul": "138\x0012345678",
+        "prc_nul": "1101011990\x0001011234",
+        "email_bidi": "bob\u202e@example.com",
+        "email_zwsp": "carol\u200b@example.com",
+        "phone_c1": "555-\u0085123-\u009b9999",
+        "nid_lri_bom": "NID-999\u2066888\ufeff-77",
+        "ls_ps": "a\u2028b\u2029c",
+    }
+    (raw_dir / "obfuscated.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    manifest = build_raw_sample_manifest(raw_dir, load_policies(), role="de")
+    assert manifest is not None
+    sample = manifest.files[0].untrusted_sample_values[0]
+    assert sample["email_nul"] == "<REDACTED:EMAIL>"
+    assert sample["phone_nul"] == "<REDACTED:PHONE>"
+    assert sample["nid_bel"] == "<REDACTED:ID>"
+    assert sample["ssn_del"] == "<REDACTED:ID>"
+    assert sample["cn_nul"] == "<REDACTED:PHONE>"
+    assert sample["prc_nul"] == "<REDACTED:ID>"
+    assert sample["email_bidi"] == "<REDACTED:EMAIL>"
+    assert sample["email_zwsp"] == "<REDACTED:EMAIL>"
+    assert sample["phone_c1"] == "<REDACTED:PHONE>"
+    assert sample["nid_lri_bom"] == "<REDACTED:ID>"
+    assert sample["ls_ps"] == "abc"
+
+
+def test_sre_metadata_only_sanitizes_redacts_and_caps_column_names(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    long_col = "col_" + ("z" * 120)
+    rows = [
+        {"alice\u202e@example.com\x1b[31m": "v1", long_col: "v2", "amt": 1},
+        {"amt\x00": "bad"},
+    ]
+    (raw_dir / "headers.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+
+    manifest = build_raw_sample_manifest(raw_dir, load_policies(), role="sre", max_value_chars=80)
+    assert manifest is not None
+    assert manifest.visibility == "metadata_only"
+    serialized = manifest.model_dump_json()
+    assert "alice@example.com" not in serialized
+    assert "\u202e" not in serialized
+    assert "\x1b" not in serialized
+    profile = manifest.files[0]
+    assert profile.untrusted_sample_values == ()
+    assert "<REDACTED:EMAIL>[31m" in profile.columns
+    assert "<REDACTED:EMAIL>[31m" in profile.type_histogram
+    assert all(len(col) <= 80 for col in profile.columns)
+    assert all(len(col) <= 80 for col in profile.type_histogram)
+    assert profile.columns.count("amt") == 1
+    assert profile.type_histogram["amt"] == {"number": 1, "str": 1}
+
+
+def test_whitespace_padded_pii_columns_redacted_in_json_and_csv(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "padded.csv").write_text(
+        'user_id, email , phone,"customer_email\t"\n'
+        "u1,OPAQUE_CSV_EMAIL,OPAQUE_CSV_PHONE,OPAQUE_CSV_CUST\n",
+        encoding="utf-8",
+    )
+    (raw_dir / "padded.jsonl").write_text(
+        json.dumps(
+            {
+                "user_id": "u2",
+                " email ": "OPAQUE_JSON_EMAIL",
+                "national_id\n": "OPAQUE_JSON_NID",
+                " phone": "OPAQUE_JSON_PHONE",
+                "customer_email\t": "OPAQUE_JSON_CUST",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    manifest = build_raw_sample_manifest(raw_dir, load_policies(), role="de")
+    assert manifest is not None
+    serialized = manifest.model_dump_json()
+    for secret in (
+        "OPAQUE_CSV_EMAIL",
+        "OPAQUE_CSV_PHONE",
+        "OPAQUE_CSV_CUST",
+        "OPAQUE_JSON_EMAIL",
+        "OPAQUE_JSON_NID",
+        "OPAQUE_JSON_PHONE",
+        "OPAQUE_JSON_CUST",
+    ):
+        assert secret not in serialized
+
+    by_path = {f.rel_path: f for f in manifest.files}
+    for rel in ("padded.jsonl", "padded.csv"):
+        sample_row = by_path[rel].untrusted_sample_values[0]
+        for key, val in sample_row.items():
+            if key != "user_id":
+                assert val == f"<REDACTED:{key}>", f"Unexpected value for {key!r}: {val!r}"
+
+
+def test_nested_dict_and_json_encoded_strings_redact_pii_and_unicode_escapes(
+    tmp_path: Path,
+) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    row = {
+        "meta": {"national_id": "CUSTOM-TOKEN-999", "contact": "nest@example.com"},
+        "items": [{"email": "OPAQUE_EMAIL_TOKEN"}, "555-444-5555"],
+        "payload": '{"national_id": "JSON-TOKEN-777"}',
+        "payload2": r'{"note": "uni\u0040example.com"}',
+    }
+    (raw_dir / "nested.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    manifest = build_raw_sample_manifest(raw_dir, load_policies(), role="de", max_value_chars=200)
+    assert manifest is not None
+    serialized = manifest.model_dump_json()
+    for secret in (
+        "CUSTOM-TOKEN-999",
+        "nest@example.com",
+        "OPAQUE_EMAIL_TOKEN",
+        "555-444-5555",
+        "JSON-TOKEN-777",
+        "uni@example.com",
+        r"uni\u0040example.com",
+    ):
+        assert secret not in serialized
+
+
+def test_policy_rbac_blocks_da_git_inspect_manifest_and_incidents(tmp_path: Path) -> None:
+    from src.hooks.policy_rbac import PolicyRbacHook
+
+    hook = PolicyRbacHook(policies=load_policies(), workspace_dir=tmp_path)
+    da_state = _make_state("da")
+    de_state = _make_state("de")
+    sre_state = _make_state("sre")
+
+    for subcommand, args in (
+        ("show", ["HEAD:incidents/inc1/raw_sample_manifest.json"]),
+        ("log", ["--", "incidents/inc1/raw_sample_manifest.json"]),
+        ("diff", ["incidents/"]),
+        ("diff", [r"INCIDENTS\inc1\RAW_SAMPLE_MANIFEST.JSON"]),
+        ("show", [":(top)incidents/inc1/raw_sample_manifest.json"]),
+    ):
+        decision = hook.on_pre_tool_use(
+            da_state,
+            ToolCall(id="g-blk", name="git_inspect", arguments={"subcommand": subcommand, "args": args}),
+        )
+        assert decision.action == "block", f"Expected da blocked on {subcommand} {args!r}"
+
+    for subcommand, args in (
+        ("status", []),
+        ("log", ["--stat"]),
+        ("diff", ["spark_jobs/"]),
+    ):
+        decision = hook.on_pre_tool_use(
+            da_state,
+            ToolCall(id="g-ok", name="git_inspect", arguments={"subcommand": subcommand, "args": args}),
+        )
+        assert decision.action == "allow", f"Expected da allowed on {subcommand} {args!r}"
+
+    for state in (de_state, sre_state):
+        decision = hook.on_pre_tool_use(
+            state,
+            ToolCall(
+                id="g-allow",
+                name="git_inspect",
+                arguments={"subcommand": "show", "args": ["HEAD:incidents/inc1/raw_sample_manifest.json"]},
+            ),
+        )
+        assert decision.action == "allow"
+
+
+def test_oversized_csv_field_sets_truncated_without_crashing(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "huge.csv").write_text("id,blob\n1," + ("a" * 140_000) + "\n", encoding="utf-8")
+
+    manifest = build_raw_sample_manifest(raw_dir, load_policies(), role="de")
+    assert manifest is not None
+    assert manifest.truncated is True
+    assert len(manifest.files) == 1
+    assert manifest.files[0].columns == ()
+    assert manifest.files[0].untrusted_sample_values == ()
+
+
+def test_pretty_printed_json_array_preserves_all_elements(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "arr.json").write_text(
+        '[\n  {"id": 1, "val": "first"},\n  {"id": 2, "val": "second"}\n]\n',
+        encoding="utf-8",
+    )
+
+    manifest = build_raw_sample_manifest(raw_dir, load_policies(), role="de")
+    assert manifest is not None
+    profile = manifest.files[0]
+    assert profile.line_count == 4
+    assert profile.type_histogram["id"] == {"number": 2}
+    vals = {row["val"] for row in profile.untrusted_sample_values}
+    assert vals == {"first", "second"}
+
+
+def test_long_incident_id_is_capped_without_oserror(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "t.csv").write_text("id,val\n1,ok\n", encoding="utf-8")
+    incidents_dir = tmp_path / "incidents"
+
+    written = write_raw_sample_manifest(
+        raw_dir, incidents_dir, "x" * 600, load_policies(), role="de"
+    )
+    assert written is not None
+    assert written.is_file()
+    assert len(written.parent.name) <= 120
+    assert written.resolve().is_relative_to(incidents_dir.resolve())
+
+
+def test_ablation_runner_hint_points_to_new_incident_when_older_manifest_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from benchmarks.ablation_runner import ARM_CONFIGS, AblationBenchmarkRunner
+    from src.adapters.model_adapter import (
+        FakeReplayModelAdapter,
+        ModelAdapter,
+        TurnRequest,
+        TurnResponse,
+    )
+    from src.core.rca import ShadowVerificationResult
+
+    arm_ws = tmp_path / "arm_ws"
+    raw_dir = arm_ws / "lakehouse" / "raw" / "orders"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "part-000.json").write_text('{"order_id": "O1", "amount": 10.0}\n', encoding="utf-8")
+    old_manifest = arm_ws / "incidents" / "aaa_old" / "raw_sample_manifest.json"
+    old_manifest.parent.mkdir(parents=True)
+    old_manifest.write_text('{"visibility": "redacted_samples", "files": []}\n', encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=arm_ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=arm_ws, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=arm_ws, check=True)
+    subprocess.run(["git", "add", "."], cwd=arm_ws, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=arm_ws, check=True, capture_output=True)
+
+    base_outcome = InjectionOutcome(
+        scenario_id="synthetic_hint_order",
+        category="spark",
+        workspace_dir=arm_ws,
+        incident=IncidentInput(
+            incident_id="zzz-new-inc",
+            title="Orders drift",
+            summary="Orders mismatch.",
+        ),
+        reproduction_summary="repro",
+    )
+    scenario = _SyntheticScenario("synthetic_hint_order", base_outcome)
+
+    monkeypatch.setattr(
+        "benchmarks.ablation_runner.ShadowOverlayVerifier.verify",
+        lambda self, run_id, wt: ShadowVerificationResult(
+            run_id=run_id,
+            worktree_path=str(wt),
+            passed=True,
+            failure_reasons=[],
+            oracle_verdict=OracleVerdict(passed=True, reasons=[]),
+        ),
+    )
+
+    seen: list[str] = []
+
+    def _model_factory(arm: ArmConfig, _outcome: InjectionOutcome) -> ModelAdapter:
+        def _respond(request: TurnRequest) -> TurnResponse:
+            seen.append(request.messages[0].content or "")
+            return TurnResponse(
+                content=json.dumps(
+                    {
+                        "incident_id": "zzz-new-inc",
+                        "root_cause_summary": "done",
+                        "suspected_assets": [],
+                        "evidence": ["ok"],
+                        "proposed_fix_summary": "ok",
+                        "patched_files": [],
+                        "engine": "spark",
+                        "confidence": 0.9,
+                    }
+                )
+            )
+
+        return FakeReplayModelAdapter(_respond)
+
+    runner = AblationBenchmarkRunner(provider="fake_replay", model_factory=_model_factory)
+    arm_runs_dir = tmp_path / "runs"
+    arm_runs_dir.mkdir(parents=True)
+    runner._evaluate_fix_scenario(
+        scenario,
+        base_outcome,
+        ARM_CONFIGS["group_c"],
+        arm_ws,
+        arm_runs_dir,
+    )
+    payload = json.loads(seen[0].split("\n", 1)[1])
+    assert 'read_file(path="incidents/zzz-new-inc/raw_sample_manifest.json")' in payload["summary"]
+    assert "aaa_old" not in payload["summary"]
+
+
+def test_tool_registry_grep_skips_mixed_case_manifest_filename(tmp_path: Path) -> None:
+    from src.tools.registry import ToolRegistry
+
+    ws = tmp_path / "ws"
+    manifest = ws / "incidents" / "inc1" / "RAW_SAMPLE_MANIFEST.JSON"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"secret": "MIXED_CASE_SECRET"}\n', encoding="utf-8")
+
+    res = ToolRegistry(ws).execute(
+        ToolCall(id="g-case", name="grep_search", arguments={"pattern": "MIXED_CASE_SECRET", "path": "."})
+    )
+    assert not res.is_error
+    assert "MIXED_CASE_SECRET" not in res.output
