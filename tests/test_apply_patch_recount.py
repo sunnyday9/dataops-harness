@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import os
+import stat
+import subprocess
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from src.core.context import IncidentInput, RunState, ToolCall, UserContext
 from src.hooks.policy_rbac import PolicyRbacHook
@@ -711,4 +717,152 @@ def test_apply_patch_add_and_delete_file_markers_give_unified_diff_guidance(
         assert res.is_error and not res.blocked, (marker, res.output)
         assert "Use standard unified diff format" in res.output
         assert "Remove only the trailing '*** End Patch' line" not in res.output
+        assert target.read_text(encoding="utf-8") == "SELECT 1\n"
+
+
+def test_apply_patch_zero_context_allows_benign_filenames_matching_error_tokens(
+    tmp_path: Path,
+) -> None:
+    models = tmp_path / "dbt_project/models"
+    models.mkdir(parents=True)
+    registry = ToolRegistry(workspace_dir=tmp_path)
+
+    for rel in (
+        "dbt_project/models/user_permissions.sql",
+        "dbt_project/models/symlink_audit.sql",
+    ):
+        target = tmp_path / rel
+        target.write_text("line_1\nline_2\nline_3\nline_4\n", encoding="utf-8")
+        patch = (
+            f"--- a/{rel}\n"
+            f"+++ b/{rel}\n"
+            "@@ -2,1 +2,1 @@\n"
+            "-line_2\n"
+            "+line_2_updated\n"
+        )
+        res = registry.execute(ToolCall(id="fn1", name="apply_patch", arguments={"patch": patch}))
+        assert not res.is_error, (rel, res.output)
+        assert target.read_text(encoding="utf-8") == "line_1\nline_2_updated\nline_3\nline_4\n"
+
+
+def test_apply_patch_missing_file_named_patch_does_not_apply_skips_retry_and_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    real_run = subprocess.run
+    seen_cmds: list[list[str]] = []
+
+    def spy_run(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    patch = (
+        "--- a/dbt_project/patch does not apply.sql\n"
+        "+++ b/dbt_project/patch does not apply.sql\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="mf1", name="apply_patch", arguments={"patch": patch})
+    )
+    assert res.is_error, res.output
+    assert "unchanged context line" not in res.output
+    assert all("--unidiff-zero" not in cmd for cmd in seen_cmds), seen_cmds
+    assert len(seen_cmds) == 1, seen_cmds
+
+
+def test_apply_patch_unreadable_file_skips_retry_and_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("chmod 000 is readable by root")
+
+    (tmp_path / "dbt_project").mkdir()
+    target = tmp_path / "dbt_project/secret.sql"
+    target.write_text("line_1\nline_2\nline_3\n", encoding="utf-8")
+    real_run = subprocess.run
+    seen_cmds: list[list[str]] = []
+
+    def spy_run(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    os.chmod(target, 0)
+    try:
+        patch = (
+            "--- a/dbt_project/secret.sql\n"
+            "+++ b/dbt_project/secret.sql\n"
+            "@@ -2,1 +2,1 @@\n"
+            "-line_2\n"
+            "+line_2_updated\n"
+        )
+        res = ToolRegistry(workspace_dir=tmp_path).execute(
+            ToolCall(id="ur1", name="apply_patch", arguments={"patch": patch})
+        )
+    finally:
+        os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+
+    assert res.is_error, res.output
+    assert "unchanged context line" not in res.output
+    assert all("--unidiff-zero" not in cmd for cmd in seen_cmds), seen_cmds
+    assert len(seen_cmds) == 1, seen_cmds
+
+
+def test_apply_patch_bare_hunk_with_trailing_end_patch_gives_combined_hint(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    target = tmp_path / "dbt_project/ok.sql"
+    target.write_text("SELECT 1\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/ok.sql\n"
+        "+++ b/dbt_project/ok.sql\n"
+        "@@\n"
+        "-SELECT 1\n"
+        "+SELECT 2\n"
+        "*** End Patch\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="be1", name="apply_patch", arguments={"patch": patch})
+    )
+    assert res.is_error and not res.blocked, res.output
+    assert (
+        "Remove the trailing '*** End Patch' line and add line numbers" in res.output
+    ), res.output
+    assert "Remove only" not in res.output, res.output
+    assert "Use standard unified diff format" in res.output, res.output
+    assert target.read_text(encoding="utf-8") == "SELECT 1\n"
+
+
+def test_apply_patch_non_clean_end_patch_inputs_omit_remove_only_hint(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    target = tmp_path / "dbt_project/ok.sql"
+    target.write_text("SELECT 1\n", encoding="utf-8")
+    registry = ToolRegistry(workspace_dir=tmp_path)
+
+    for idx, patch in enumerate(
+        (
+            "*** End Patch\n",
+            (
+                "--- a/dbt_project/ok.sql\n"
+                "+++ b/dbt_project/ok.sql\n"
+                "@@ -1,1 +1,1 @@\n"
+                "bad line\n"
+                "*** End Patch\n"
+            ),
+        )
+    ):
+        res = registry.execute(
+            ToolCall(id=f"nc{idx}", name="apply_patch", arguments={"patch": patch})
+        )
+        assert res.is_error and not res.blocked, (idx, res.output)
+        assert "Remove only" not in res.output, (idx, res.output)
+        assert "Use standard unified diff format" in res.output, (idx, res.output)
         assert target.read_text(encoding="utf-8") == "SELECT 1\n"
