@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import posixpath
 import re
 import stat
 import unicodedata
@@ -51,6 +52,9 @@ class RawSampleManifest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     generated_from: str = "lakehouse/raw"
+    workspace_access_note: str = (
+        "lakehouse/raw is not mounted in workspace/; do not read_file it."
+    )
     visibility: SampleVisibility
     truncated: bool
     files: tuple[RawFileProfile, ...]
@@ -496,12 +500,12 @@ def _clear_largest_uniform_histogram(files: list[RawFileProfile]) -> bool:
 def _enforce_manifest_char_budget(
     manifest: RawSampleManifest, max_manifest_chars: int
 ) -> RawSampleManifest:
-    if len(manifest.model_dump_json()) <= max_manifest_chars:
+    if len(manifest.model_dump_json().encode("utf-8")) <= max_manifest_chars:
         return manifest
 
     files = list(manifest.files)
     manifest = manifest.model_copy(update={"truncated": True, "files": tuple(files)})
-    while len(manifest.model_dump_json()) > max_manifest_chars:
+    while len(manifest.model_dump_json().encode("utf-8")) > max_manifest_chars:
         if not (
             _trim_largest_sample(files, anomalous=False)
             or _clear_largest_uniform_histogram(files)
@@ -618,6 +622,36 @@ def write_raw_sample_manifest(
     return target_path
 
 
+def targets_raw_lakehouse_path(raw_path: str, rel_path: str | None = None) -> bool:
+    """Return True when `raw_path` or `rel_path` targets `lakehouse/raw` (exact segments)."""
+    candidates = [raw_path]
+    if rel_path is not None:
+        candidates.append(rel_path)
+    for cand in candidates:
+        cleaned = cand.strip().replace("\\", "/")
+        if not cleaned:
+            continue
+        norm = posixpath.normpath(cleaned).lower()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        while norm.startswith("../"):
+            norm = norm[3:]
+        norm = norm.lstrip("/")
+        if norm in {"lakehouse/raw", "workspace/lakehouse/raw"} or norm.startswith(
+            ("lakehouse/raw/", "workspace/lakehouse/raw/")
+        ):
+            return True
+    return False
+
+
+def format_raw_manifest_hint(rel: str) -> str:
+    """Format the read-only raw manifest hint shown when raw data is inaccessible."""
+    return (
+        "Hint: lakehouse/raw/ is not mounted in workspace/; "
+        f'inspect read-only raw schema/samples with read_file(path="{rel}").'
+    )
+
+
 def find_raw_manifest_hint(workspace_dir: Path) -> str | None:
     """Return a one-line `read_file` hint for an existing workspace raw manifest."""
     ws_root = workspace_dir.resolve()
@@ -636,5 +670,5 @@ def find_raw_manifest_hint(workspace_dir: Path) -> str | None:
         if not resolved.is_relative_to(ws_root):
             continue
         rel = resolved.relative_to(ws_root).as_posix()
-        return f'Hint: inspect read-only raw schema/samples with read_file(path="{rel}").'
+        return format_raw_manifest_hint(rel)
     return None

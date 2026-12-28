@@ -18,7 +18,7 @@ from src.adapters.model_adapter import ToolDefinition
 from src.adapters.postgres_adapter import PostgresAdapter
 from src.adapters.spark_adapter import discover_java_home
 from src.core.context import ToolCall, ToolResult
-from src.core.raw_manifest import find_raw_manifest_hint
+from src.core.raw_manifest import find_raw_manifest_hint, targets_raw_lakehouse_path
 from src.core.worktree import (
     extract_raw_patch_paths,
     format_patch_error,
@@ -335,10 +335,20 @@ class ToolRegistry:
         raw_path = str(args.get("path") or "")
         target = self._resolve_jailed_path(raw_path, allow_skills=True)
         if not target.is_file():
+            output = f"File not found: {raw_path}"
+            rel = (
+                target.relative_to(self.workspace_dir).as_posix()
+                if target.is_relative_to(self.workspace_dir)
+                else None
+            )
+            if targets_raw_lakehouse_path(raw_path, rel):
+                hint = find_raw_manifest_hint(self.workspace_dir)
+                if hint is not None:
+                    output = f"{output}\n{hint}"
             return ToolResult(
                 tool_call_id="",
                 name="read_file",
-                output=f"File not found: {raw_path}",
+                output=output,
                 is_error=True,
             )
         start_line = max(int(args.get("start_line") or 1), 1)

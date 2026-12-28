@@ -9,6 +9,7 @@ from sqlglot import exp
 
 from src.core.context import RunState, ToolCall
 from src.core.policy import PoliciesConfig, RolePolicy, load_policies, normalize_sql_dialect
+from src.core.raw_manifest import targets_raw_lakehouse_path
 from src.core.worktree import extract_raw_patch_paths, format_patch_error
 from src.hooks.base import PreToolDecision, PreToolUseHook
 from src.hooks.sql_guard import (
@@ -439,6 +440,17 @@ class PolicyRbacHook(PreToolUseHook):
                 reason=(
                     f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
                     f"allowed to read raw sample manifest ({raw_path!r})."
+                ),
+            )
+        if role_policy.sql_scope != "all_layers" and (
+            targets_raw_lakehouse_path(raw_check, rel_path)
+            or (resolved_rel is not None and targets_raw_lakehouse_path(resolved_rel, None))
+        ):
+            return PreToolDecision(
+                action="block",
+                reason=(
+                    f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
+                    f"allowed to access raw lakehouse paths ({raw_path!r})."
                 ),
             )
         if not role_policy.allow_read_spark_event_logs and (
