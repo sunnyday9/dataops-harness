@@ -358,6 +358,41 @@ def _profile_file(
     return profile, was_truncated
 
 
+def _is_anomalous(profile: RawFileProfile) -> bool:
+    return any(len(counts) > 1 for counts in profile.type_histogram.values())
+
+
+def _trim_largest_sample(files: list[RawFileProfile], *, anomalous: bool) -> bool:
+    candidates = [
+        idx
+        for idx, profile in enumerate(files)
+        if _is_anomalous(profile) == anomalous and profile.untrusted_sample_values
+    ]
+    if not candidates:
+        return False
+    max_len = max(len(files[idx].untrusted_sample_values) for idx in candidates)
+    for idx in reversed(candidates):
+        if len(files[idx].untrusted_sample_values) == max_len:
+            files[idx] = files[idx].model_copy(
+                update={"untrusted_sample_values": files[idx].untrusted_sample_values[:-1]}
+            )
+            return True
+    return False
+
+
+def _clear_largest_uniform_histogram(files: list[RawFileProfile]) -> bool:
+    candidates = [
+        (len(json.dumps(profile.type_histogram)), idx)
+        for idx, profile in enumerate(files)
+        if not _is_anomalous(profile) and profile.type_histogram
+    ]
+    if not candidates:
+        return False
+    _, target_idx = max(candidates)
+    files[target_idx] = files[target_idx].model_copy(update={"type_histogram": {}})
+    return True
+
+
 def _enforce_manifest_char_budget(
     manifest: RawSampleManifest, max_manifest_chars: int
 ) -> RawSampleManifest:
@@ -367,20 +402,18 @@ def _enforce_manifest_char_budget(
     files = list(manifest.files)
     manifest = manifest.model_copy(update={"truncated": True, "files": tuple(files)})
     while len(manifest.model_dump_json()) > max_manifest_chars:
-        max_len = max((len(f.untrusted_sample_values) for f in files), default=0)
-        if max_len > 0:
-            for idx in range(len(files) - 1, -1, -1):
-                if len(files[idx].untrusted_sample_values) == max_len:
-                    files[idx] = files[idx].model_copy(
-                        update={
-                            "untrusted_sample_values": files[idx].untrusted_sample_values[:-1]
-                        }
-                    )
-                    break
-        elif files:
-            files.pop()
-        else:
-            break
+        if not (
+            _trim_largest_sample(files, anomalous=False)
+            or _clear_largest_uniform_histogram(files)
+            or _trim_largest_sample(files, anomalous=True)
+        ):
+            if not files:
+                break
+            drop_idx = next(
+                (idx for idx in range(len(files) - 1, -1, -1) if not _is_anomalous(files[idx])),
+                len(files) - 1,
+            )
+            files.pop(drop_idx)
         manifest = manifest.model_copy(update={"truncated": True, "files": tuple(files)})
     return manifest
 
@@ -469,7 +502,7 @@ def write_raw_sample_manifest(
     target_path = target_dir / _RAW_MANIFEST_FILENAME
     if target_path.is_symlink() or not target_path.resolve().is_relative_to(incidents_root):
         return None
-    target_path.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    target_path.write_text(manifest.model_dump_json() + "\n", encoding="utf-8")
     return target_path
 
 

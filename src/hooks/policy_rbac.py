@@ -281,6 +281,17 @@ class PolicyRbacHook(PreToolUseHook):
                 return True
         return False
 
+    @staticmethod
+    def _targets_incidents_dir(raw_path: str, rel_path: str | None) -> bool:
+        candidates = [raw_path.replace("\\", "/")]
+        if rel_path is not None:
+            candidates.append(rel_path)
+        for cand in candidates:
+            parts = [p.strip().lower() for p in cand.split("/") if p and p != "."]
+            if "incidents" in parts:
+                return True
+        return False
+
     def _check_read_or_grep(
         self,
         role: str,
@@ -361,8 +372,9 @@ class PolicyRbacHook(PreToolUseHook):
             try:
                 rel_path = self._resolve_relative_path(raw_path, allow_dot=allow_dot)
             except PermissionError as exc:
-                if role_policy.sql_scope != "all_layers" and self._targets_raw_sample_manifest(
-                    raw_path, None
+                if role_policy.sql_scope != "all_layers" and (
+                    self._targets_raw_sample_manifest(raw_path, None)
+                    or (tool_name == "grep_search" and self._targets_incidents_dir(raw_path, None))
                 ):
                     return PreToolDecision(
                         action="block",
@@ -411,6 +423,16 @@ class PolicyRbacHook(PreToolUseHook):
         if role_policy.sql_scope != "all_layers" and (
             self._targets_raw_sample_manifest(raw_check, rel_path)
             or (resolved_rel is not None and self._targets_raw_sample_manifest(resolved_rel, None))
+            or (
+                tool_name == "grep_search"
+                and (
+                    self._targets_incidents_dir(raw_check, rel_path)
+                    or (
+                        resolved_rel is not None
+                        and self._targets_incidents_dir(resolved_rel, None)
+                    )
+                )
+            )
         ):
             return PreToolDecision(
                 action="block",

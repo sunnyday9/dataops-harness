@@ -586,3 +586,187 @@ def test_ablation_runner_writes_identical_manifest_across_arms_without_mutating_
     for arm_id in ("group_a", "group_b", "group_c"):
         payload = json.loads(seen_summaries[arm_id].split("\n", 1)[1])
         assert expected_hint in payload["summary"]
+def test_multi_partition_budget_preserves_anomaly_samples_and_blocks_da_grep(
+    tmp_path: Path,
+) -> None:
+    from src.hooks.policy_rbac import PolicyRbacHook
+    from src.tools.registry import ToolRegistry
+
+    ws = tmp_path / "ws"
+    raw_dir = ws / "lakehouse" / "raw"
+    (raw_dir / "exchange_rates").mkdir(parents=True)
+    (raw_dir / "exchange_rates" / "exchange_rates.csv").write_text(
+        "rate_date,currency,rate_to_usd\n2026-11-01,USD,1.0\n2026-11-01,EUR,1.08\n",
+        encoding="utf-8",
+    )
+    (raw_dir / "users").mkdir(parents=True)
+    (raw_dir / "users" / "users.csv").write_text(
+        (
+            "user_id,signup_date,country,email,phone,national_id\n"
+            "U0001,2026-10-01,US,alice.secret@example.com,555-123-4567,NID-123456-78\n"
+            "U0002,2026-10-02,GB,bob.private@example.com,555-987-6543,NID-876543-21\n"
+        ),
+        encoding="utf-8",
+    )
+    for day in range(1, 8):
+        part_dir = raw_dir / "orders" / f"dt=2026-11-0{day}"
+        part_dir.mkdir(parents=True)
+        rows = [
+            json.dumps(
+                {
+                    "order_id": f"ORD-{day}-{i:03d}",
+                    "user_id": f"U{i:04d}",
+                    "order_date": f"2026-11-0{day}",
+                    "currency": "USD",
+                    "amount_local": f"{10 + i}.50",
+                    "status": "completed",
+                    "note": f"synthetic order {day}-{i}",
+                }
+            )
+            for i in range(12)
+        ]
+        if day == 7:
+            rows.extend(
+                [
+                    json.dumps(
+                        {
+                            "order_id": "ORD-7-DRIFT-1",
+                            "user_id": "U0001",
+                            "order_date": "2026-11-07",
+                            "currency": "USD",
+                            "amount_local": "$1,200.00",
+                            "status": "completed",
+                            "note": "eof formatted currency",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "order_id": "ORD-7-DRIFT-2",
+                            "user_id": "U0002",
+                            "order_date": "2026-11-07",
+                            "currency": "USD",
+                            "amount_local": "CORRUPT",
+                            "status": "completed",
+                            "note": "eof corrupt amount",
+                        }
+                    ),
+                ]
+            )
+        (part_dir / "orders.json").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    (ws / "dbt_project" / "models" / "marts").mkdir(parents=True)
+    (ws / "dbt_project" / "models" / "marts" / "fct_daily_gmv.sql").write_text(
+        "SELECT 1 AS gmv\n", encoding="utf-8"
+    )
+
+    policies = load_policies()
+    written = write_raw_sample_manifest(raw_dir, ws / "incidents", "inc1", policies, role="de")
+    assert written is not None
+    written_text = written.read_text(encoding="utf-8")
+    loaded = RawSampleManifest.model_validate_json(written_text)
+
+    # (a) Written file matches compact budget (<= 3500 + trailing newline).
+    assert len(written_text) <= 3501
+    # (d) Over-budget multi-partition fixture sets truncated=True.
+    assert loaded.truncated is True
+    # (b) Anomalous partition keeps minority histogram and drifted samples.
+    anom = next(f for f in loaded.files if f.rel_path == "orders/dt=2026-11-07/orders.json")
+    assert anom.type_histogram["amount_local"] == {"numeric_str": 12, "str": 2}
+    sample_amounts = [row["amount_local"] for row in anom.untrusted_sample_values]
+    assert "$1,200.00" in sample_amounts
+    assert "CORRUPT" in sample_amounts
+    # (c) Zero PII from users.csv leaks into written manifest.
+    for secret in (
+        "alice.secret@example.com",
+        "bob.private@example.com",
+        "555-123-4567",
+        "555-987-6543",
+        "NID-123456-78",
+        "NID-876543-21",
+    ):
+        assert secret not in written_text
+
+    # (e) da cannot read or grep raw_sample_manifest.json directly or via incidents/ or '.'.
+    hook = PolicyRbacHook(policies=policies, workspace_dir=ws)
+    da_state = _make_state(role="da")
+    de_state = _make_state(role="de")
+    sre_state = _make_state(role="sre")
+    assert (
+        hook.on_pre_tool_use(
+            da_state,
+            ToolCall(
+                id="r1",
+                name="read_file",
+                arguments={"path": "incidents/inc1/raw_sample_manifest.json"},
+            ),
+        ).action
+        == "block"
+    )
+    for grep_path in (
+        "incidents/inc1/raw_sample_manifest.json",
+        "incidents/inc1",
+        "incidents",
+    ):
+        assert (
+            hook.on_pre_tool_use(
+                da_state,
+                ToolCall(
+                    id="g-block",
+                    name="grep_search",
+                    arguments={"pattern": "CORRUPT", "path": grep_path},
+                ),
+            ).action
+            == "block"
+        ), f"Expected da blocked for grep_search(path={grep_path!r})"
+
+    assert (
+        hook.on_pre_tool_use(
+            da_state,
+            ToolCall(id="g-dot", name="grep_search", arguments={"pattern": "gmv", "path": "."}),
+        ).action
+        == "allow"
+    )
+
+    registry = ToolRegistry(ws)
+    for grep_path in (".", "incidents", "incidents/inc1"):
+        res = registry.execute(
+            ToolCall(
+                id="g-leak",
+                name="grep_search",
+                arguments={"pattern": "CORRUPT", "path": grep_path},
+            )
+        )
+        assert not res.is_error
+        assert "raw_sample_manifest.json" not in res.output
+        assert "CORRUPT" not in res.output
+
+    # de/sre can still grep explicit manifest file and legitimate workspace notes.
+    (ws / "incidents" / "inc1" / "dirty_note.txt").write_text("NOTE_MARKER\n", encoding="utf-8")
+    for role_state in (de_state, sre_state):
+        assert (
+            hook.on_pre_tool_use(
+                role_state,
+                ToolCall(
+                    id="g-inc-ok",
+                    name="grep_search",
+                    arguments={"pattern": "NOTE_MARKER", "path": "incidents"},
+                ),
+            ).action
+            == "allow"
+        )
+    note_res = registry.execute(
+        ToolCall(
+            id="g-note",
+            name="grep_search",
+            arguments={"pattern": "NOTE_MARKER", "path": "incidents"},
+        )
+    )
+    assert "NOTE_MARKER" in note_res.output
+    direct_res = registry.execute(
+        ToolCall(
+            id="g-direct",
+            name="grep_search",
+            arguments={"pattern": "CORRUPT", "path": "incidents/inc1/raw_sample_manifest.json"},
+        )
+    )
+    assert "CORRUPT" in direct_res.output

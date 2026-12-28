@@ -468,6 +468,8 @@ class ToolRegistry:
                 continue
             if not resolved_file.is_relative_to(self.workspace_dir):
                 continue
+            if root.is_dir() and resolved_file.name == "raw_sample_manifest.json":
+                continue
             rel = file_path.relative_to(self.workspace_dir)
             if any(part in skip_dirs for part in rel.parts):
                 continue
