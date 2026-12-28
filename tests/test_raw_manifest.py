@@ -328,7 +328,10 @@ def test_write_and_find_raw_sample_manifest_sanitizes_and_rejects_symlinks(tmp_p
     rel = written.resolve().relative_to(ws.resolve()).as_posix()
     assert (
         find_raw_manifest_hint(ws)
-        == f'Hint: inspect read-only raw schema/samples with read_file(path="{rel}").'
+        == (
+            "Hint: lakehouse/raw/ is not mounted in workspace/; "
+            f'inspect read-only raw schema/samples with read_file(path="{rel}").'
+        )
     )
 
     sym_ws = tmp_path / "sym_ws"
@@ -416,7 +419,8 @@ def test_sql_guard_still_blocks_and_appends_manifest_hint_only_for_all_layers(
     manifest.parent.mkdir(parents=True)
     manifest.write_text('{"visibility": "redacted_samples", "files": []}\n', encoding="utf-8")
     expected_hint = (
-        'Hint: inspect read-only raw schema/samples with '
+        'Hint: lakehouse/raw/ is not mounted in workspace/; '
+        'inspect read-only raw schema/samples with '
         'read_file(path="incidents/inc1/raw_sample_manifest.json").'
     )
 
@@ -481,7 +485,8 @@ def test_tool_registry_appends_manifest_hint_on_duckdb_fs_disabled(tmp_path: Pat
     manifest.parent.mkdir(parents=True)
     manifest.write_text('{"visibility": "redacted_samples", "files": []}\n', encoding="utf-8")
     expected_hint = (
-        'Hint: inspect read-only raw schema/samples with '
+        'Hint: lakehouse/raw/ is not mounted in workspace/; '
+        'inspect read-only raw schema/samples with '
         'read_file(path="incidents/inc1/raw_sample_manifest.json").'
     )
 
@@ -619,7 +624,8 @@ def test_ablation_runner_writes_identical_manifest_across_arms_without_mutating_
     assert not (arm_ws / "incidents").exists()
     assert len(set(manifest_contents.values())) == 1
     expected_hint = (
-        'Hint: inspect read-only raw schema/samples with '
+        'Hint: lakehouse/raw/ is not mounted in workspace/; '
+        'inspect read-only raw schema/samples with '
         'read_file(path="incidents/inc-ablation-1/raw_sample_manifest.json").'
     )
     for arm_id in ("group_a", "group_b", "group_c"):
@@ -1133,3 +1139,165 @@ def test_tool_registry_grep_skips_mixed_case_manifest_filename(tmp_path: Path) -
     )
     assert not res.is_error
     assert "MIXED_CASE_SECRET" not in res.output
+
+
+def test_manifest_includes_workspace_access_note(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "part_0.jsonl").write_text('{"id": 1, "amount": 10.0}\n', encoding="utf-8")
+    policies = load_policies()
+    for role in ("de", "sre"):
+        manifest = build_raw_sample_manifest(raw_dir, policies, role=role)
+        assert manifest is not None
+        payload = json.loads(manifest.model_dump_json())
+        assert "lakehouse/raw" in payload["workspace_access_note"]
+        assert "workspace/" in payload["workspace_access_note"]
+        assert manifest.workspace_access_note == (
+            "lakehouse/raw is not mounted in workspace/; do not read_file it."
+        )
+
+
+def test_manifest_char_budget_enforced_on_utf8_bytes(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "part_0.jsonl").write_text(
+        "\n".join(json.dumps({"id": i, "note": "订" * 60 + str(i)}, ensure_ascii=False) for i in range(6))
+        + "\n",
+        encoding="utf-8",
+    )
+    budget = 650
+    bounded = build_raw_sample_manifest(
+        raw_dir,
+        load_policies(),
+        role="de",
+        max_manifest_chars=budget,
+    )
+    assert bounded is not None
+    raw_json = bounded.model_dump_json()
+    assert len(raw_json.encode("utf-8")) <= budget
+
+
+def test_targets_raw_lakehouse_path_normalizes_and_checks_exact_segments() -> None:
+    from src.core.raw_manifest import targets_raw_lakehouse_path
+
+    for positive in (
+        "lakehouse/raw",
+        "lakehouse/raw/",
+        "lakehouse/raw/orders/dt=2026-11-07/orders.json",
+        r"lakehouse\raw\exchange_rates\exchange_rates.csv",
+        "./lakehouse/raw/orders",
+        "../lakehouse/raw/orders",
+        "../../workspace/lakehouse/raw/orders",
+        "workspace/lakehouse/raw",
+        "WORKSPACE/LAKEHOUSE/RAW/orders",
+        "lakehouse/other/../raw/orders",
+    ):
+        assert targets_raw_lakehouse_path(positive), f"Expected match for {positive!r}"
+
+    assert targets_raw_lakehouse_path("/tmp/ws/lakehouse/raw/orders", "lakehouse/raw/orders")
+
+    for negative in (
+        "",
+        "lakehouse/raw_notes/a.txt",
+        "lakehouse/raw/../silver/orders",
+        "dbt_project/models/lakehouse/raw/foo.sql",
+        "dbt_project/missing.sql",
+    ):
+        assert not targets_raw_lakehouse_path(negative), f"Unexpected match for {negative!r}"
+
+
+def test_tool_registry_read_file_missing_raw_path_appends_manifest_hint(tmp_path: Path) -> None:
+    from src.tools.registry import ToolRegistry
+
+    ws = tmp_path / "ws"
+    manifest = ws / "incidents" / "inc1" / "raw_sample_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"visibility": "redacted_samples", "files": []}\n', encoding="utf-8")
+    expected_hint = (
+        "Hint: lakehouse/raw/ is not mounted in workspace/; "
+        'inspect read-only raw schema/samples with '
+        'read_file(path="incidents/inc1/raw_sample_manifest.json").'
+    )
+
+    registry = ToolRegistry(ws)
+    for raw_target in (
+        "lakehouse/raw/orders/dt=2026-11-07/orders.json",
+        "lakehouse/raw/orders",
+        r"lakehouse\raw\exchange_rates\exchange_rates.csv",
+    ):
+        res = registry.execute(ToolCall(id="rf-raw", name="read_file", arguments={"path": raw_target}))
+        assert res.is_error is True
+        assert res.output == f"File not found: {raw_target}\n{expected_hint}"
+
+    for non_raw_target in ("dbt_project/missing.sql", "lakehouse/raw_notes/a.txt"):
+        res = registry.execute(ToolCall(id="rf-other", name="read_file", arguments={"path": non_raw_target}))
+        assert res.is_error is True
+        assert res.output == f"File not found: {non_raw_target}"
+
+    empty_ws = tmp_path / "empty_ws"
+    empty_ws.mkdir()
+    empty_registry = ToolRegistry(empty_ws)
+    missing_raw = "lakehouse/raw/orders/dt=2026-11-07/orders.json"
+    res_empty = empty_registry.execute(
+        ToolCall(id="rf-empty", name="read_file", arguments={"path": missing_raw})
+    )
+    assert res_empty.is_error is True
+    assert res_empty.output == f"File not found: {missing_raw}"
+
+
+def test_policy_rbac_blocks_da_raw_lakehouse_paths_and_allows_de_sre_with_hint(
+    tmp_path: Path,
+) -> None:
+    from src.hooks.policy_rbac import PolicyRbacHook
+    from src.tools.registry import ToolRegistry
+
+    ws = tmp_path / "ws"
+    manifest = ws / "incidents" / "inc1" / "raw_sample_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"visibility": "redacted_samples", "files": []}\n', encoding="utf-8")
+    expected_hint = (
+        "Hint: lakehouse/raw/ is not mounted in workspace/; "
+        'inspect read-only raw schema/samples with '
+        'read_file(path="incidents/inc1/raw_sample_manifest.json").'
+    )
+
+    hook = PolicyRbacHook(policies=load_policies(), workspace_dir=ws)
+    da_state = _make_state(role="da")
+    de_state = _make_state(role="de")
+    sre_state = _make_state(role="sre")
+
+    for target in (
+        "lakehouse/raw/orders/dt=2026-11-07/orders.json",
+        "lakehouse/raw/orders",
+        "lakehouse/raw",
+        r"lakehouse\raw\exchange_rates\exchange_rates.csv",
+        str(ws / "lakehouse" / "raw" / "orders" / "dt=2026-11-07" / "orders.json"),
+        "LAKEHOUSE/RAW/orders/part-000.json",
+        "./lakehouse/raw/orders",
+        "workspace/lakehouse/raw/orders",
+    ):
+        for tool in ("read_file", "grep_search"):
+            args = {"path": target} if tool == "read_file" else {"pattern": "amount", "path": target}
+            decision = hook.on_pre_tool_use(da_state, ToolCall(id="da-raw", name=tool, arguments=args))
+            assert decision.action == "block", f"Expected da blocked for {tool}({target!r})"
+            assert "raw lakehouse paths" in decision.reason
+            assert "raw_sample_manifest.json" not in decision.reason
+
+    assert (
+        hook.on_pre_tool_use(
+            da_state, ToolCall(id="da-notes", name="read_file", arguments={"path": "lakehouse/raw_notes/a.txt"})
+        ).action
+        == "allow"
+    )
+
+    registry = ToolRegistry(ws)
+    raw_order = "lakehouse/raw/orders/dt=2026-11-07/orders.json"
+    for allowed_state in (de_state, sre_state):
+        decision = hook.on_pre_tool_use(
+            allowed_state,
+            ToolCall(id="ok-raw", name="read_file", arguments={"path": raw_order}),
+        )
+        assert decision.action == "allow"
+        res = registry.execute(ToolCall(id="ok-raw", name="read_file", arguments={"path": raw_order}))
+        assert res.is_error is True
+        assert res.output == f"File not found: {raw_order}\n{expected_hint}"
