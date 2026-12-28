@@ -1153,7 +1153,7 @@ def test_manifest_includes_workspace_access_note(tmp_path: Path) -> None:
         assert "lakehouse/raw" in payload["workspace_access_note"]
         assert "workspace/" in payload["workspace_access_note"]
         assert manifest.workspace_access_note == (
-            "lakehouse/raw is not mounted in workspace/; do not read_file it."
+            "lakehouse/raw/ is not mounted in workspace/; do not read_file it."
         )
 
 
@@ -1301,3 +1301,84 @@ def test_policy_rbac_blocks_da_raw_lakehouse_paths_and_allows_de_sre_with_hint(
         res = registry.execute(ToolCall(id="ok-raw", name="read_file", arguments={"path": raw_order}))
         assert res.is_error is True
         assert res.output == f"File not found: {raw_order}\n{expected_hint}"
+
+
+def test_policy_rbac_blocks_da_skills_symlink_to_raw_lakehouse_path(tmp_path: Path) -> None:
+    from src.hooks.policy_rbac import PolicyRbacHook
+
+    ws = tmp_path / "ws"
+    raw_file = ws / "lakehouse" / "raw" / "orders" / "orders.json"
+    raw_file.parent.mkdir(parents=True)
+    raw_file.write_text('{"order_id": "o1", "amount_local": "10.00"}\n', encoding="utf-8")
+
+    skills_dir = ws / "skills"
+    skills_dir.mkdir(parents=True)
+    symlink_path = skills_dir / "orders_link.md"
+    symlink_path.symlink_to(raw_file)
+
+    hook = PolicyRbacHook(policies=load_policies(), workspace_dir=ws)
+    call = ToolCall(id="skill-raw-link", name="read_file", arguments={"path": "skills/orders_link.md"})
+
+    da_decision = hook.on_pre_tool_use(_make_state(role="da"), call)
+    assert da_decision.action == "block"
+    assert "raw lakehouse paths" in da_decision.reason
+    assert "raw_sample_manifest.json" not in da_decision.reason
+
+    for allowed_role in ("de", "sre"):
+        allowed_decision = hook.on_pre_tool_use(_make_state(role=allowed_role), call)
+        assert allowed_decision.action == "allow"
+
+
+def test_default_manifest_budget_preserves_nine_file_sre_histograms(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "lakehouse" / "raw"
+    fx_path = raw_dir / "exchange_rates" / "exchange_rates.csv"
+    fx_path.parent.mkdir(parents=True)
+    fx_path.write_text(
+        "rate_date,currency,rate_to_usd\n"
+        + "\n".join(f"2026-11-0{d},USD,1.0" for d in range(1, 8))
+        + "\n",
+        encoding="utf-8",
+    )
+    for d in range(1, 8):
+        orders_path = raw_dir / "orders" / f"dt=2026-11-0{d}" / "orders.json"
+        orders_path.parent.mkdir(parents=True)
+        orders_path.write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "order_id": f"ord-{d}-{i:03d}",
+                        "user_id": f"usr-{i:03d}",
+                        "order_date": f"2026-11-0{d}",
+                        "currency": "USD",
+                        "amount_local": "10.00",
+                        "status": "completed",
+                        "note": "standard",
+                    }
+                )
+                for i in range(100)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    users_path = raw_dir / "users" / "users.csv"
+    users_path.parent.mkdir(parents=True)
+    users_path.write_text(
+        "user_id,signup_date,country,email,phone,national_id\n"
+        + "\n".join(
+            f"usr-{i:03d},2026-10-01,US,user{i}@example.test,555-0100,ID-{i:03d}"
+            for i in range(100)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    manifest = build_raw_sample_manifest(raw_dir, load_policies(), role="sre")
+    assert manifest is not None
+    raw_json = manifest.model_dump_json()
+    assert len(raw_json.encode("utf-8")) <= 3650
+    assert manifest.truncated is False
+    assert len(manifest.files) == 9
+    assert all(profile.type_histogram for profile in manifest.files)
+    assert manifest.workspace_access_note == (
+        "lakehouse/raw/ is not mounted in workspace/; do not read_file it."
+    )
