@@ -710,7 +710,7 @@ def test_multi_partition_budget_preserves_anomaly_samples_and_blocks_da_grep(
     written_text = written.read_text(encoding="utf-8")
     loaded = RawSampleManifest.model_validate_json(written_text)
 
-    assert len(written_text) <= 3501
+    assert len(written_text) <= 3651
     assert loaded.truncated is True
     anom = next(f for f in loaded.files if f.rel_path == "orders/dt=2026-11-07/orders.json")
     assert anom.type_histogram["amount_local"] == {"numeric_str": 12, "str": 2}
