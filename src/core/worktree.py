@@ -673,11 +673,44 @@ def _is_file_header_boundary(lines: list[str], idx: int, *, in_declared_hunk: bo
     )
 
 
+_GIT_RENAME_META_PREFIXES = (
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "index ",
+    "old mode ",
+    "new mode ",
+)
+
+
+def _has_matching_git_rename_header(
+    lines: list[str], idx: int, old_path: str, new_path: str
+) -> bool:
+    saw_from = False
+    saw_to = False
+    pos = idx - 1
+    while pos >= 0:
+        hdr = lines[pos].removesuffix("\r")
+        if hdr == f"diff --git a/{old_path} b/{new_path}":
+            return saw_from and saw_to
+        if hdr == f"rename from {old_path}":
+            saw_from = True
+        elif hdr == f"rename to {new_path}":
+            saw_to = True
+        elif not hdr.startswith(_GIT_RENAME_META_PREFIXES):
+            return False
+        pos -= 1
+    return False
+
+
 def _starts_file_header_before_hunk(lines: list[str], idx: int) -> bool:
     if idx + 2 >= len(lines):
         return False
-    old_hdr = lines[idx].removesuffix("\r")
-    new_hdr = lines[idx + 1].removesuffix("\r")
+    old_hdr = lines[idx].removesuffix("\r").split("\t", 1)[0]
+    new_hdr = lines[idx + 1].removesuffix("\r").split("\t", 1)[0]
     nxt_hdr = lines[idx + 2].removesuffix("\r")
     if (
         _RECOUNT_HUNK_HEADER_RE.match(nxt_hdr) is None
@@ -688,12 +721,18 @@ def _starts_file_header_before_hunk(lines: list[str], idx: int) -> bool:
         return True
     if old_hdr.startswith("--- a/") and len(old_hdr) > 6 and new_hdr == "+++ /dev/null":
         return True
-    return (
+    if (
         old_hdr.startswith("--- a/")
         and len(old_hdr) > 6
         and new_hdr.startswith("+++ b/")
-        and old_hdr[6:] == new_hdr[6:]
-    )
+        and len(new_hdr) > 6
+    ):
+        old_path = old_hdr[6:]
+        new_path = new_hdr[6:]
+        if old_path == new_path:
+            return True
+        return _has_matching_git_rename_header(lines, idx, old_path, new_path)
+    return False
 
 
 def _try_consume_exact_hunk(
