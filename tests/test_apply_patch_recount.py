@@ -1129,3 +1129,126 @@ def test_apply_patch_does_not_treat_mismatched_diff_headers_in_hunk_as_rbac_targ
     res = ToolRegistry(workspace_dir=tmp_path).execute(call)
     assert not res.is_error, res.output
     assert doc.read_text(encoding="utf-8") == "keep\n++ b/new.py\nline3_changed\n"
+
+
+@pytest.mark.parametrize(
+    ("case_name", "old_hdr", "new_hdr", "is_new_file"),
+    [
+        (
+            "same_ts",
+            "--- a/dbt_project/other.md\t2026-01-01 00:00:00 +0000",
+            "+++ b/dbt_project/other.md\t2026-01-02 00:00:00 +0000",
+            False,
+        ),
+        (
+            "asym_ts_old_only",
+            "--- a/dbt_project/other.md\t2026-01-01 00:00:00 +0000",
+            "+++ b/dbt_project/other.md",
+            False,
+        ),
+        (
+            "asym_ts_new_only",
+            "--- a/dbt_project/other.md",
+            "+++ b/dbt_project/other.md\t2026-01-02 00:00:00 +0000",
+            False,
+        ),
+        (
+            "new_file_ts",
+            "--- /dev/null\t1970-01-01 00:00:00 +0000",
+            "+++ b/dbt_project/new.md\t2026-01-02 00:00:00 +0000",
+            True,
+        ),
+    ],
+)
+def test_apply_patch_recounts_timestamped_second_file_header(
+    tmp_path: Path,
+    case_name: str,
+    old_hdr: str,
+    new_hdr: str,
+    is_new_file: bool,
+) -> None:
+    dbt_dir = tmp_path / "dbt_project"
+    dbt_dir.mkdir()
+    doc = dbt_dir / "doc.md"
+    doc.write_text("keep\n", encoding="utf-8")
+    if is_new_file:
+        expected_targets = ["dbt_project/doc.md", "dbt_project/new.md"]
+        second_hunk = "@@ -0,0 +1,1 @@\n+created\n"
+    else:
+        other = dbt_dir / "other.md"
+        other.write_text("o1\no2\n", encoding="utf-8")
+        expected_targets = ["dbt_project/doc.md", "dbt_project/other.md"]
+        second_hunk = "@@ -1,2 +1,2 @@\n-o1\n+o1_new\n o2\n"
+    patch = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-keep\n"
+        "+keep2\n"
+        f"{old_hdr}\n"
+        f"{new_hdr}\n"
+        f"{second_hunk}"
+    )
+    assert extract_raw_patch_paths(patch) == expected_targets, case_name
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id=f"ts_{case_name}", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, f"{case_name}: {res.output}"
+    assert doc.read_text(encoding="utf-8") == "keep2\n"
+    if is_new_file:
+        assert (dbt_dir / "new.md").read_text(encoding="utf-8") == "created\n"
+    else:
+        assert (dbt_dir / "other.md").read_text(encoding="utf-8") == "o1_new\no2\n"
+
+
+def test_apply_patch_recounts_preceding_hunk_before_git_rename_block(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    dbt_dir = tmp_path / "dbt_project"
+    dbt_dir.mkdir()
+    keep = dbt_dir / "keep.txt"
+    keep.write_text("k0\nk1_k\nk2_k\n", encoding="utf-8")
+    old = dbt_dir / "old.txt"
+    old.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+
+    patch = (
+        "--- a/dbt_project/keep.txt\n"
+        "+++ b/dbt_project/keep.txt\n"
+        "@@ -1,9 +1,9 @@\n"
+        " k0\n"
+        "-k1_k\n"
+        "+k1_c\n"
+        " k2_k\n"
+        "diff --git a/dbt_project/old.txt b/dbt_project/new.txt\n"
+        "similarity index 75%\n"
+        "rename from dbt_project/old.txt\n"
+        "rename to dbt_project/new.txt\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/dbt_project/old.txt\n"
+        "+++ b/dbt_project/new.txt\n"
+        "@@ -1,3 +1,3 @@\n"
+        " alpha\n"
+        "-beta\n"
+        "+BETA\n"
+        " gamma\n"
+    )
+    assert extract_raw_patch_paths(patch) == [
+        "dbt_project/keep.txt",
+        "dbt_project/old.txt",
+        "dbt_project/new.txt",
+    ]
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="rename_r2", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    assert not res.blocked, res.output
+    assert keep.read_text(encoding="utf-8") == "k0\nk1_c\nk2_k\n"
+    assert not old.exists()
+    assert (dbt_dir / "new.txt").read_text(encoding="utf-8") == "alpha\nBETA\ngamma\n"
