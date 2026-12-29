@@ -31,7 +31,7 @@ from src.core.loop import HarnessLoop
 from src.core.policy import AntiThrashPolicy, LimitsPolicy, load_policies
 from src.hooks.anti_thrash import ANTI_THRASH_METADATA_KEY, AntiThrashHook
 from src.hooks.base import HookPipeline, PreToolDecision, PreToolUseHook
-from src.hooks.compactor import FOLDED_MARKER, ContextCompactorHook
+from src.hooks.compactor import FOLDED_MARKER, ContextCompactorHook, _json_preview
 from src.hooks.pii_redactor import PiiRedactorHook
 from src.hooks.policy_rbac import PolicyRbacHook
 from src.hooks.sql_guard import SqlGuardHook
@@ -2706,3 +2706,98 @@ def test_compactor_eviction_skips_negative_delta_oldest_pin(tmp_path: Path) -> N
     compactor.on_post_tool_use(state, tc, res)
     assert state.messages == first_messages
     assert state.metadata == first_meta
+
+
+class _FixedSqlStorage(StorageAdapter):
+    def __init__(self, result: SqlQueryResult) -> None:
+        self._result = result
+
+    def execute_readonly(self, sql: str) -> SqlQueryResult:
+        return self._result
+
+    def data_diff(
+        self, prod_db: Path, shadow_db: Path, table_name: str, key_column: str
+    ) -> DataDiffSummary:
+        raise AssertionError("Read-only probe must not request a data diff")
+
+
+def test_run_sql_readonly_compact_rows_json_stays_inline_and_parses(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    sql = "SELECT rate_date, currency, usd_rate, source FROM silver_exchange_rates ORDER BY 1, 2"
+    rows_28 = [
+        [f"2026-01-{day:02d}", "EUR" if day % 2 else "GBP", round(1.05 + day * 0.001, 4), "ecb"]
+        for day in range(1, 29)
+    ]
+    expected_28 = SqlQueryResult(
+        sql=sql,
+        columns=["rate_date", "currency", "usd_rate", "source"],
+        rows=rows_28,
+        row_count=28,
+        duration_ms=4.2,
+    )
+    registry_28 = ToolRegistry(workspace_dir=ws, storage_adapter=_FixedSqlStorage(expected_28))
+    call_28 = ToolCall(id="sql28", name="run_sql_readonly", arguments={"sql": sql})
+    res_28 = registry_28.execute(call_28)
+    assert not res_28.is_error, res_28.output
+    assert json.loads(res_28.output) == expected_28.model_dump(mode="json")
+    assert len(res_28.output.splitlines()) <= 40
+    assert len(res_28.output) < 4000
+
+    compactor = ContextCompactorHook(workspace_root=ws)
+    state = _make_state(turn=1, messages=_make_turn_pair("sql28", "run_sql_readonly", {"sql": sql}, res_28.output))
+    dec = compactor.on_post_tool_use(state, call_28, res_28)
+    assert dec.modified_output is None
+    assert not res_28.output.startswith("[Output spilled:")
+
+    preview = _json_preview(res_28.output)
+    assert "rows=28" in preview
+    assert "cols=rate_date,currency,usd_rate,source" in preview
+    assert "sample=" in preview
+
+    rows_50 = [
+        [f"2026-02-{i:02d}", "USD", round(1.0 + i * 0.001, 4), "ecb"]
+        for i in range(1, 51)
+    ]
+    expected_50 = SqlQueryResult(
+        sql=sql,
+        columns=["rate_date", "currency", "usd_rate", "source"],
+        rows=rows_50,
+        row_count=50,
+        duration_ms=5.1,
+    )
+    res_50 = ToolRegistry(workspace_dir=ws, storage_adapter=_FixedSqlStorage(expected_50)).execute(
+        ToolCall(id="sql50", name="run_sql_readonly", arguments={"sql": sql})
+    )
+    assert not res_50.is_error, res_50.output
+    assert json.loads(res_50.output) == expected_50.model_dump(mode="json")
+    assert len(res_50.output.splitlines()) == 52
+
+    expected_empty = SqlQueryResult(
+        sql=sql,
+        columns=["rate_date", "currency", "usd_rate", "source"],
+        rows=[],
+        row_count=0,
+        duration_ms=0.8,
+    )
+    res_empty = ToolRegistry(
+        workspace_dir=ws, storage_adapter=_FixedSqlStorage(expected_empty)
+    ).execute(ToolCall(id="sql0", name="run_sql_readonly", arguments={"sql": sql}))
+    assert not res_empty.is_error, res_empty.output
+    assert json.loads(res_empty.output) == expected_empty.model_dump(mode="json")
+    assert len(res_empty.output.splitlines()) == 1
+    assert ": " not in res_empty.output
+    assert ", " not in res_empty.output
+
+
+def test_format_sql_result_json_handles_rows_only_payload() -> None:
+    from src.tools.registry import _format_sql_result_json
+
+    class _RowsOnly:
+        def model_dump(self, *, mode: str = "json") -> dict[str, object]:
+            assert mode == "json"
+            return {"rows": [[1, "a"], [2, "b"]]}
+
+    formatted = _format_sql_result_json(_RowsOnly())
+    assert json.loads(formatted) == {"rows": [[1, "a"], [2, "b"]]}
+    assert formatted == '{"rows":[\n[1,"a"],\n[2,"b"]\n]}'

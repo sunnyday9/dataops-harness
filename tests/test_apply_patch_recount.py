@@ -229,9 +229,11 @@ def test_apply_patch_strictly_rejects_codex_trailer_and_bad_body_prefix(tmp_path
         "*** End Patch\n"
     )
     res_t = registry.execute(ToolCall(id="t1", name="apply_patch", arguments={"patch": with_trailer}))
-    assert res_t.is_error and not res_t.blocked
-    assert "Use standard unified diff format" in res_t.output
-    assert target.read_text(encoding="utf-8") == "SELECT 1\n"
+    assert not res_t.is_error, res_t.output
+    assert res_t.output.splitlines()[0] == "Applied patch to: dbt_project/ok.sql"
+    assert "Note: stripped standalone trailing '*** End Patch' line" in res_t.output
+    assert target.read_text(encoding="utf-8") == "SELECT 2\n"
+    target.write_text("SELECT 1\n", encoding="utf-8")
 
     bad_prefix = (
         "--- a/dbt_project/ok.sql\n"
@@ -657,10 +659,11 @@ def test_apply_patch_new_file_exists_omits_zero_context_hint(tmp_path: Path) -> 
 def test_apply_patch_lone_trailing_end_patch_gives_targeted_hint(tmp_path: Path) -> None:
     (tmp_path / "dbt_project").mkdir()
     target = tmp_path / "dbt_project/ok.sql"
-    target.write_text("SELECT 1\n", encoding="utf-8")
+    other = tmp_path / "dbt_project/other.sql"
     registry = ToolRegistry(workspace_dir=tmp_path)
 
     for suffix in ("*** End Patch\n", "*** End Patch\n\n"):
+        target.write_text("SELECT 1\n", encoding="utf-8")
         patch = (
             "--- a/dbt_project/ok.sql\n"
             "+++ b/dbt_project/ok.sql\n"
@@ -670,26 +673,153 @@ def test_apply_patch_lone_trailing_end_patch_gives_targeted_hint(tmp_path: Path)
             f"{suffix}"
         )
         res = registry.execute(ToolCall(id="ep1", name="apply_patch", arguments={"patch": patch}))
-        assert res.is_error and not res.blocked, res.output
-        assert "Remove only the trailing '*** End Patch' line" in res.output
-        assert "Use standard unified diff format" in res.output
-        assert target.read_text(encoding="utf-8") == "SELECT 1\n"
+        assert not res.is_error, res.output
+        assert res.output.splitlines()[0] == "Applied patch to: dbt_project/ok.sql"
+        assert "Note: stripped standalone trailing '*** End Patch' line" in res.output
+        assert target.read_text(encoding="utf-8") == "SELECT 2\n"
 
-    non_lone = (
+    target.write_bytes(b"SELECT 1\r\n")
+    crlf_patch = (
+        "--- a/dbt_project/ok.sql\r\n"
+        "+++ b/dbt_project/ok.sql\r\n"
+        "@@ -1,1 +1,1 @@\r\n"
+        "-SELECT 1\r\n"
+        "+SELECT 2\r\n"
+        "*** End Patch\r\n"
+    )
+    res_crlf = registry.execute(
+        ToolCall(id="ep_crlf", name="apply_patch", arguments={"patch": crlf_patch})
+    )
+    assert not res_crlf.is_error, res_crlf.output
+    assert res_crlf.output.splitlines()[0] == "Applied patch to: dbt_project/ok.sql"
+    assert "Note: stripped standalone trailing '*** End Patch' line" in res_crlf.output
+    assert target.read_bytes() == b"SELECT 2\r\n"
+
+    target.write_text("SELECT 1\n", encoding="utf-8")
+    other.write_text("SELECT 10\n", encoding="utf-8")
+    multi_patch = (
         "--- a/dbt_project/ok.sql\n"
         "+++ b/dbt_project/ok.sql\n"
         "@@ -1,1 +1,1 @@\n"
         "-SELECT 1\n"
         "+SELECT 2\n"
+        "--- a/dbt_project/other.sql\n"
+        "+++ b/dbt_project/other.sql\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-SELECT 10\n"
+        "+SELECT 20\n"
         "*** End Patch\n"
-        "+extra\n"
     )
-    res_non_lone = registry.execute(
-        ToolCall(id="ep2", name="apply_patch", arguments={"patch": non_lone})
+    res_multi = registry.execute(
+        ToolCall(id="ep_multi", name="apply_patch", arguments={"patch": multi_patch})
     )
-    assert res_non_lone.is_error and not res_non_lone.blocked
-    assert "Remove only the trailing '*** End Patch' line" not in res_non_lone.output
-    assert "Use standard unified diff format" in res_non_lone.output
+    assert not res_multi.is_error, res_multi.output
+    assert (
+        res_multi.output.splitlines()[0]
+        == "Applied patch to: dbt_project/ok.sql, dbt_project/other.sql"
+    )
+    assert "Note: stripped standalone trailing '*** End Patch' line" in res_multi.output
+    assert target.read_text(encoding="utf-8") == "SELECT 2\n"
+    assert other.read_text(encoding="utf-8") == "SELECT 20\n"
+
+    target.write_text("SELECT 1\n", encoding="utf-8")
+    rejected_non_blocked = [
+        (
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-SELECT 1\n"
+            "+SELECT 2\n"
+            "*** End Patch\n"
+            "+extra\n"
+        ),
+        (
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-SELECT 1\n"
+            "+SELECT 2\n"
+            "*** End Patch\n"
+            "*** End Patch\n"
+        ),
+        (
+            "*** Begin Patch\n"
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-SELECT 1\n"
+            "+SELECT 2\n"
+            "*** End Patch\n"
+        ),
+        (
+            "*** Update File: dbt_project/ok.sql\n"
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-SELECT 1\n"
+            "+SELECT 2\n"
+            "*** End Patch\n"
+        ),
+        (
+            "*** Add File: dbt_project/new.sql\n"
+            "+SELECT 1\n"
+            "*** End Patch\n"
+        ),
+        (
+            "*** Delete File: dbt_project/ok.sql\n"
+            "*** End Patch\n"
+        ),
+        (
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "@@ -1,0 +1,0 @@\n"
+            "*** End Patch\n"
+        ),
+        (
+            "--- a/dbt_project/ok.sql\n"
+            "+++ b/dbt_project/ok.sql\n"
+            "*** End Patch\n"
+        ),
+    ]
+    for idx, bad_patch in enumerate(rejected_non_blocked):
+        res_bad = registry.execute(
+            ToolCall(id=f"ep_bad_{idx}", name="apply_patch", arguments={"patch": bad_patch})
+        )
+        assert res_bad.is_error and not res_bad.blocked, (idx, res_bad.output)
+        assert "Remove only the trailing '*** End Patch' line" not in res_bad.output, (
+            idx,
+            res_bad.output,
+        )
+        assert "Use standard unified diff format" in res_bad.output, (idx, res_bad.output)
+        assert target.read_text(encoding="utf-8") == "SELECT 1\n"
+
+    outside_patch = (
+        "--- a/../outside.sql\n"
+        "+++ b/../outside.sql\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-SELECT 1\n"
+        "+SELECT 2\n"
+        "*** End Patch\n"
+    )
+    res_escape = registry.execute(
+        ToolCall(id="ep_esc", name="apply_patch", arguments={"patch": outside_patch})
+    )
+    assert res_escape.is_error and res_escape.blocked, res_escape.output
+
+    symlink_target = tmp_path / "dbt_project/link.sql"
+    symlink_target.symlink_to(tmp_path / "dbt_project/ok.sql")
+    symlink_patch = (
+        "--- a/dbt_project/link.sql\n"
+        "+++ b/dbt_project/link.sql\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-SELECT 1\n"
+        "+SELECT 2\n"
+        "*** End Patch\n"
+    )
+    res_sym = registry.execute(
+        ToolCall(id="ep_sym", name="apply_patch", arguments={"patch": symlink_patch})
+    )
+    assert res_sym.is_error and res_sym.blocked, res_sym.output
 
 
 def test_apply_patch_add_and_delete_file_markers_give_unified_diff_guidance(
@@ -866,3 +996,60 @@ def test_apply_patch_non_clean_end_patch_inputs_omit_remove_only_hint(
         assert "Remove only" not in res.output, (idx, res.output)
         assert "Use standard unified diff format" in res.output, (idx, res.output)
         assert target.read_text(encoding="utf-8") == "SELECT 1\n"
+
+
+def test_apply_patch_recounts_multi_file_off_by_one_hunk_without_swallowing_next_header(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "spark_jobs").mkdir()
+    (tmp_path / "dbt_project/models").mkdir(parents=True)
+    py_file = tmp_path / "spark_jobs/build_silver_exchange_rates.py"
+    sql_file = tmp_path / "dbt_project/models/stg_exchange_rates.sql"
+    py_file.write_text(
+        "def load_rates():\n    raw = read_raw()\n    return raw\n",
+        encoding="utf-8",
+    )
+    sql_file.write_text(
+        "SELECT\n"
+        "    rate_date,\n"
+        "    currency,\n"
+        "    rate\n"
+        "FROM raw_exchange_rates\n",
+        encoding="utf-8",
+    )
+    patch = (
+        "--- a/spark_jobs/build_silver_exchange_rates.py\n"
+        "+++ b/spark_jobs/build_silver_exchange_rates.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        " def load_rates():\n"
+        "-    raw = read_raw()\n"
+        "+    raw = read_raw_normalized()\n"
+        "     return raw\n"
+        "--- a/dbt_project/models/stg_exchange_rates.sql\n"
+        "+++ b/dbt_project/models/stg_exchange_rates.sql\n"
+        "@@ -1,5 +1,11 @@\n"
+        " SELECT\n"
+        "     rate_date,\n"
+        "-    currency,\n"
+        "-    rate\n"
+        "+    UPPER(currency) AS currency,\n"
+        "+    CAST(rate AS DOUBLE) AS rate,\n"
+        "+    CASE\n"
+        "+        WHEN rate <= 0 THEN NULL\n"
+        "+        ELSE rate\n"
+        "+    END AS validated_rate,\n"
+        "+    'fx' AS source,\n"
+        "+    TRUE AS is_active\n"
+        " FROM raw_exchange_rates\n"
+    )
+    call = ToolCall(id="mf_obo", name="apply_patch", arguments={"patch": patch})
+    rbac = PolicyRbacHook(workspace_dir=tmp_path)
+    assert rbac.on_pre_tool_use(_make_state("de"), call).action == "allow"
+    res = ToolRegistry(workspace_dir=tmp_path).execute(call)
+    assert not res.is_error, res.output
+    assert res.metadata["patched_files"] == [
+        "spark_jobs/build_silver_exchange_rates.py",
+        "dbt_project/models/stg_exchange_rates.sql",
+    ]
+    assert "read_raw_normalized()" in py_file.read_text(encoding="utf-8")
+    assert "validated_rate" in sql_file.read_text(encoding="utf-8")
