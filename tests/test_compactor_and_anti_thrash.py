@@ -2786,8 +2786,9 @@ def test_run_sql_readonly_compact_rows_json_stays_inline_and_parses(tmp_path: Pa
     assert not res_empty.is_error, res_empty.output
     assert json.loads(res_empty.output) == expected_empty.model_dump(mode="json")
     assert len(res_empty.output.splitlines()) == 1
-    assert ": " not in res_empty.output
-    assert ", " not in res_empty.output
+    assert res_empty.output == json.dumps(
+        expected_empty.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":")
+    )
 
 
 def test_format_sql_result_json_handles_rows_only_payload() -> None:
