@@ -176,22 +176,31 @@ def _has_catastrophic_quantifier(pattern: str) -> bool:
     return False
 
 
-def _format_sql_result_json(res: Any) -> str:
-    data = res.model_dump(mode="json")
+def _render_sql_result_json(data: dict[str, Any], *, ensure_ascii: bool) -> str:
     rows = data.get("rows")
     if not isinstance(rows, list) or not rows:
-        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(data, ensure_ascii=ensure_ascii, separators=(",", ":"))
     meta_parts = [
-        f"{json.dumps(key, ensure_ascii=False)}:"
-        f"{json.dumps(value, ensure_ascii=False, separators=(',', ':'))}"
+        f"{json.dumps(key, ensure_ascii=ensure_ascii)}:"
+        f"{json.dumps(value, ensure_ascii=ensure_ascii, separators=(',', ':'))}"
         for key, value in data.items()
         if key != "rows"
     ]
     prefix = "{" + (",".join(meta_parts) + "," if meta_parts else "") + '"rows":[\n'
     row_lines = ",\n".join(
-        json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rows
+        json.dumps(row, ensure_ascii=ensure_ascii, separators=(",", ":")) for row in rows
     )
     return f"{prefix}{row_lines}\n]}}"
+
+
+def _format_sql_result_json(res: Any) -> str:
+    data = res.model_dump(mode="json")
+    rendered = _render_sql_result_json(data, ensure_ascii=False)
+    try:
+        rendered.encode("utf-8")
+    except UnicodeEncodeError:
+        return _render_sql_result_json(data, ensure_ascii=True)
+    return rendered
 
 
 class ToolRegistry:

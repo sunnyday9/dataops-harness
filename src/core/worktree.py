@@ -676,14 +676,23 @@ def _is_file_header_boundary(lines: list[str], idx: int, *, in_declared_hunk: bo
 def _starts_file_header_before_hunk(lines: list[str], idx: int) -> bool:
     if idx + 2 >= len(lines):
         return False
+    old_hdr = lines[idx].removesuffix("\r")
+    new_hdr = lines[idx + 1].removesuffix("\r")
     nxt_hdr = lines[idx + 2].removesuffix("\r")
+    if (
+        _RECOUNT_HUNK_HEADER_RE.match(nxt_hdr) is None
+        and _BARE_HUNK_RE.match(nxt_hdr.strip()) is None
+    ):
+        return False
+    if old_hdr == "--- /dev/null" and new_hdr.startswith("+++ b/") and len(new_hdr) > 6:
+        return True
+    if old_hdr.startswith("--- a/") and len(old_hdr) > 6 and new_hdr == "+++ /dev/null":
+        return True
     return (
-        _is_file_header_boundary(lines, idx, in_declared_hunk=True)
-        and lines[idx].removesuffix("\r").startswith(("--- a/", "--- /dev/null"))
-        and (
-            _RECOUNT_HUNK_HEADER_RE.match(nxt_hdr) is not None
-            or _BARE_HUNK_RE.match(nxt_hdr.strip()) is not None
-        )
+        old_hdr.startswith("--- a/")
+        and len(old_hdr) > 6
+        and new_hdr.startswith("+++ b/")
+        and old_hdr[6:] == new_hdr[6:]
     )
 
 
@@ -731,12 +740,8 @@ def _try_consume_exact_hunk(
             return None
     if (
         len(body) >= 2
-        and _is_file_header_boundary(body, len(body) - 2, in_declared_hunk=True)
         and idx < len(lines)
-        and (
-            _RECOUNT_HUNK_HEADER_RE.match(lines[idx].removesuffix("\r")) is not None
-            or _BARE_HUNK_RE.match(lines[idx].removesuffix("\r").strip()) is not None
-        )
+        and _starts_file_header_before_hunk([body[-2], body[-1], lines[idx]], 0)
     ):
         return None
     if not body:
