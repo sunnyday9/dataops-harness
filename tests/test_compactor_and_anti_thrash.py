@@ -2802,3 +2802,58 @@ def test_format_sql_result_json_handles_rows_only_payload() -> None:
     formatted = _format_sql_result_json(_RowsOnly())
     assert json.loads(formatted) == {"rows": [[1, "a"], [2, "b"]]}
     assert formatted == '{"rows":[\n[1,"a"],\n[2,"b"]\n]}'
+
+
+def test_run_sql_readonly_escapes_lone_surrogates_for_utf8_checkpointing(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    sql_result = SqlQueryResult(
+        sql="select 1",
+        columns=["v"],
+        row_count=1,
+        duration_ms=0.5,
+        rows=[["bad\ud800end"]],
+    )
+    registry = ToolRegistry(workspace_dir=ws, storage_adapter=_FixedSqlStorage(sql_result))
+    call = ToolCall(id="sql_surr", name="run_sql_readonly", arguments={"sql": "select 1"})
+    res = registry.execute(call)
+    assert not res.is_error, res.output
+    res.output.encode("utf-8")
+    assert json.loads(res.output)["rows"] == [["bad\ud800end"]]
+
+
+def test_harness_loop_checkpoints_lone_surrogate_sql_result(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    sql_result = SqlQueryResult(
+        sql="select 1",
+        columns=["v"],
+        row_count=1,
+        duration_ms=0.5,
+        rows=[["bad\ud800end"]],
+    )
+    registry = ToolRegistry(workspace_dir=ws, storage_adapter=_FixedSqlStorage(sql_result))
+    call = ToolCall(id="sql_surr", name="run_sql_readonly", arguments={"sql": "select 1"})
+    model = FakeReplayModelAdapter(
+        [
+            TurnResponse(tool_calls=[call]),
+            TurnResponse(content="Done."),
+        ]
+    )
+    runs_dir = tmp_path / "runs"
+    loop = HarnessLoop(
+        model_adapter=model,
+        tool_registry=registry,
+        hooks=HookPipeline(),
+        runs_dir=runs_dir,
+    )
+    state = loop.run(
+        IncidentInput(incident_id="INC-SURR", title="Surrogate", summary="SQL lone surrogate"),
+        UserContext(role="de"),
+        run_id="run-sql-surrogate",
+    )
+    assert state.status == "AWAITING_APPROVAL"
+    state_jsonl = runs_dir / "run-sql-surrogate" / "state.jsonl"
+    event_lines = state_jsonl.read_text(encoding="utf-8").splitlines()
+    assert len(event_lines) >= 2
+    assert all(isinstance(json.loads(line), dict) for line in event_lines)

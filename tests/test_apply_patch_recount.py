@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from src.core.context import IncidentInput, RunState, ToolCall, UserContext
+from src.core.worktree import extract_raw_patch_paths
 from src.hooks.policy_rbac import PolicyRbacHook
 from src.tools.registry import ToolRegistry
 
@@ -1053,3 +1054,78 @@ def test_apply_patch_recounts_multi_file_off_by_one_hunk_without_swallowing_next
     ]
     assert "read_raw_normalized()" in py_file.read_text(encoding="utf-8")
     assert "validated_rate" in sql_file.read_text(encoding="utf-8")
+
+
+def test_apply_patch_preserves_old_new_header_pair_in_exact_hunk_before_next_hunk(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    doc = tmp_path / "dbt_project/doc.md"
+    doc.write_text("-- a/old.py\nSELECT 1\nline3\nold5\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,2 +1,2 @@\n"
+        "--- a/old.py\n"
+        "+++ b/new.py\n"
+        " SELECT 1\n"
+        "@@ -4,1 +4,1 @@\n"
+        "-old5\n"
+        "+new5\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="repro_a", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    assert doc.read_text(encoding="utf-8") == "++ b/new.py\nSELECT 1\nline3\nnew5\n"
+
+
+def test_apply_patch_preserves_plus_header_line_in_exact_hunk_before_next_hunk(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    doc = tmp_path / "dbt_project/doc.md"
+    doc.write_text("header\nold\ntail\nline4\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,3 +1,3 @@\n"
+        " header\n"
+        "-old\n"
+        "+++ b/example.py\n"
+        " tail\n"
+        "@@ -4,1 +4,1 @@\n"
+        "-line4\n"
+        "+line4_changed\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="repro_b", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    assert doc.read_text(encoding="utf-8") == "header\n++ b/example.py\ntail\nline4_changed\n"
+
+
+def test_apply_patch_does_not_treat_mismatched_diff_headers_in_hunk_as_rbac_targets(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dbt_project").mkdir()
+    doc = tmp_path / "dbt_project/doc.md"
+    doc.write_text("keep\n-- a/old.py\nline3\n", encoding="utf-8")
+    patch = (
+        "--- a/dbt_project/doc.md\n"
+        "+++ b/dbt_project/doc.md\n"
+        "@@ -1,2 +1,2 @@\n"
+        " keep\n"
+        "--- a/old.py\n"
+        "+++ b/new.py\n"
+        "@@ -3,1 +3,1 @@\n"
+        "-line3\n"
+        "+line3_changed\n"
+    )
+    assert extract_raw_patch_paths(patch) == ["dbt_project/doc.md"]
+    call = ToolCall(id="rbac_fp", name="apply_patch", arguments={"patch": patch})
+    rbac_decision = PolicyRbacHook(workspace_dir=tmp_path).on_pre_tool_use(_make_state("de"), call)
+    assert rbac_decision.action == "allow"
+    res = ToolRegistry(workspace_dir=tmp_path).execute(call)
+    assert not res.is_error, res.output
+    assert doc.read_text(encoding="utf-8") == "keep\n++ b/new.py\nline3_changed\n"
