@@ -780,7 +780,13 @@ def _try_consume_exact_hunk(
     if (
         len(body) >= 2
         and idx < len(lines)
-        and _starts_file_header_before_hunk([body[-2], body[-1], lines[idx]], 0)
+        and _starts_file_header_before_hunk(lines, idx - 2)
+    ):
+        return None
+    if (
+        body
+        and idx + 1 < len(lines)
+        and _starts_file_header_before_hunk(lines, idx - 1)
     ):
         return None
     if not body:
@@ -806,6 +812,14 @@ def _reject_non_regular_mode(hdr: str) -> bool:
             )
         return True
     return False
+
+
+def _require_hunk_change(body: list[str]) -> None:
+    if not any(line.startswith(("+", "-")) for line in body):
+        raise ValueError(
+            "Unified diff hunk has no additions or deletions; "
+            "include '-'/'+' change lines or remove the unchanged hunk."
+        )
 
 
 def _recount_unified_diff_hunks(patch_text: str) -> tuple[str, int, bool]:
@@ -869,6 +883,7 @@ def _recount_unified_diff_hunks(patch_text: str) -> tuple[str, int, bool]:
         exact = _try_consume_exact_hunk(lines, idx, orig_old_len, orig_new_len)
         if exact is not None:
             body, idx = exact
+            _require_hunk_change(body)
             out.append(hdr)
             out.extend(body)
             continue
@@ -937,6 +952,7 @@ def _recount_unified_diff_hunks(patch_text: str) -> tuple[str, int, bool]:
         new_len = sum(
             1 for line in body if line.startswith((" ", "+")) or line.removesuffix("\r") == ""
         )
+        _require_hunk_change(body)
         if old_len != orig_old_len or new_len != orig_new_len:
             recounted_hunks += 1
         out.append(f"@@ -{old_start},{old_len} +{new_start},{new_len} @@{tail}")
