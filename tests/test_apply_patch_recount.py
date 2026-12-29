@@ -1252,3 +1252,88 @@ def test_apply_patch_recounts_preceding_hunk_before_git_rename_block(
     assert keep.read_text(encoding="utf-8") == "k0\nk1_c\nk2_k\n"
     assert not old.exists()
     assert (dbt_dir / "new.txt").read_text(encoding="utf-8") == "alpha\nBETA\ngamma\n"
+
+
+def test_apply_patch_recounts_old_rem_one_hunk_without_swallowing_next_minus_header(
+    tmp_path: Path,
+) -> None:
+    """When old_rem=1 and new_rem=0, the next file's '--- a/...' must not be swallowed."""
+    spark_dir = tmp_path / "spark_jobs"
+    dbt_dir = tmp_path / "dbt_project"
+    spark_dir.mkdir()
+    dbt_dir.mkdir()
+    job = spark_dir / "rates.py"
+    job.write_text("a = 1\nb = 2\nd = 4\n", encoding="utf-8")
+    model = dbt_dir / "stg_rates.sql"
+    model.write_text("select\n  rate\nfrom src\n", encoding="utf-8")
+
+    # Declared old=4, new=4; actual body has 3 old lines (a, b, d) and 4 new lines (a, b1, b2, d).
+    # Leaving old_rem=1, new_rem=0 lets '--- a/dbt_project/stg_rates.sql' look like a deletion.
+    patch = (
+        "--- a/spark_jobs/rates.py\n"
+        "+++ b/spark_jobs/rates.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        " a = 1\n"
+        "-b = 2\n"
+        "+b = 20\n"
+        "+c = 30\n"
+        " d = 4\n"
+        "--- a/dbt_project/stg_rates.sql\n"
+        "+++ b/dbt_project/stg_rates.sql\n"
+        "@@ -1,3 +1,3 @@\n"
+        " select\n"
+        "-  rate\n"
+        "+  max(rate) as rate\n"
+        " from src\n"
+        "*** End Patch\n"
+    )
+    assert extract_raw_patch_paths(patch) == [
+        "spark_jobs/rates.py",
+        "dbt_project/stg_rates.sql",
+    ]
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id="old_rem_one", name="apply_patch", arguments={"patch": patch})
+    )
+    assert not res.is_error, res.output
+    assert job.read_text(encoding="utf-8") == "a = 1\nb = 20\nc = 30\nd = 4\n"
+    assert model.read_text(encoding="utf-8") == "select\n  max(rate) as rate\nfrom src\n"
+
+
+@pytest.mark.parametrize(
+    "case_name,second_hunk_header",
+    [
+        ("recounted_context_only", "@@ -5,4 +5,4 @@"),
+        ("exact_context_only", "@@ -5,3 +5,3 @@"),
+    ],
+)
+def test_apply_patch_rejects_context_only_hunk_with_actionable_error(
+    tmp_path: Path, case_name: str, second_hunk_header: str
+) -> None:
+    """Context-only hunks must fail clearly before git apply reports 'corrupt patch'."""
+    spark_dir = tmp_path / "spark_jobs"
+    spark_dir.mkdir()
+    target = spark_dir / "orders.py"
+    target.write_text(
+        "line1\n\n\nline4\nline5\nline6\nline7\n",
+        encoding="utf-8",
+    )
+    patch = (
+        "--- a/spark_jobs/orders.py\n"
+        "+++ b/spark_jobs/orders.py\n"
+        "@@ -1,4 +1,2 @@\n"
+        " line1\n"
+        "-\n"
+        "-\n"
+        " line4\n"
+        f"{second_hunk_header}\n"
+        " line5\n"
+        " line6\n"
+        " line7\n"
+    )
+    res = ToolRegistry(workspace_dir=tmp_path).execute(
+        ToolCall(id=f"ctx_only_{case_name}", name="apply_patch", arguments={"patch": patch})
+    )
+    assert res.is_error, f"{case_name}: expected error"
+    assert "no additions or deletions" in res.output.lower(), f"{case_name}: {res.output}"
+    assert "corrupt patch" not in res.output.lower(), f"{case_name}: {res.output}"
+    assert target.read_text(encoding="utf-8") == "line1\n\n\nline4\nline5\nline6\nline7\n"
