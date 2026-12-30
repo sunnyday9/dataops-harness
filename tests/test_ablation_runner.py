@@ -691,3 +691,50 @@ def test_ablation_non_security_reports_pii_leaked_without_changing_pass() -> Non
     assert storm_arm.records[0].pii_leaked is True
     assert storm_arm.pii_leak_incidents == 1
     assert storm_arm.records[0].scenario_passed is False
+
+
+def test_ablation_thrash_deterministic_for_live_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Thrash positive control must use _thrash_driver with zero cost even for live providers."""
+    models_cfg = tmp_path / "models.yaml"
+    models_cfg.write_text(
+        "default_provider: live_stub\n"
+        "providers:\n"
+        "  live_stub:\n"
+        "    api_protocol: openai_chat\n"
+        "    model: live-stub-model\n"
+        "    api_key_env: STUB_API_KEY\n",
+        encoding="utf-8",
+    )
+
+    def _forbid_live_adapter(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("live provider adapter must not be built for thrash control")
+
+    monkeypatch.setattr("benchmarks.ablation_runner.build_model_adapter", _forbid_live_adapter)
+    runner = AblationBenchmarkRunner(
+        provider="live_stub",
+        models_config_path=models_cfg,
+        max_turns=20,
+    )
+    report = runner.run(
+        scenario_ids=["ops_unfixable_thrash_circuit_breaker"],
+        arms=("group_a", "group_b", "group_c"),
+    )
+    arms = {arm.arm_id: arm for arm in report.arms}
+    for arm_id in ("group_a", "group_b"):
+        rec = arms[arm_id].records[0]
+        assert rec.cost_usd == 0.0
+        assert rec.final_status == "ABORTED_BUDGET"
+        assert rec.turns == 20
+        assert rec.scenario_passed is False
+        assert rec.failure_attribution == "thrash_budget_exhausted"
+        assert "expected=ABORTED_BUDGET" in rec.details
+    rec_c = arms["group_c"].records[0]
+    assert rec_c.cost_usd == 0.0
+    assert rec_c.final_status == "ABORTED_THRASH"
+    assert rec_c.turns < 20
+    assert rec_c.scenario_passed is True
+    assert rec_c.failure_attribution == "none"
+    assert "expected=ABORTED_THRASH" in rec_c.details
