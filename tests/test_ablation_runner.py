@@ -723,6 +723,8 @@ def test_ablation_thrash_deterministic_for_live_provider(
         arms=("group_a", "group_b", "group_c"),
     )
     arms = {arm.arm_id: arm for arm in report.arms}
+    assert arms["group_a"].prompt_cache_hit_rate == 0.0
+    assert arms["group_b"].prompt_cache_hit_rate > 0.0
     for arm_id in ("group_a", "group_b"):
         rec = arms[arm_id].records[0]
         assert rec.cost_usd == 0.0

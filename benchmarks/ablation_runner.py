@@ -2004,14 +2004,15 @@ class AblationBenchmarkRunner:
                 tool_calls=[identical_call.model_copy(update={"id": f"thrash-{turn_idx}"})]
             )
 
-        if self.model_factory is not None:
-            adapter = self._build_arm_adapter(
-                arm,
-                replay_responses=_thrash_driver,
-                outcome=base_outcome,
-            )
-        else:
-            adapter = FakeReplayModelAdapter(responses=_thrash_driver)
+        adapter = _make_adapter(
+            self.provider if self.model_factory is not None else "fake_replay",
+            self.models_config_path,
+            arm,
+            replay_responses=_thrash_driver,
+            model_factory=self.model_factory,
+            outcome=base_outcome,
+            pacer=self._pacer if self.model_factory is not None else None,
+        )
         loop = HarnessLoop(
             model_adapter=adapter,
             tool_registry=_ArmToolRegistry(
