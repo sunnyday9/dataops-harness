@@ -36,4 +36,6 @@ Preconditions:
 - Never commit or hardcode live provider API keys inside `configs/models.yaml`; keep live runs in a disposable clone and verify `secret_hits=0` in outputs.
 - Running all 14 scenarios with `fake_replay` invokes all 4 PySpark JVM scenarios sequentially and takes several minutes; use `--scenarios` for fast verification.
 - On WSL clones symlinking `.venv`, pass `PYTHONPATH=.` so editable installs do not import code from a different checkout.
+- When comparing multiple checkouts or snapshots in a script, `cd` into each target (or assert `Path(mod.__file__).resolve().is_relative_to(target)`) and print `module.__file__`; Python puts the current directory ahead of `PYTHONPATH`, so setting `PYTHONPATH` alone can silently import the wrong checkout.
+- Summarize live E1 token totals only over real billed trials (`cost_usd > 0`): deterministic zero-cost controls under `FakeReplayModelAdapter` still record synthetic `input_tokens` and `output_tokens` at `cost_usd: 0.0`. For zero-token checks under a real provider name, pass a dummy API key and an unreachable loopback `base_url` instead of reading live credentials.
 - Always treat `trials=1` live comparisons as single-sample observations, not statistically significant regressions or improvements.
