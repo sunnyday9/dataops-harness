@@ -227,6 +227,7 @@ _GLOB_META_RE = re.compile(r"[*?\[\]{}]")
 _TRAVERSAL_SEGMENT_RE = re.compile(r"(?:^|[/,{])\.{2}(?:$|[/,}])")
 _BRACE_INNER_RE = re.compile(r"\{([^{}]*)\}")
 _MAX_BRACE_TRAVERSAL_STATES = 64
+_MAX_BRACE_TRAVERSAL_STEPS = 256
 _MAX_GLOB_SCAN_ENTRIES = 10_000
 
 
@@ -400,8 +401,9 @@ def _has_brace_traversal(cleaned: str) -> bool:
         return True
     if "{" not in cleaned and "}" not in cleaned:
         return False
-    collapsed = re.sub(r"[^./~:{},]+", "_", cleaned)
+    collapsed = re.sub(r"_+", "_", re.sub(r"[^./~:{},]+", "_", cleaned))
     states: set[str] = {collapsed}
+    steps = 0
     while any("{" in state or "}" in state for state in states):
         next_states: set[str] = set()
         for state in states:
@@ -409,10 +411,20 @@ def _has_brace_traversal(cleaned: str) -> bool:
             if match is None:
                 # Unbalanced brace; fail closed.
                 return True
+            left = state[: match.start()]
+            right = state[match.end() :]
             alts = dict.fromkeys(match.group(1).split(","))
             for alt in alts:
-                expanded = re.sub(r"_+", "_", state[: match.start()] + alt + state[match.end() :])
-                next_states.add(expanded)
+                steps += 1
+                if steps > _MAX_BRACE_TRAVERSAL_STEPS:
+                    return True
+                lpart = left
+                if lpart.endswith("_") and (
+                    alt.startswith("_") or (not alt and right.startswith("_"))
+                ):
+                    lpart = lpart[:-1]
+                rpart = right[1:] if (alt.endswith("_") and right.startswith("_")) else right
+                next_states.add(lpart + alt + rpart)
                 if len(next_states) > _MAX_BRACE_TRAVERSAL_STATES:
                     return True
         states = next_states
@@ -427,7 +439,9 @@ def _glob_segment_matches(entry_name: str, seg: str) -> bool:
     # (e.g. [Z-a]/[A-z] lowercasing drops ASCII 91..96, [^a], [!]a], [[:alpha:]], unclosed [).
     if "[" in seg:
         return True
-    return fnmatch.fnmatchcase(entry_name.lower(), seg.lower())
+    return fnmatch.fnmatchcase(entry_name, seg) or fnmatch.fnmatchcase(
+        entry_name.lower(), seg.lower()
+    )
 
 
 def _glob_targets_stay_inside_lakehouse(
