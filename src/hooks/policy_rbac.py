@@ -318,6 +318,11 @@ class _PiiScopeChecker:
                 f"Role {self.role!r} cannot use PIVOT or UNPIVOT when PII "
                 "policies are active."
             )
+        if any(True for _ in stmt.find_all(exp.PositionalColumn)):
+            return (
+                f"Role {self.role!r} cannot use positional column references (#N) when PII "
+                "policies are active."
+            )
         _schema, reason = self._check_query(stmt, _PiiScope(), allow_bare=self.allow_bare_pii)
         return reason
 
@@ -417,6 +422,43 @@ class _PiiScopeChecker:
                 scope.ctes[cte_name] = schema
         return None
 
+    def _check_table_sample(
+        self, sample_node: exp.TableSample, scope: _PiiScope, schema: _RelationSchema | None = None
+    ) -> str | None:
+        bucket_field = sample_node.args.get("bucket_field")
+        if bucket_field is not None:
+            b_name = bucket_field.name.lower() if bucket_field.name else ""
+            if b_name and (
+                b_name in self.pii_cols
+                or (schema is not None and schema.is_pii_col(b_name))
+                or any(s.is_pii_col(b_name) for s in scope.sources.values())
+            ):
+                return f"Role {self.role!r} cannot sample on PII column {b_name!r}."
+        for child in sample_node.iter_expressions():
+            if reason := self._walk_expr(child, scope):
+                return reason
+        return None
+
+    def _check_source_extras(
+        self, src: exp.Expression, schema: _RelationSchema, prior_scope: _PiiScope
+    ) -> str | None:
+        child_scope = prior_scope.child_for_subquery()
+        if (sample_node := src.args.get("sample")) is not None and (
+            isinstance(sample_node, exp.TableSample)
+            and (reason := self._check_table_sample(sample_node, child_scope, schema))
+        ):
+            return reason
+        for arg_key, arg_val in src.args.items():
+            if arg_key in {"this", "db", "catalog", "alias", "sample", "expressions", "with_"} or arg_val is None:
+                continue
+            items = arg_val if isinstance(arg_val, list) else [arg_val]
+            for item in items:
+                if isinstance(item, exp.Expression) and (
+                    reason := self._walk_expr(item, child_scope)
+                ):
+                    return reason
+        return None
+
     def _check_source(
         self, src: exp.Expression, prior_scope: _PiiScope
     ) -> tuple[str, str, str, _RelationSchema, str | None]:
@@ -437,27 +479,10 @@ class _PiiScopeChecker:
             schema, reason = self._apply_col_aliases(schema, _extract_alias_col_names(src))
             if reason:
                 return alias_name, db_name, tbl_name, schema, reason
-            if (sample_node := src.args.get("sample")) is not None:
-                bucket_field = sample_node.args.get("bucket_field")
-                if bucket_field is not None:
-                    b_name = bucket_field.name.lower() if bucket_field.name else ""
-                    if b_name and (b_name in self.pii_cols or schema.is_pii_col(b_name)):
-                        return alias_name, db_name, tbl_name, schema, (
-                            f"Role {self.role!r} cannot sample on PII column {b_name!r}."
-                        )
-                if reason := self._walk_expr(sample_node, prior_scope.child_for_subquery()):
-                    return alias_name, db_name, tbl_name, schema, reason
-            for arg_key, arg_val in src.args.items():
-                if arg_key in {"this", "db", "catalog", "alias", "sample"} or arg_val is None:
-                    continue
-                items = arg_val if isinstance(arg_val, list) else [arg_val]
-                for item in items:
-                    if isinstance(item, exp.Expression) and (
-                        reason := self._walk_expr(item, prior_scope.child_for_subquery())
-                    ):
-                        return alias_name, db_name, tbl_name, schema, reason
+            if reason := self._check_source_extras(src, schema, prior_scope):
+                return alias_name, db_name, tbl_name, schema, reason
             return alias_name, db_name, tbl_name, schema, None
-        if isinstance(src, exp.Subquery):
+        if isinstance(src, (exp.Subquery, exp.Values)):
             schema, reason = self._check_query(
                 src, prior_scope.child_for_subquery(), allow_bare=self.allow_bare_pii
             )
@@ -467,17 +492,8 @@ class _PiiScopeChecker:
                 if isinstance(alias_node, exp.TableAlias) and alias_node.name
                 else ""
             )
-            return alias_name, "", "", schema, reason
-        if isinstance(src, exp.Values):
-            schema, reason = self._check_query(
-                src, prior_scope.child_for_subquery(), allow_bare=self.allow_bare_pii
-            )
-            alias_node = src.args.get("alias")
-            alias_name = (
-                alias_node.name.lower()
-                if isinstance(alias_node, exp.TableAlias) and alias_node.name
-                else ""
-            )
+            if not reason:
+                reason = self._check_source_extras(src, schema, prior_scope)
             return alias_name, "", "", schema, reason
         if reason := self._walk_expr(src, prior_scope.child_for_subquery()):
             return "", "", "", _unknown_schema(self.pii_cols), reason
@@ -553,41 +569,58 @@ class _PiiScopeChecker:
             for col in expr.find_all(exp.Column)
         )
 
-    def _check_order_clause(
+    def _check_positional_refs(
         self,
         sel: exp.Select,
         scope: _PiiScope,
-        order_node: exp.Order,
+        targets: list[exp.Expression],
         out_schema: _RelationSchema,
+        *,
+        clause_name: str,
     ) -> str | None:
+        has_coalesced_join = any(
+            join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL"
+            for join in (sel.args.get("joins") or [])
+        )
         has_unknown_star = False
         expanded_pii: list[bool] = []
         for proj in sel.expressions:
-            if isinstance(proj, exp.Star):
-                if not scope.sources or any(not s.known for s in scope.sources.values()):
+            star_node = (
+                proj
+                if isinstance(proj, exp.Star)
+                else proj.this
+                if isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)
+                else None
+            )
+            if star_node is not None:
+                has_modifier = any(star_node.args.get(k) for k in ("except_", "replace", "rename"))
+                if has_modifier or has_coalesced_join:
                     has_unknown_star = True
+                elif isinstance(proj, exp.Star):
+                    if not scope.sources or any(not s.known for s in scope.sources.values()):
+                        has_unknown_star = True
+                    else:
+                        for src in scope.sources.values():
+                            expanded_pii.extend(is_pii for _, is_pii in src.cols)
                 else:
-                    for src in scope.sources.values():
+                    tbl = proj.table.lower() if proj.table else ""
+                    src = scope.lookup_source(tbl) if tbl else None
+                    if src is None or not src.known:
+                        has_unknown_star = True
+                    else:
                         expanded_pii.extend(is_pii for _, is_pii in src.cols)
-            elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
-                tbl = proj.table.lower() if proj.table else ""
-                src = scope.lookup_source(tbl) if tbl else None
-                if src is None or not src.known:
-                    has_unknown_star = True
-                else:
-                    expanded_pii.extend(is_pii for _, is_pii in src.cols)
             else:
                 expanded_pii.append(self._expr_has_raw_pii(proj, scope))
 
-        for ordered_item in order_node.expressions:
-            target = ordered_item.this
-            while isinstance(target, exp.Paren):
+        for raw_target in targets:
+            target = raw_target
+            while isinstance(target, (exp.Paren, exp.Collate)):
                 target = target.this
             if isinstance(target, exp.Var) and target.name.upper() == "ALL":
                 if not (out_schema.has_pii_or_unknown or has_unknown_star):
                     continue
                 return (
-                    f"Role {self.role!r} cannot use ORDER BY ALL on a projection "
+                    f"Role {self.role!r} cannot use {clause_name} ALL on a projection "
                     "with unknown or PII schema."
                 )
             if isinstance(target, exp.Literal) and not target.is_string:
@@ -597,12 +630,12 @@ class _PiiScopeChecker:
                     continue
                 if has_unknown_star:
                     return (
-                        f"Role {self.role!r} cannot ORDER BY column position {pos + 1} "
-                        "over SELECT * with unknown or PII schema."
+                        f"Role {self.role!r} cannot use {clause_name} column position {pos + 1} "
+                        "over SELECT * with modifiers, USING/NATURAL joins, or unknown/PII schema."
                     )
                 if 0 <= pos < len(expanded_pii) and expanded_pii[pos]:
                     return (
-                        f"Role {self.role!r} cannot ORDER BY PII column position {pos + 1}."
+                        f"Role {self.role!r} cannot use {clause_name} PII column position {pos + 1}."
                     )
         return None
 
@@ -664,9 +697,25 @@ class _PiiScopeChecker:
             if key in {"with_", "from_", "joins", "expressions"} or clause is None:
                 continue
             if key == "order" and isinstance(clause, exp.Order) and (
-                reason := self._check_order_clause(sel, scope, clause, out_schema)
+                reason := self._check_positional_refs(
+                    sel,
+                    scope,
+                    [item.this for item in clause.expressions],
+                    out_schema,
+                    clause_name="ORDER BY",
+                )
             ):
                 return _unknown_schema(self.pii_cols), reason
+            if key == "distinct" and isinstance(clause, exp.Distinct) and (
+                on_node := clause.args.get("on")
+            ) is not None:
+                on_targets = (
+                    list(on_node.expressions) if isinstance(on_node, exp.Tuple) else [on_node]
+                )
+                if reason := self._check_positional_refs(
+                    sel, scope, on_targets, out_schema, clause_name="DISTINCT ON"
+                ):
+                    return _unknown_schema(self.pii_cols), reason
             items = clause if isinstance(clause, list) else [clause]
             for item in items:
                 if isinstance(item, exp.Expression) and (
@@ -686,6 +735,8 @@ class _PiiScopeChecker:
                 f"Role {self.role!r} cannot use dynamic COLUMNS(...) selector when PII "
                 "policies are active."
             )
+        if isinstance(node, exp.TableSample):
+            return self._check_table_sample(node, scope)
         if isinstance(node, (exp.Select, exp.SetOperation, exp.Subquery, exp.Values)):
             # Scalar/predicate subqueries cannot project raw PII (prevents (SELECT email) = '...').
             _schema, reason = self._check_query(node, scope.child_for_subquery(), allow_bare=False)

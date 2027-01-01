@@ -963,3 +963,56 @@ def test_pii_pivot_distinct_on_order_by_and_dialect_clauses_blocked() -> None:
         ("de", "SELECT a.*, u.country FROM (SELECT user_id FROM silver_users) a JOIN silver_users u ON a.user_id = u.user_id ORDER BY 2"),
     ]:
         assert decide(role, sql) == "allow", (role, sql)
+
+
+def test_pii_positional_col_modified_star_sample_distinct_ordinal_and_collate_blocked() -> None:
+    """Block #N PositionalColumn, EXCLUDE/USING/NATURAL star order, subquery TABLESAMPLE, DISTINCT ON (n), and COLLATE."""
+    policies = load_policies()
+    rbacs = {d: PolicyRbacHook(policies=policies, dialect=d) for d in ("duckdb", "spark", "postgres", "clickhouse")}
+    guards = {d: SqlGuardHook(policies=policies, dialect=d) for d in ("duckdb", "spark", "postgres", "clickhouse")}
+
+    def decide(role: PrincipalRole, sql: str, *, dialect: str = "duckdb", engine: str | None = None) -> str:
+        state = _make_state(role, run_id=f"pii-r3-{role}-{dialect}")
+        args = {"sql": sql} if engine is None else {"sql": sql, "engine": engine}
+        call = ToolCall(id="q", name="run_sql_readonly", arguments=args)
+        d1 = rbacs[dialect].on_pre_tool_use(state, call)
+        if d1.action == "block":
+            return "block"
+        d2 = guards[dialect].on_pre_tool_use(state, call)
+        return "block" if d2.action == "block" else "allow"
+
+    for role, sql, dialect, engine in [
+        # Finding 1: DuckDB PositionalColumn (#N)
+        ("de", "SELECT user_id, #5 AS x FROM silver_users", "duckdb", None),
+        ("da", "SELECT order_date, #4 AS x FROM fct_daily_gmv WHERE order_date = '2026-01-01'", "duckdb", None),
+        ("de", "SELECT user_id, substr(#3, 1, 1) FROM silver_users", "duckdb", None),
+        ("da", "SELECT net_gmv_usd FROM fct_daily_gmv WHERE order_date = '2026-01-01' AND #4 = 'z-not-regex'", "duckdb", None),
+        ("sre", "SELECT COUNT(*) FROM silver_users WHERE #3 = 'z@synthetic.test'", "duckdb", None),
+        ("sre", "SELECT MIN(#3) FROM silver_users", "duckdb", None),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY #2", "duckdb", None),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY (#2)", "duckdb", None),
+        ("de", "SELECT * FROM silver_users ORDER BY #5", "duckdb", None),
+        ("de", "SELECT user_id FROM silver_users QUALIFY row_number() OVER (ORDER BY #2) = 1", "duckdb", None),
+        # Finding 2: EXCLUDE / USING / NATURAL star order expansion regression
+        ("de", "SELECT u.* EXCLUDE (user_id) FROM (SELECT user_id, email FROM silver_users) u ORDER BY 1", "duckdb", None),
+        ("da", "SELECT u.* EXCLUDE (order_date) FROM (SELECT order_date, customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01') u ORDER BY 1", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id, email FROM silver_users) b USING (user_id) ORDER BY 3", "duckdb", None),
+        ("da", "SELECT * FROM (SELECT order_date, country FROM fct_daily_gmv WHERE order_date = '2026-01-01') a JOIN (SELECT order_date, customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01') b USING (order_date) ORDER BY 3", "duckdb", None),
+        ("de", "SELECT *, u.email FROM (SELECT user_id, country FROM silver_users) a NATURAL JOIN (SELECT user_id, country FROM silver_users) b JOIN (SELECT user_id, email FROM silver_users) u ON a.user_id = u.user_id ORDER BY 4", "duckdb", None),
+        # Finding 3: TABLESAMPLE on Subquery and VALUES (Select.args["sample"])
+        ("de", "SELECT * FROM (SELECT user_id, email FROM silver_users) s TABLESAMPLE (BUCKET 1 OUT OF 2 ON email)", "spark", "spark"),
+        ("sre", "SELECT COUNT(*) FROM (SELECT user_id, country FROM silver_users) s TABLESAMPLE (BUCKET 1 OUT OF 2 ON email)", "spark", "spark"),
+        ("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) s TABLESAMPLE ((SELECT length(email) FROM silver_users LIMIT 1) PERCENT)", "spark", "spark"),
+        ("de", "SELECT * FROM (VALUES (1, 'x')) AS t(a, b) TABLESAMPLE (BUCKET 1 OUT OF 2 ON email)", "spark", "spark"),
+        # Finding 4: positional DISTINCT ON (2) / ((2))
+        ("de", "SELECT DISTINCT ON (2) user_id, email FROM silver_users", "duckdb", None),
+        ("de", "SELECT DISTINCT ON ((2)) user_id, email FROM silver_users", "duckdb", None),
+        ("da", "SELECT DISTINCT ON (2) order_date, customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01'", "duckdb", None),
+        ("de", "SELECT DISTINCT ON (2) user_id, email FROM silver_users", "postgres", None),
+        # Finding 5: ORDER BY 2 COLLATE 'C'
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY 2 COLLATE 'C'", "duckdb", None),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY (2) COLLATE 'C'", "duckdb", None),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY 2 COLLATE 'C' DESC NULLS FIRST", "duckdb", None),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY 2 COLLATE \"C\"", "postgres", None),
+    ]:
+        assert decide(role, sql, dialect=dialect, engine=engine) == "block", (role, dialect, sql)
