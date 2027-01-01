@@ -268,9 +268,7 @@ class _PiiScope:
                 and any(n == col_name for src in src_map.values() for n, _ in src.cols)
             ):
                 return False
-        if not self.sources and not self.outer_sources:
-            return col_name in pii_cols
-        return False
+        return col_name in pii_cols
 
     def is_unsafe_whole_row_ref(self, col: exp.Column) -> bool:
         col_name = col.name.lower() if col.name else ""
@@ -313,6 +311,11 @@ class _PiiScopeChecker:
         if any(True for _ in stmt.find_all(exp.Columns)):
             return (
                 f"Role {self.role!r} cannot use dynamic COLUMNS(...) selector when PII "
+                "policies are active."
+            )
+        if any(True for _ in stmt.find_all(exp.Pivot)):
+            return (
+                f"Role {self.role!r} cannot use PIVOT or UNPIVOT when PII "
                 "policies are active."
             )
         _schema, reason = self._check_query(stmt, _PiiScope(), allow_bare=self.allow_bare_pii)
@@ -432,7 +435,28 @@ class _PiiScopeChecker:
                 else _unknown_schema(self.pii_cols)
             )
             schema, reason = self._apply_col_aliases(schema, _extract_alias_col_names(src))
-            return alias_name, db_name, tbl_name, schema, reason
+            if reason:
+                return alias_name, db_name, tbl_name, schema, reason
+            if (sample_node := src.args.get("sample")) is not None:
+                bucket_field = sample_node.args.get("bucket_field")
+                if bucket_field is not None:
+                    b_name = bucket_field.name.lower() if bucket_field.name else ""
+                    if b_name and (b_name in self.pii_cols or schema.is_pii_col(b_name)):
+                        return alias_name, db_name, tbl_name, schema, (
+                            f"Role {self.role!r} cannot sample on PII column {b_name!r}."
+                        )
+                if reason := self._walk_expr(sample_node, prior_scope.child_for_subquery()):
+                    return alias_name, db_name, tbl_name, schema, reason
+            for arg_key, arg_val in src.args.items():
+                if arg_key in {"this", "db", "catalog", "alias", "sample"} or arg_val is None:
+                    continue
+                items = arg_val if isinstance(arg_val, list) else [arg_val]
+                for item in items:
+                    if isinstance(item, exp.Expression) and (
+                        reason := self._walk_expr(item, prior_scope.child_for_subquery())
+                    ):
+                        return alias_name, db_name, tbl_name, schema, reason
+            return alias_name, db_name, tbl_name, schema, None
         if isinstance(src, exp.Subquery):
             schema, reason = self._check_query(
                 src, prior_scope.child_for_subquery(), allow_bare=self.allow_bare_pii
@@ -530,25 +554,42 @@ class _PiiScopeChecker:
         )
 
     def _check_order_clause(
-        self, sel: exp.Select, scope: _PiiScope, order_node: exp.Order
+        self,
+        sel: exp.Select,
+        scope: _PiiScope,
+        order_node: exp.Order,
+        out_schema: _RelationSchema,
     ) -> str | None:
-        has_unknown_star = any(
-            (
-                isinstance(proj, exp.Star)
-                and (not scope.sources or any(s.has_pii_or_unknown for s in scope.sources.values()))
-            )
-            or (
-                isinstance(proj, exp.Column)
-                and isinstance(proj.this, exp.Star)
-                and (
-                    (src := scope.lookup_source(proj.table.lower())) is None
-                    or src.has_pii_or_unknown
-                )
-            )
-            for proj in sel.expressions
-        )
+        has_unknown_star = False
+        expanded_pii: list[bool] = []
+        for proj in sel.expressions:
+            if isinstance(proj, exp.Star):
+                if not scope.sources or any(not s.known for s in scope.sources.values()):
+                    has_unknown_star = True
+                else:
+                    for src in scope.sources.values():
+                        expanded_pii.extend(is_pii for _, is_pii in src.cols)
+            elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+                tbl = proj.table.lower() if proj.table else ""
+                src = scope.lookup_source(tbl) if tbl else None
+                if src is None or not src.known:
+                    has_unknown_star = True
+                else:
+                    expanded_pii.extend(is_pii for _, is_pii in src.cols)
+            else:
+                expanded_pii.append(self._expr_has_raw_pii(proj, scope))
+
         for ordered_item in order_node.expressions:
             target = ordered_item.this
+            while isinstance(target, exp.Paren):
+                target = target.this
+            if isinstance(target, exp.Var) and target.name.upper() == "ALL":
+                if not (out_schema.has_pii_or_unknown or has_unknown_star):
+                    continue
+                return (
+                    f"Role {self.role!r} cannot use ORDER BY ALL on a projection "
+                    "with unknown or PII schema."
+                )
             if isinstance(target, exp.Literal) and not target.is_string:
                 try:
                     pos = int(target.this) - 1
@@ -559,9 +600,7 @@ class _PiiScopeChecker:
                         f"Role {self.role!r} cannot ORDER BY column position {pos + 1} "
                         "over SELECT * with unknown or PII schema."
                     )
-                if 0 <= pos < len(sel.expressions) and self._expr_has_raw_pii(
-                    sel.expressions[pos], scope
-                ):
+                if 0 <= pos < len(expanded_pii) and expanded_pii[pos]:
                     return (
                         f"Role {self.role!r} cannot ORDER BY PII column position {pos + 1}."
                     )
@@ -620,22 +659,24 @@ class _PiiScopeChecker:
         for on_expr in join_conditions:
             if reason := self._walk_expr(on_expr, scope):
                 return _unknown_schema(self.pii_cols), reason
-        for key in ("where", "group", "having", "qualify", "windows", "limit", "offset", "order"):
-            clause = sel.args.get(key)
-            if clause is None:
+        out_schema = self._summarize_select_projections(sel, scope)
+        for key, clause in sel.args.items():
+            if key in {"with_", "from_", "joins", "expressions"} or clause is None:
                 continue
             if key == "order" and isinstance(clause, exp.Order) and (
-                reason := self._check_order_clause(sel, scope, clause)
+                reason := self._check_order_clause(sel, scope, clause, out_schema)
             ):
                 return _unknown_schema(self.pii_cols), reason
-            if isinstance(clause, list):
-                for item in clause:
-                    if reason := self._walk_expr(item, scope, allow_bare=allow_bare and key == "group"):
-                        return _unknown_schema(self.pii_cols), reason
-            elif reason := self._walk_expr(clause, scope, allow_bare=allow_bare and key == "group"):
-                return _unknown_schema(self.pii_cols), reason
+            items = clause if isinstance(clause, list) else [clause]
+            for item in items:
+                if isinstance(item, exp.Expression) and (
+                    reason := self._walk_expr(
+                        item, scope, allow_bare=allow_bare and key == "group"
+                    )
+                ):
+                    return _unknown_schema(self.pii_cols), reason
 
-        return self._summarize_select_projections(sel, scope), None
+        return out_schema, None
 
     def _walk_expr(
         self, node: exp.Expression, scope: _PiiScope, *, allow_bare: bool = False
@@ -1186,7 +1227,7 @@ class PolicyRbacHook(PreToolUseHook):
                 return f"Role {role!r} cannot EXPLAIN non-query statement."
             return None
 
-        tainted_cols = _collect_tainted_pii_aliases(stmt, pii_cols)
+        tainted_cols = set(pii_cols)
 
         if isinstance(stmt, exp.SetOperation):
             if reason := self._check_aggregate_only_stmt(

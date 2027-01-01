@@ -902,3 +902,64 @@ def test_pii_side_channel_sql_probes_blocked_while_preserving_pseudonyms_and_non
                 assert secret not in out, f"Plaintext PII leaked for ({role}) {sql}: {out}"
     finally:
         con.close()
+
+
+def test_pii_pivot_distinct_on_order_by_and_dialect_clauses_blocked() -> None:
+    """Block PIVOT/UNPIVOT, DISTINCT ON, ORDER BY (n)/ALL/expanded-star, and dialect PII clauses."""
+    policies = load_policies()
+    rbacs = {d: PolicyRbacHook(policies=policies, dialect=d) for d in ("duckdb", "spark", "postgres", "clickhouse")}
+    guards = {d: SqlGuardHook(policies=policies, dialect=d) for d in ("duckdb", "spark", "postgres", "clickhouse")}
+
+    def decide(role: PrincipalRole, sql: str, *, dialect: str = "duckdb", engine: str | None = None) -> str:
+        state = _make_state(role, run_id=f"pii-clauses-{role}-{dialect}")
+        args = {"sql": sql} if engine is None else {"sql": sql, "engine": engine}
+        call = ToolCall(id="q", name="run_sql_readonly", arguments=args)
+        d1 = rbacs[dialect].on_pre_tool_use(state, call)
+        if d1.action == "block":
+            return "block"
+        d2 = guards[dialect].on_pre_tool_use(state, call)
+        return "block" if d2.action == "block" else "allow"
+
+    for role, sql, dialect, engine in [
+        ("de", "SELECT * FROM (PIVOT silver_users ON national_id USING COUNT(*))", "duckdb", None),
+        ("da", "SELECT * FROM (PIVOT (SELECT * FROM fct_daily_gmv WHERE order_date = '2026-01-01') ON customer_email USING COUNT(*))", "duckdb", None),
+        ("de", "SELECT * FROM silver_users UNPIVOT (val FOR col IN (email, phone, national_id))", "duckdb", None),
+        ("sre", "SELECT val, COUNT(*) FROM silver_users UNPIVOT (val FOR col IN (national_id)) GROUP BY val", "duckdb", None),
+        ("de", "SELECT * FROM silver_users PIVOT (COUNT(*) FOR email IN ('a'))", "spark", "spark"),
+        ("de", "SELECT * FROM silver_users UNPIVOT (val FOR col IN (email))", "spark", "spark"),
+        ("de", "SELECT * FROM (SELECT 1) AS x JOIN (VALUES (email)) AS y(a) ON true", "duckdb", None),
+        ("de", "SELECT DISTINCT ON (national_id = 'ZZ-CUSTOM-77') user_id, country FROM silver_users", "duckdb", None),
+        ("da", "SELECT DISTINCT ON (customer_email = 'not-regex-email') net_gmv_usd FROM fct_daily_gmv WHERE order_date = '2026-01-01'", "duckdb", None),
+        ("sre", "SELECT COUNT(*) FROM (SELECT DISTINCT ON (national_id = 'ZZ-CUSTOM-77') user_id FROM silver_users)", "duckdb", None),
+        ("de", "SELECT DISTINCT ON ((SELECT to_json(u))) user_id FROM silver_users u", "duckdb", None),
+        ("de", "SELECT DISTINCT ON (email = 'user.0001@synthetic.test') user_id FROM silver_users", "postgres", None),
+        ("de", "SELECT DISTINCT ON (email = 'user.0001@synthetic.test') user_id FROM silver_users", "clickhouse", None),
+        ("de", "SELECT DISTINCT ON (email) user_id FROM silver_users", "spark", "spark"),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY (2)", "duckdb", None),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY ((2))", "duckdb", None),
+        ("de", "SELECT * FROM silver_users ORDER BY (5)", "duckdb", None),
+        ("da", "SELECT order_date, customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01' ORDER BY (2)", "duckdb", None),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY (2)", "spark", "spark"),
+        ("de", "SELECT user_id, email FROM silver_users ORDER BY (2)", "postgres", None),
+        ("de", "SELECT * FROM silver_users ORDER BY ALL", "duckdb", None),
+        ("da", "SELECT * FROM fct_daily_gmv WHERE order_date = '2026-01-01' ORDER BY ALL", "duckdb", None),
+        ("de", "SELECT a.*, u.email FROM (SELECT user_id, country FROM silver_users) a JOIN silver_users u ON a.user_id = u.user_id ORDER BY 3", "duckdb", None),
+        ("da", "SELECT a.*, u.customer_email FROM (SELECT order_date, net_gmv_usd FROM fct_daily_gmv WHERE order_date = '2026-01-01') a JOIN fct_daily_gmv u ON a.order_date = u.order_date AND u.order_date = '2026-01-01' ORDER BY 3", "duckdb", None),
+        ("de", "SELECT user_id FROM silver_users PREWHERE email = 'user.0001@synthetic.test'", "clickhouse", None),
+        ("sre", "SELECT COUNT(*) FROM silver_users PREWHERE email = 'user.0001@synthetic.test'", "clickhouse", None),
+        ("de", "SELECT * FROM silver_users CLUSTER BY email", "spark", "spark"),
+        ("de", "SELECT * FROM silver_users DISTRIBUTE BY email", "spark", "spark"),
+        ("de", "SELECT * FROM silver_users SORT BY email", "spark", "spark"),
+        ("de", "SELECT * FROM silver_users LATERAL VIEW explode(array(email)) t AS x", "spark", "spark"),
+        ("de", "SELECT * FROM silver_users LATERAL VIEW OUTER explode(array(email)) t AS x", "spark", "spark"),
+        ("de", "SELECT * FROM silver_users TABLESAMPLE (BUCKET 1 OUT OF 2 ON email)", "spark", "spark"),
+    ]:
+        assert decide(role, sql, dialect=dialect, engine=engine) == "block", (role, dialect, sql)
+
+    for role, sql in [
+        ("sre", "WITH a AS (SELECT COUNT(email) AS val FROM silver_users), b AS (SELECT country AS val FROM silver_users) SELECT val, COUNT(*) FROM b GROUP BY val"),
+        ("sre", "WITH a AS (SELECT COUNT(email) AS val FROM silver_users), b AS (SELECT country AS val FROM silver_users) SELECT substr(val, 1, 1), COUNT(*) FROM b GROUP BY 1"),
+        ("de", "SELECT user_id, country FROM silver_users ORDER BY ALL"),
+        ("de", "SELECT a.*, u.country FROM (SELECT user_id FROM silver_users) a JOIN silver_users u ON a.user_id = u.user_id ORDER BY 2"),
+    ]:
+        assert decide(role, sql) == "allow", (role, sql)
