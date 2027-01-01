@@ -1046,9 +1046,27 @@ def test_pii_positional_col_modified_star_sample_distinct_ordinal_and_collate_bl
         ("de", "SELECT * FROM ((SELECT user_id, email FROM silver_users) ORDER BY 2) t", "duckdb", None),
         ("de", "SELECT *, 1 AS email FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id FROM silver_users) b USING (user_id) ORDER BY 3", "duckdb", None),
         ("de", "WITH j AS (SELECT *, 1 AS email FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id FROM silver_users) b USING (user_id)) SELECT * FROM j ORDER BY 3", "duckdb", None),
+        # Round-6: unnamed subqueries in SELECT * and SEMI/ANTI join column shifts
+        ("de", "WITH j(u, c, e) AS (SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT national_id FROM silver_users)) SELECT e FROM j LIMIT 3", "duckdb", None),
+        ("de", "WITH j(u, c, e) AS (SELECT * FROM (SELECT user_id, country FROM silver_users) a, (SELECT national_id FROM silver_users)) SELECT e FROM j LIMIT 3", "duckdb", None),
+        ("da", "WITH j(d, g, e) AS (SELECT * FROM (SELECT order_date, net_gmv_usd FROM fct_daily_gmv WHERE order_date = '2026-01-01') a CROSS JOIN (SELECT customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01')) SELECT e FROM j LIMIT 3", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT national_id FROM silver_users) INTERSECT SELECT 'U0003', 'DE', 'ZZ-CUSTOM-77'", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id, email FROM silver_users) ON true ORDER BY 4 ASC", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT user_id, email FROM silver_users) CROSS JOIN (SELECT country FROM silver_users) b ORDER BY 2 ASC", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT national_id FROM silver_users) ORDER BY ALL", "duckdb", None),
+        ("de", "SELECT DISTINCT ON (3) * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT national_id FROM silver_users)", "duckdb", None),
+        ("de", "WITH j(u, c, e) AS (SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT national_id FROM silver_users)) SELECT e FROM j", "postgres", None),
+        ("de", "WITH j(u, c, e) AS (SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT national_id FROM silver_users)) SELECT e FROM j", "spark", "spark"),
+        ("de", "WITH j(u, c, e) AS (SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT national_id FROM silver_users)) SELECT e FROM j", "clickhouse", None),
+        ("de", "SELECT *, 1 AS email FROM (SELECT user_id, country FROM silver_users) a SEMI JOIN (SELECT user_id FROM silver_users) b ON a.user_id = b.user_id ORDER BY 3", "duckdb", None),
+        ("de", "SELECT *, 1 AS email FROM (SELECT user_id, country FROM silver_users) a ANTI JOIN (SELECT user_id FROM silver_users WHERE false) b ON a.user_id = b.user_id ORDER BY 3", "duckdb", None),
+        ("de", "WITH j AS (SELECT *, 1 AS email FROM (SELECT user_id, country FROM silver_users) a SEMI JOIN (SELECT user_id FROM silver_users) b ON a.user_id = b.user_id) SELECT * FROM j ORDER BY 3", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a RIGHT SEMI JOIN (SELECT user_id, email FROM silver_users) b ON a.user_id = b.user_id ORDER BY 2", "spark", "spark"),
+        ("de", "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(id, email) ORDER BY 2", "duckdb", None),
     ]:
         assert decide(role, sql, dialect=dialect, engine=engine) == "block", (role, dialect, sql)
 
     assert decide("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id FROM silver_users) b USING (user_id) ORDER BY 1") == "block"
     assert decide("de", "SELECT COUNT(*) + 1 AS n, email FROM silver_users GROUP BY email ORDER BY 1") == "allow"
     assert decide("de", "SELECT COUNT(*) + 1 AS n, email FROM silver_users GROUP BY email ORDER BY 2") == "block"
+    assert decide("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT country AS c2 FROM silver_users) ORDER BY 3") == "allow"

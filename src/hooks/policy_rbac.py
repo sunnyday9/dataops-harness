@@ -242,8 +242,11 @@ class _PiiScope:
     def register_source(
         self, name: str, schema: _RelationSchema, *, db: str = "", table_name: str = ""
     ) -> None:
-        if name:
+        if name and name not in self.sources:
             self.sources[name] = schema
+        else:
+            self.sources[f"\0anon_{len(self.sources)}"] = schema
+        if name:
             self.row_refs[name] = schema
         if db and table_name:
             self.qualified_row_refs[(db, table_name)] = schema
@@ -508,6 +511,8 @@ class _PiiScopeChecker:
             schema, reason = self._check_query(
                 src, prior_scope.child_for_subquery(), allow_bare=self.allow_bare_pii
             )
+            if not reason and isinstance(src, exp.Values):
+                schema, reason = self._apply_col_aliases(schema, _extract_alias_col_names(src))
             alias_node = src.args.get("alias")
             alias_name = (
                 alias_node.name.lower()
@@ -547,7 +552,7 @@ class _PiiScopeChecker:
             )
         for key, clause in node.args.items():
             if (
-                key in {"with_", "this", "expression", "distinct", "by_name", "side", "kind", "on", "joins"}
+                key in {"with_", "this", "expression", "distinct", "by_name", "side", "kind", "joins"}
                 or clause is None
             ):
                 continue
@@ -594,7 +599,9 @@ class _PiiScopeChecker:
         self, sel: exp.Select, scope: _PiiScope
     ) -> _RelationSchema:
         has_risky_coalesced_join = any(
-            join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL"
+            join.args.get("using")
+            or str(join.args.get("method") or "").upper() == "NATURAL"
+            or str(join.args.get("kind") or "").upper() in {"SEMI", "ANTI"}
             for join in (sel.args.get("joins") or [])
         )
         cols: list[tuple[str, bool]] = []
@@ -724,6 +731,8 @@ class _PiiScopeChecker:
                     )
             if (on_expr := join.args.get("on")) is not None:
                 join_conditions.append(on_expr)
+            if (match_cond := join.args.get("match_condition")) is not None:
+                join_conditions.append(match_cond)
 
         for proj in sel.expressions:
             if reason := self._walk_expr(proj, scope, allow_bare=allow_bare):
