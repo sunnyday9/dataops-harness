@@ -332,7 +332,9 @@ class _PiiScopeChecker:
                 f"Role {self.role!r} cannot use positional column references (#N) when PII "
                 "policies are active."
             )
-        _schema, reason = self._check_query(stmt, _PiiScope(), allow_bare=self.allow_bare_pii)
+        _schema, reason = self._check_query(
+            stmt, _PiiScope(), allow_bare=self.allow_bare_pii, allow_star_pii=True
+        )
         return reason
 
     def _apply_col_aliases(
@@ -360,15 +362,24 @@ class _PiiScopeChecker:
         return _RelationSchema(known=True, cols=tuple(renamed), pii_names=pii_names), None
 
     def _check_query(
-        self, node: exp.Expression, outer_scope: _PiiScope, *, allow_bare: bool
+        self,
+        node: exp.Expression,
+        outer_scope: _PiiScope,
+        *,
+        allow_bare: bool,
+        allow_star_pii: bool = True,
     ) -> tuple[_RelationSchema, str | None]:
         if isinstance(node, exp.Subquery):
             scope = outer_scope.copy()
             if (with_node := node.args.get("with_")) and (
-                reason := self._register_ctes(with_node, scope)
+                reason := self._register_ctes(
+                    with_node, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
+                )
             ):
                 return _unknown_schema(self.pii_cols), reason
-            schema, reason = self._check_query(node.this, scope, allow_bare=allow_bare)
+            schema, reason = self._check_query(
+                node.this, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
+            )
             if reason:
                 return schema, reason
             if node.args.get("joins"):
@@ -404,14 +415,21 @@ class _PiiScopeChecker:
                     return _unknown_schema(self.pii_cols), reason
             return _RelationSchema(known=True, cols=cols, pii_names=frozenset()), None
         if isinstance(node, exp.SetOperation):
-            return self._check_set_operation(node, outer_scope, allow_bare=allow_bare)
+            return self._check_set_operation(node, outer_scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii)
         if isinstance(node, exp.Select):
-            return self._check_select(node, outer_scope, allow_bare=allow_bare)
+            return self._check_select(node, outer_scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii)
         if reason := self._walk_expr(node, outer_scope):
             return _unknown_schema(self.pii_cols), reason
         return _unknown_schema(self.pii_cols), None
 
-    def _register_ctes(self, with_node: exp.With, scope: _PiiScope) -> str | None:
+    def _register_ctes(
+        self,
+        with_node: exp.With,
+        scope: _PiiScope,
+        *,
+        allow_bare: bool,
+        allow_star_pii: bool,
+    ) -> str | None:
         is_recursive = bool(with_node.args.get("recursive"))
         for cte in with_node.expressions:
             cte_name = cte.alias.lower() if cte.alias else ""
@@ -419,7 +437,7 @@ class _PiiScopeChecker:
             cte_body = cte.this
             if is_recursive and isinstance(cte_body, exp.SetOperation):
                 anchor_schema, reason = self._check_query(
-                    cte_body.this, scope, allow_bare=self.allow_bare_pii
+                    cte_body.this, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
                 )
                 if reason:
                     return reason
@@ -430,7 +448,7 @@ class _PiiScopeChecker:
                 if cte_name:
                     rec_scope.ctes[cte_name] = anchor_schema
                 rec_schema, reason = self._check_query(
-                    cte_body.expression, rec_scope, allow_bare=self.allow_bare_pii
+                    cte_body.expression, rec_scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
                 )
                 if reason:
                     return reason
@@ -442,7 +460,7 @@ class _PiiScopeChecker:
                 schema = anchor_schema
             else:
                 schema, reason = self._check_query(
-                    cte_body, scope, allow_bare=self.allow_bare_pii
+                    cte_body, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
                 )
                 if reason:
                     return reason
@@ -491,7 +509,12 @@ class _PiiScopeChecker:
         return None
 
     def _check_source(
-        self, src: exp.Expression, prior_scope: _PiiScope, *, allow_bare: bool
+        self,
+        src: exp.Expression,
+        prior_scope: _PiiScope,
+        *,
+        allow_bare: bool,
+        allow_star_pii: bool,
     ) -> tuple[str, str, str, _RelationSchema, str | None]:
         if isinstance(src, exp.Table):
             tbl_name = src.name.lower() if src.name else ""
@@ -515,7 +538,10 @@ class _PiiScopeChecker:
             return alias_name, db_name, tbl_name, schema, None
         if isinstance(src, (exp.Subquery, exp.Values)):
             schema, reason = self._check_query(
-                src, prior_scope.child_for_subquery(), allow_bare=allow_bare
+                src,
+                prior_scope.child_for_subquery(),
+                allow_bare=allow_bare,
+                allow_star_pii=allow_star_pii,
             )
             if not reason and isinstance(src, exp.Values):
                 schema, reason = self._apply_col_aliases(schema, _extract_alias_col_names(src))
@@ -533,17 +559,28 @@ class _PiiScopeChecker:
         return "", "", "", _unknown_schema(self.pii_cols), None
 
     def _check_set_operation(
-        self, node: exp.SetOperation, outer_scope: _PiiScope, *, allow_bare: bool
+        self,
+        node: exp.SetOperation,
+        outer_scope: _PiiScope,
+        *,
+        allow_bare: bool,
+        allow_star_pii: bool,
     ) -> tuple[_RelationSchema, str | None]:
         scope = outer_scope.copy()
         if (with_node := node.args.get("with_")) and (
-            reason := self._register_ctes(with_node, scope)
+            reason := self._register_ctes(
+                with_node, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
+            )
         ):
             return _unknown_schema(self.pii_cols), reason
-        left_schema, reason = self._check_query(node.this, scope, allow_bare=allow_bare)
+        left_schema, reason = self._check_query(
+            node.this, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
+        )
         if reason:
             return left_schema, reason
-        right_schema, reason = self._check_query(node.expression, scope, allow_bare=allow_bare)
+        right_schema, reason = self._check_query(
+            node.expression, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
+        )
         if reason:
             return right_schema, reason
         if left_schema.has_pii_or_unknown or right_schema.has_pii_or_unknown:
@@ -692,18 +729,25 @@ class _PiiScopeChecker:
         return None
 
     def _check_select(
-        self, sel: exp.Select, outer_scope: _PiiScope, *, allow_bare: bool
+        self,
+        sel: exp.Select,
+        outer_scope: _PiiScope,
+        *,
+        allow_bare: bool,
+        allow_star_pii: bool,
     ) -> tuple[_RelationSchema, str | None]:
         scope = outer_scope.copy()
         if (with_node := sel.args.get("with_")) and (
-            reason := self._register_ctes(with_node, scope)
+            reason := self._register_ctes(
+                with_node, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
+            )
         ):
             return _unknown_schema(self.pii_cols), reason
 
         # Process FROM and JOIN sources left-to-right so LATERAL sees preceding siblings.
         if (from_node := sel.args.get("from_")) is not None:
             alias_name, db_name, tbl_name, src_schema, reason = self._check_source(
-                from_node.this, scope, allow_bare=allow_bare
+                from_node.this, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
             )
             if reason:
                 return _unknown_schema(self.pii_cols), reason
@@ -712,7 +756,7 @@ class _PiiScopeChecker:
         join_conditions: list[exp.Expression] = []
         for join in sel.args.get("joins") or []:
             alias_name, db_name, tbl_name, src_schema, reason = self._check_source(
-                join.this, scope, allow_bare=allow_bare
+                join.this, scope, allow_bare=allow_bare, allow_star_pii=allow_star_pii
             )
             if reason:
                 return _unknown_schema(self.pii_cols), reason
@@ -752,6 +796,11 @@ class _PiiScopeChecker:
             if reason := self._walk_expr(on_expr, scope):
                 return _unknown_schema(self.pii_cols), reason
         out_schema = self._summarize_select_projections(sel, scope)
+        if not allow_star_pii and out_schema.has_pii_or_unknown:
+            return _unknown_schema(self.pii_cols), (
+                f"Role {self.role!r} cannot project PII or unknown columns from "
+                "a scalar or predicate subquery."
+            )
         for key, clause in sel.args.items():
             if key in {"with_", "from_", "joins", "expressions"} or clause is None:
                 continue
@@ -795,8 +844,16 @@ class _PiiScopeChecker:
         if isinstance(node, exp.TableSample):
             return self._check_table_sample(node, scope)
         if isinstance(node, (exp.Select, exp.SetOperation, exp.Subquery, exp.Values)):
-            # Scalar/predicate subqueries cannot project raw PII (prevents (SELECT email) = '...').
-            _schema, reason = self._check_query(node, scope.child_for_subquery(), allow_bare=False)
+            cur = node.parent
+            while isinstance(cur, (exp.Paren, exp.Subquery)):
+                cur = cur.parent
+            in_exists = isinstance(cur, exp.Exists)
+            _schema, reason = self._check_query(
+                node,
+                scope.child_for_subquery(),
+                allow_bare=False,
+                allow_star_pii=in_exists,
+            )
             return reason
         if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star):
             return self._check_column(node, scope, allow_bare=allow_bare)

@@ -1074,6 +1074,18 @@ def test_pii_positional_col_modified_star_sample_distinct_ordinal_and_collate_bl
         ("de", "SELECT a.email FROM (SELECT country FROM silver_users) a CROSS JOIN (SELECT email FROM silver_users) a", "duckdb", None),
         ("de", "SELECT COUNT(*) FROM silver_users WHERE (SELECT * FROM (SELECT email) z) = 'user.0001@synthetic.test'", "duckdb", None),
         ("da", "SELECT COUNT(*) FROM fct_daily_gmv WHERE order_date = '2026-01-01' AND (SELECT * FROM (SELECT customer_email) z) = 'not-regex-email'", "duckdb", None),
+        # Round-8: local/outer CTE + SELECT * / SELECT z.* inside scalar and predicate subqueries
+        ("de", "SELECT user_id, substr((WITH z AS (SELECT email) SELECT * FROM z), 1, 5) AS prefix FROM silver_users LIMIT 3", "duckdb", None),
+        ("da", "SELECT substr((WITH z AS (SELECT customer_email) SELECT * FROM z), 1, 5) AS prefix FROM fct_daily_gmv WHERE order_date = '2026-01-01' LIMIT 2", "duckdb", None),
+        ("de", "WITH z AS (SELECT email FROM silver_users LIMIT 1) SELECT substr((SELECT * FROM z), 1, 5) AS prefix FROM silver_users LIMIT 1", "duckdb", None),
+        ("da", "WITH z AS (SELECT customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01' LIMIT 1) SELECT substr((SELECT * FROM z), 1, 5) AS prefix FROM fct_daily_gmv WHERE order_date = '2026-01-01' LIMIT 1", "duckdb", None),
+        ("de", "WITH z AS (SELECT national_id FROM silver_users WHERE user_id = 'U0003') SELECT (SELECT * FROM z) AS x FROM silver_users LIMIT 1", "duckdb", None),
+        ("de", "SELECT COUNT(*) FROM silver_users WHERE (WITH z AS (SELECT email) SELECT z.* FROM z) = 'user.0001@synthetic.test'", "duckdb", None),
+        ("de", "SELECT COUNT(*) FROM silver_users WHERE (WITH z AS (SELECT national_id) SELECT * FROM z) LIKE 'ZZ-%'", "duckdb", None),
+        ("de", "SELECT COUNT(*) FROM silver_users WHERE 'user.0001@synthetic.test' IN (WITH z AS (SELECT email) SELECT * FROM z)", "duckdb", None),
+        ("de", "SELECT COUNT(*) FROM silver_users WHERE (WITH z AS (SELECT email) SELECT * FROM z) = 'user.0001@synthetic.test'", "postgres", None),
+        ("de", "WITH z AS (SELECT email FROM silver_users LIMIT 1) SELECT substr((SELECT * FROM z), 1, 5) AS p FROM silver_users", "spark", "spark"),
+        ("de", "SELECT COUNT(*) FROM silver_users WHERE (WITH z AS (SELECT email) SELECT * FROM z) = 'user.0001@synthetic.test'", "clickhouse", None),
     ]:
         assert decide(role, sql, dialect=dialect, engine=engine) == "block", (role, dialect, sql)
 
@@ -1081,3 +1093,5 @@ def test_pii_positional_col_modified_star_sample_distinct_ordinal_and_collate_bl
     assert decide("de", "SELECT COUNT(*) + 1 AS n, email FROM silver_users GROUP BY email ORDER BY 1") == "allow"
     assert decide("de", "SELECT COUNT(*) + 1 AS n, email FROM silver_users GROUP BY email ORDER BY 2") == "block"
     assert decide("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT country AS c2 FROM silver_users) ORDER BY 3") == "allow"
+    assert decide("de", "SELECT COUNT(*) FROM silver_users WHERE EXISTS (SELECT * FROM silver_users u WHERE u.country = 'US')") == "allow"
+    assert decide("de", "SELECT COUNT(*) FROM silver_users WHERE EXISTS (SELECT * FROM silver_users u WHERE u.email LIKE 'a%')") == "block"
