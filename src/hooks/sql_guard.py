@@ -225,6 +225,8 @@ def is_blocked_escape_func(name: str) -> bool:
 _LAKEHOUSE_RELATIVE_PREFIX = "workspace/lakehouse/"
 _GLOB_META_RE = re.compile(r"[*?\[\]{}]")
 _TRAVERSAL_SEGMENT_RE = re.compile(r"(?:^|[/,{])\.{2}(?:$|[/,}])")
+_BRACE_INNER_RE = re.compile(r"\{([^{}]*)\}")
+_MAX_BRACE_TRAVERSAL_STATES = 64
 _MAX_GLOB_SCAN_ENTRIES = 10_000
 
 
@@ -393,9 +395,37 @@ def _extract_string_literals(expr: exp.Expression) -> list[str]:
     return values
 
 
+def _has_brace_traversal(cleaned: str) -> bool:
+    if _TRAVERSAL_SEGMENT_RE.search(cleaned):
+        return True
+    if "{" not in cleaned and "}" not in cleaned:
+        return False
+    collapsed = re.sub(r"[^./~:{},]+", "_", cleaned)
+    states: set[str] = {collapsed}
+    while any("{" in state or "}" in state for state in states):
+        next_states: set[str] = set()
+        for state in states:
+            match = _BRACE_INNER_RE.search(state)
+            if match is None:
+                # Unbalanced brace; fail closed.
+                return True
+            alts = dict.fromkeys(match.group(1).split(","))
+            for alt in alts:
+                expanded = re.sub(r"_+", "_", state[: match.start()] + alt + state[match.end() :])
+                next_states.add(expanded)
+                if len(next_states) > _MAX_BRACE_TRAVERSAL_STATES:
+                    return True
+        states = next_states
+    for state in states:
+        if ".." in state.split("/") or "://" in state.lower() or state.startswith("~"):
+            return True
+    return False
+
+
 def _glob_segment_matches(entry_name: str, seg: str) -> bool:
-    # Fall back to checking every entry for syntax fnmatch does not mirror (e.g. [^a], unclosed [).
-    if "[^" in seg or ("[" in seg and "]" not in seg):
+    # Fall back to checking every entry for bracket classes where fnmatch diverges from SQL engines
+    # (e.g. [Z-a]/[A-z] lowercasing drops ASCII 91..96, [^a], [!]a], [[:alpha:]], unclosed [).
+    if "[" in seg:
         return True
     return fnmatch.fnmatchcase(entry_name.lower(), seg.lower())
 
@@ -417,7 +447,7 @@ def _glob_targets_stay_inside_lakehouse(
     if not recurse and not segments:
         return True
 
-    visited_dirs: set[tuple[int, int]] = {(root_stat.st_dev, root_stat.st_ino)}
+    visited_dirs: set[tuple[int, int, int]] = {(root_stat.st_dev, root_stat.st_ino, 0)}
     stack: list[tuple[Path, int]] = [(scan_dir, 0)]
     entries_seen = 0
 
@@ -444,10 +474,11 @@ def _glob_targets_stay_inside_lakehouse(
                         target_dir = Path(entry.path)
                     if target_dir is not None:
                         st = target_dir.stat()
-                        key = (st.st_dev, st.st_ino)
+                        next_idx = 0 if recurse else seg_idx + 1
+                        key = (st.st_dev, st.st_ino, next_idx)
                         if key not in visited_dirs:
                             visited_dirs.add(key)
-                            stack.append((target_dir, 0 if recurse else seg_idx + 1))
+                            stack.append((target_dir, next_idx))
         except (OSError, RuntimeError):
             return False
     return True
@@ -478,7 +509,7 @@ def _is_path_inside_lakehouse(
     if "://" in lowered or cleaned.startswith("~"):
         return False
 
-    if _TRAVERSAL_SEGMENT_RE.search(cleaned):
+    if _has_brace_traversal(cleaned):
         return False
 
     glob_split = _split_glob_prefix(cleaned)
