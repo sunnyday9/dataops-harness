@@ -1304,3 +1304,56 @@ def test_sql_guard_glob_visited_seg_idx_bracket_ranges_and_brace_dotdot(tmp_path
             state, ToolCall(id=cid, name="run_sql_readonly", arguments={"sql": sql, "engine": engine})
         )
         assert dec.action != "block", f"Expected allow/modify for {cid}: {sql} (got {dec.action}: {dec.reason})"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Symlink fixture")
+def test_sql_guard_glob_unicode_dotted_i_and_brace_step_cap(tmp_path: Path) -> None:
+    """Match original case before lowercasing (U+0130) and bound brace-expansion iterations."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.json").write_text('{"secret": 42}\n', encoding="utf-8")
+
+    ws = tmp_path / "workspace"
+    idots = ws / "lakehouse" / "idots"
+    idots.mkdir(parents=True)
+    (idots / "\u0130.json").symlink_to(outside / "secret.json")
+    (idots / "x\u0130y.json").symlink_to(outside / "secret.json")
+
+    idots_dir = ws / "lakehouse" / "idots_dir"
+    idots_dir.mkdir(parents=True)
+    (idots_dir / "\u0130").symlink_to(outside)
+
+    base_policies = load_policies()
+    policies_with_read_json = base_policies.model_copy(
+        update={
+            "sql_guard": base_policies.sql_guard.model_copy(
+                update={
+                    "blocked_functions": [
+                        fn for fn in base_policies.sql_guard.blocked_functions if fn != "read_json"
+                    ]
+                }
+            )
+        }
+    )
+    guard = SqlGuardHook(policies=policies_with_read_json, workspace_dir=ws)
+    state = RunState(
+        run_id="run-glob-r3",
+        incident=IncidentInput(
+            incident_id="INC-GLOB3", title="Glob r3", summary="Glob round-3 regressions"
+        ),
+        user_context=UserContext(role="de", resolution_mode="diagnosis_only"),
+    )
+
+    for cid, engine, sql in [
+        ("idots-qmark-duck", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/idots/?.json') LIMIT 5"),
+        ("idots-xqy-duck", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/idots/x?y.json') LIMIT 5"),
+        ("idots-dir-duck", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/idots_dir/?/*.json') LIMIT 5"),
+        ("idots-qmark-spark", "spark", f"SELECT * FROM json.`{ws}/lakehouse/idots/?.json`"),
+        ("idots-dir-spark", "spark", f"SELECT * FROM json.`{ws}/lakehouse/idots_dir/?/*.json`"),
+        ("idots-rel-duck", "duckdb", "SELECT * FROM read_json('lakehouse/idots/?.json') LIMIT 5"),
+        ("brace-many-groups-cap", "spark", f"SELECT * FROM json.`{ws}/lakehouse/" + "{a}" * 5000 + "`"),
+    ]:
+        dec = guard.on_pre_tool_use(
+            state, ToolCall(id=cid, name="run_sql_readonly", arguments={"sql": sql, "engine": engine})
+        )
+        assert dec.action == "block", f"Expected block for {cid}: {sql[:80]} (got {dec.action}: {dec.reason})"
