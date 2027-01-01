@@ -7,7 +7,7 @@ from typing import Any
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError, TokenError
+from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.optimizer.scope import Scope, build_scope
 
 from src.core.context import RunState, ToolCall
@@ -327,19 +327,23 @@ def extract_referenced_tables(
         return []
 
     seen: list[tuple[str, str, str]] = []
-    root = build_scope(stmt)
-    if root is not None:
-        for scope in root.traverse():
-            for _node, source in scope.selected_sources.values():
-                if isinstance(source, exp.Table) and source.name:
-                    key = (
-                        (source.catalog or "").lower(),
-                        (source.db or "").lower(),
-                        source.name.lower(),
-                    )
-                    if key not in seen:
-                        seen.append(key)
-        return seen
+    try:
+        root = build_scope(stmt)
+        if root is not None:
+            for scope in root.traverse():
+                for _node, source in scope.selected_sources.values():
+                    if isinstance(source, exp.Table) and source.name:
+                        key = (
+                            (source.catalog or "").lower(),
+                            (source.db or "").lower(),
+                            source.name.lower(),
+                        )
+                        if key not in seen:
+                            seen.append(key)
+            return seen
+    except OptimizeError:
+        # Unnamed or duplicate aliases make selected_sources raise; walk tables directly.
+        seen = []
 
     for table in stmt.find_all(exp.Table):
         if table.name:
@@ -936,9 +940,18 @@ class SqlGuardHook(PreToolUseHook):
             short = tbl_key.rsplit(".", 1)[-1]
             short_partitioned.setdefault(short, set()).update(p_cols)
 
-        root = build_scope(stmt)
-        if root is None:
-            return None
+        try:
+            root = build_scope(stmt)
+            if root is None:
+                return None
+            for scope in root.traverse():
+                # Unnamed or duplicate subquery aliases make selected_sources raise OptimizeError.
+                scope.selected_sources
+        except OptimizeError as exc:
+            return (
+                "Query could not be analyzed for partition filters "
+                f"({exc}); qualify every subquery alias and retry."
+            )
 
         for scope in root.traverse():
             select_expr = scope.expression
