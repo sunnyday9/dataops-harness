@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import fnmatch
+import os
 import posixpath
 import re
 from pathlib import Path
@@ -221,6 +223,9 @@ def is_blocked_escape_func(name: str) -> bool:
     )
 
 _LAKEHOUSE_RELATIVE_PREFIX = "workspace/lakehouse/"
+_GLOB_META_RE = re.compile(r"[*?\[\]{}]")
+_TRAVERSAL_SEGMENT_RE = re.compile(r"(?:^|[/,{])\.{2}(?:$|[/,}])")
+_MAX_GLOB_SCAN_ENTRIES = 10_000
 
 
 def parse_single_statement(sql: str, dialect: str = "duckdb") -> exp.Expression:
@@ -388,6 +393,79 @@ def _extract_string_literals(expr: exp.Expression) -> list[str]:
     return values
 
 
+def _glob_segment_matches(entry_name: str, seg: str) -> bool:
+    # Fall back to checking every entry for syntax fnmatch does not mirror (e.g. [^a], unclosed [).
+    if "[^" in seg or ("[" in seg and "]" not in seg):
+        return True
+    return fnmatch.fnmatchcase(entry_name.lower(), seg.lower())
+
+
+def _glob_targets_stay_inside_lakehouse(
+    scan_dir: Path,
+    tail_pattern: str,
+    lakehouse_dir: Path,
+) -> bool:
+    try:
+        if not scan_dir.exists() or not scan_dir.is_dir():
+            return True
+        root_stat = scan_dir.stat()
+    except OSError:
+        return False
+
+    recurse = "**" in tail_pattern or "{" in tail_pattern or "}" in tail_pattern
+    segments = [seg for seg in tail_pattern.split("/") if seg and seg != "."]
+    if not recurse and not segments:
+        return True
+
+    visited_dirs: set[tuple[int, int]] = {(root_stat.st_dev, root_stat.st_ino)}
+    stack: list[tuple[Path, int]] = [(scan_dir, 0)]
+    entries_seen = 0
+
+    while stack:
+        cur_dir, seg_idx = stack.pop()
+        seg = None if recurse else segments[seg_idx]
+        is_last = not recurse and seg_idx == len(segments) - 1
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    entries_seen += 1
+                    if entries_seen > _MAX_GLOB_SCAN_ENTRIES:
+                        return False
+                    if seg is not None and not _glob_segment_matches(entry.name, seg):
+                        continue
+                    target_dir: Path | None = None
+                    if entry.is_symlink():
+                        resolved = Path(entry.path).resolve()
+                        if not resolved.is_relative_to(lakehouse_dir):
+                            return False
+                        if (recurse or not is_last) and entry.is_dir(follow_symlinks=True):
+                            target_dir = resolved
+                    elif (recurse or not is_last) and entry.is_dir(follow_symlinks=False):
+                        target_dir = Path(entry.path)
+                    if target_dir is not None:
+                        st = target_dir.stat()
+                        key = (st.st_dev, st.st_ino)
+                        if key not in visited_dirs:
+                            visited_dirs.add(key)
+                            stack.append((target_dir, 0 if recurse else seg_idx + 1))
+        except (OSError, RuntimeError):
+            return False
+    return True
+
+
+def _split_glob_prefix(cleaned: str) -> tuple[str, str] | None:
+    match = _GLOB_META_RE.search(cleaned)
+    if match is None:
+        return None
+    prefix = cleaned[: match.start()]
+    if prefix.endswith("/"):
+        return prefix.rstrip("/") or "/", cleaned[match.start() :]
+    if "/" in prefix:
+        dir_prefix, tail_prefix = prefix.rsplit("/", 1)
+        return dir_prefix or "/", tail_prefix + cleaned[match.start() :]
+    return "", cleaned
+
+
 def _is_path_inside_lakehouse(
     raw_path: str,
     lakehouse_dir: Path | None,
@@ -400,33 +478,41 @@ def _is_path_inside_lakehouse(
     if "://" in lowered or cleaned.startswith("~"):
         return False
 
-    raw_segments = [seg for seg in cleaned.split("/") if seg]
-    if ".." in raw_segments:
+    if _TRAVERSAL_SEGMENT_RE.search(cleaned):
         return False
 
-    # Strip glob wildcards from suffix when checking parent directory containment.
-    probe = re.split(r"[*?\[\]]", cleaned, maxsplit=1)[0].rstrip("/") or cleaned
+    glob_split = _split_glob_prefix(cleaned)
+    dir_probe = glob_split[0] if glob_split is not None else cleaned
+    tail_pattern = glob_split[1] if glob_split is not None else None
 
     if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
-        if lakehouse_dir is None:
+        if lakehouse_dir is None or not dir_probe:
             return False
         try:
-            resolved = Path(probe).resolve()
-            return resolved.is_relative_to(lakehouse_dir)
-        except OSError:
+            resolved = Path(dir_probe).resolve()
+        except (OSError, RuntimeError):
             return False
+        if not resolved.is_relative_to(lakehouse_dir):
+            return False
+        if tail_pattern is not None:
+            return _glob_targets_stay_inside_lakehouse(resolved, tail_pattern, lakehouse_dir)
+        return True
 
     if lakehouse_dir is not None and workspace_dir is not None:
-        try:
-            candidate = (workspace_dir / probe).resolve()
+        bases = [workspace_dir]
+        if workspace_dir.name == "workspace":
+            bases.append(workspace_dir.parent)
+        for base in bases:
+            try:
+                candidate = (base / dir_probe).resolve()
+            except (OSError, RuntimeError):
+                return False
             if candidate.is_relative_to(lakehouse_dir):
+                if tail_pattern is not None:
+                    return _glob_targets_stay_inside_lakehouse(
+                        candidate, tail_pattern, lakehouse_dir
+                    )
                 return True
-            if workspace_dir.name == "workspace":
-                parent_cand = (workspace_dir.parent / probe).resolve()
-                if parent_cand.is_relative_to(lakehouse_dir):
-                    return True
-        except OSError:
-            return False
         return False
 
     normalized = posixpath.normpath(cleaned).lstrip("./")
