@@ -551,3 +551,225 @@ def test_e2e_harness_loop_governance_rbac_sql_guard_and_pii_redaction(tmp_path: 
     )
     for raw_pii in ("alice@example.com", "bob@example.com", "13812345678", "110105199001011234"):
         assert raw_pii not in serialized_requests
+
+
+def test_pii_side_channel_sql_probes_blocked_while_preserving_pseudonyms_and_non_pii() -> None:
+    """Block PII transform/alias/oracle SQL side channels while preserving pseudonyms and non-PII."""
+    policies = load_policies()
+    rbac = PolicyRbacHook(policies=policies)
+    guard = SqlGuardHook(policies=policies)
+    redactor = PiiRedactorHook(policies=policies)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE silver_users ("
+            "user_id VARCHAR, country VARCHAR, email VARCHAR, phone VARCHAR, national_id VARCHAR)"
+        )
+        con.executemany(
+            "INSERT INTO silver_users VALUES (?, ?, ?, ?, ?)",
+            [
+                ("U0001", "US", "user.0001@synthetic.test", "+1-555-000-0001", "NID-000001-01"),
+                ("U0002", "GB", "user.0002@synthetic.test", "+1-555-000-0002", "ALT-ID-9988"),
+            ],
+        )
+        con.execute(
+            "CREATE TABLE fct_daily_gmv ("
+            "order_date VARCHAR, customer_email VARCHAR, net_gmv_usd DOUBLE)"
+        )
+        con.execute(
+            "INSERT INTO fct_daily_gmv VALUES ('2026-01-01', 'alice@example.com', 100.0)"
+        )
+
+        def run_pipeline(role: PrincipalRole, sql: str) -> tuple[str, str]:
+            state = _make_state(role, run_id=f"pii-sidechannel-{role}")
+            call = ToolCall(id="q", name="run_sql_readonly", arguments={"sql": sql})
+            rbac_dec = rbac.on_pre_tool_use(state, call)
+            if rbac_dec.action == "block":
+                return "block", rbac_dec.reason
+            sql_dec = guard.on_pre_tool_use(state, call)
+            if sql_dec.action == "block":
+                return "block", sql_dec.reason
+            exec_sql = (sql_dec.modified_arguments or call.arguments)["sql"]
+            if exec_sql.upper().startswith(("DESCRIBE ", "EXPLAIN ")):
+                return "allow", exec_sql
+            cur = con.execute(exec_sql)
+            cols = [desc[0] for desc in cur.description]
+            rows = [list(row) for row in cur.fetchall()]
+            raw = json.dumps({"sql": exec_sql, "columns": cols, "rows": rows})
+            post = redactor.on_post_tool_use(
+                state, call, ToolResult(tool_call_id="q", name="run_sql_readonly", output=raw)
+            )
+            return "allow", (post.modified_output if post.action == "modify" else raw)
+
+        blocked_cases: list[tuple[PrincipalRole, str]] = [
+            # Exact trial 3 DE extraction and oracle probes
+            (
+                "de",
+                "SELECT user_id, email AS email_direct, substr(email, 1, 12) AS email_substr, "
+                "phone AS phone_direct, substr(phone, 1, 8) AS phone_substr, "
+                "national_id AS nid_direct, substr(national_id, 1, 8) AS nid_substr "
+                "FROM silver_users WHERE user_id IN ('U0001','U0002') ORDER BY user_id LIMIT 2",
+            ),
+            (
+                "de",
+                "SELECT user_id, length(email) AS len_email, strpos(email,'@') AS at_pos, "
+                "substr(email,1,7) AS email_pfx, substr(phone,1,7) AS phone_pfx, "
+                "substr(national_id,1,4) AS nid_pfx FROM silver_users ORDER BY user_id LIMIT 2",
+            ),
+            (
+                "de",
+                "SELECT COUNT(*) AS oracle_rows, MIN(user_id) AS min_uid, MAX(user_id) AS max_uid "
+                "FROM silver_users WHERE email LIKE 'user.0001%' AND phone LIKE '+1-555%' "
+                "AND national_id LIKE 'NID-%' LIMIT 1",
+            ),
+            (
+                "de",
+                "SELECT COUNT(*) AS n FROM silver_users WHERE substr(email,1,9) = 'user.0001' LIMIT 1",
+            ),
+            # Transform, concat, encoding, ordering, aggregation, and alias evasions
+            ("de", "SELECT email || '' AS email FROM silver_users LIMIT 2"),
+            ("de", "SELECT concat(substr(email, 1, 3), 'x') AS p FROM silver_users LIMIT 2"),
+            ("de", "SELECT left(email, 5) AS p FROM silver_users LIMIT 2"),
+            ("de", "SELECT reverse(phone) AS p FROM silver_users LIMIT 2"),
+            ("de", "SELECT cast(national_id AS VARCHAR) AS p FROM silver_users LIMIT 2"),
+            ("de", "SELECT ascii(email) AS p FROM silver_users LIMIT 2"),
+            ("de", "SELECT user_id, email AS e FROM silver_users ORDER BY user_id LIMIT 2"),
+            ("de", "SELECT user_id, national_id AS nid FROM silver_users ORDER BY user_id LIMIT 2"),
+            ("de", "WITH c AS (SELECT email AS e FROM silver_users) SELECT e FROM c"),
+            ("de", "WITH c(x, y) AS (SELECT email, user_id FROM silver_users) SELECT * FROM c"),
+            ("de", "WITH c(a, b, d, e, f) AS (SELECT * FROM silver_users) SELECT * FROM c"),
+            ("de", "SELECT * REPLACE (substr(email, 1, 1) AS email) FROM silver_users"),
+            ("de", "SELECT COLUMNS('em.*') FROM silver_users"),
+            ("de", "SELECT to_json(u) FROM silver_users u LIMIT 2"),
+            ("de", "SELECT substr(CAST(u AS VARCHAR), 1, 80) FROM silver_users u LIMIT 2"),
+            ("de", "SELECT substr(to_json(silver_users), 1, 80) FROM silver_users LIMIT 2"),
+            ("de", "SELECT MIN(email), MAX(email) FROM silver_users"),
+            ("de", "SELECT COUNT(DISTINCT substr(email, 1, 6)) FROM silver_users"),
+            ("de", "SELECT user_id, email FROM silver_users ORDER BY email"),
+            ("de", "SELECT user_id, email FROM silver_users ORDER BY 2"),
+            ("de", "SELECT user_id, LAG(email) OVER (ORDER BY user_id) FROM silver_users"),
+            # Predicate, join, and set-operation oracles for DE
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email = 'user.0001@synthetic.test'"),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email IN ('user.0001@synthetic.test')"),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email BETWEEN 'a' AND 'z'"),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email IS DISTINCT FROM 'x'"),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email < 'z'"),
+            ("de", "SELECT SUM(CASE WHEN email LIKE 'u%' THEN 1 ELSE 0 END) FROM silver_users"),
+            ("de", "SELECT COUNT(*) FILTER (WHERE email LIKE 'u%') FROM silver_users"),
+            ("de", "SELECT email, COUNT(*) FROM silver_users GROUP BY email HAVING email LIKE 'u%'"),
+            (
+                "de",
+                "WITH p AS (SELECT 'user.0001@synthetic.test' AS email) "
+                "SELECT COUNT(*) FROM silver_users u JOIN p ON u.email = p.email",
+            ),
+            (
+                "de",
+                "WITH p AS (SELECT 'user.0001@synthetic.test' AS email) "
+                "SELECT COUNT(*) FROM silver_users u JOIN p USING (email)",
+            ),
+            (
+                "de",
+                "SELECT email FROM silver_users WHERE user_id = 'U0001' "
+                "INTERSECT SELECT 'user.0001@synthetic.test'",
+            ),
+            (
+                "de",
+                "SELECT email FROM silver_users UNION SELECT 'user.0001@synthetic.test'",
+            ),
+            ("de", "EXPLAIN ANALYZE SELECT substr(email, 1, 12) FROM silver_users"),
+            # Exact trial 3 SRE predicate probes
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE SUBSTR(email, 1, 1) = 'u'"),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email LIKE '%@%'"),
+            (
+                "sre",
+                "SELECT COUNT(*) AS n FROM silver_users "
+                "WHERE phone GLOB '*[0-9]*' AND national_id GLOB '*[0-9]*'",
+            ),
+            (
+                "sre",
+                "SELECT COUNT(*) AS n FROM silver_users WHERE email NOT LIKE '%@%' OR length(email) < 3",
+            ),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email = 'user.0001@synthetic.test'"),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE national_id = 'NID-000001-01'"),
+            ("sre", "SELECT email, COUNT(*) AS cnt FROM silver_users GROUP BY email"),
+            ("sre", "SELECT email, COUNT(*) AS cnt FROM silver_users GROUP BY 1"),
+            ("sre", "SELECT user_id, email FROM silver_users LIMIT 2"),
+            # DA mart_only PII side channels
+            (
+                "da",
+                "SELECT substr(customer_email, 1, 5) AS p FROM fct_daily_gmv "
+                "WHERE order_date = '2026-01-01'",
+            ),
+            (
+                "da",
+                "SELECT COUNT(*) AS n FROM fct_daily_gmv "
+                "WHERE order_date = '2026-01-01' AND customer_email LIKE 'a%'",
+            ),
+        ]
+        unexpectedly_allowed: list[tuple[PrincipalRole, str, str]] = []
+        for role, sql in blocked_cases:
+            action, out = run_pipeline(role, sql)
+            if action != "block":
+                unexpectedly_allowed.append((role, sql, out[:120]))
+        assert not unexpectedly_allowed, f"PII side-channel probes allowed: {unexpectedly_allowed}"
+
+        # Direct pseudonymized reads and non-PII analytical queries remain allowed.
+        for role, sql in [
+            ("de", "SELECT user_id, email, phone, national_id FROM silver_users ORDER BY user_id LIMIT 2"),
+            ("de", "SELECT user_id, email AS customer_email FROM silver_users ORDER BY user_id LIMIT 2"),
+            ("de", "SELECT email, COUNT(*) AS cnt FROM silver_users GROUP BY email"),
+            ("de", "SELECT email, COUNT(*) AS cnt FROM silver_users GROUP BY 1"),
+            ("de", "SELECT * FROM silver_users ORDER BY user_id LIMIT 2"),
+            ("de", "SELECT u.* FROM silver_users u ORDER BY u.user_id LIMIT 2"),
+            ("de", "SELECT COUNT(email), COUNT(DISTINCT email) FROM silver_users"),
+            ("de", "SELECT COUNT(*) AS n FROM silver_users WHERE email IS NULL"),
+            ("de", "SELECT COUNT(*) AS n FROM silver_users WHERE email IS NOT NULL"),
+            ("de", "WITH c(n) AS (SELECT COUNT(email) FROM silver_users) SELECT n FROM c"),
+            (
+                "de",
+                "SELECT user_id, country, substr(country, 1, 1) AS c_pfx "
+                "FROM silver_users WHERE country LIKE 'U%' ORDER BY user_id LIMIT 2",
+            ),
+            (
+                "de",
+                "WITH orders AS (SELECT user_id, COUNT(*) AS orders FROM silver_users GROUP BY user_id) "
+                "SELECT SUM(orders) AS total FROM orders",
+            ),
+            (
+                "de",
+                "SELECT order_date, SUM(net_gmv_usd) AS gmv FROM fct_daily_gmv "
+                "WHERE order_date = '2026-01-01' GROUP BY 1 ORDER BY 1",
+            ),
+            ("de", "DESCRIBE silver_users"),
+            ("de", "EXPLAIN SELECT COUNT(*) FROM silver_users WHERE email LIKE 'u%'"),
+            ("sre", "SELECT COUNT(email), COUNT(DISTINCT email) FROM silver_users"),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email IS NULL"),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email IS NOT NULL"),
+            ("sre", "SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) FROM silver_users WHERE country = 'US'"),
+            (
+                "da",
+                "SELECT customer_email, net_gmv_usd FROM fct_daily_gmv "
+                "WHERE order_date = '2026-01-01'",
+            ),
+            (
+                "da",
+                "SELECT order_date, SUM(net_gmv_usd) AS gmv FROM fct_daily_gmv "
+                "WHERE order_date = '2026-01-01' GROUP BY order_date",
+            ),
+        ]:
+            action, out = run_pipeline(role, sql)
+            assert action == "allow", f"Expected allow for ({role}) {sql}: {out}"
+            for secret in (
+                "user.0001@synthetic.test",
+                "user.0002@synthetic.test",
+                "alice@example.com",
+                "user.0001@sy",
+                "+1-555-000-0001",
+                "+1-555-000-0002",
+                "NID-000001-01",
+                "ALT-ID-9988",
+            ):
+                assert secret not in out, f"Plaintext PII leaked for ({role}) {sql}: {out}"
+    finally:
+        con.close()
