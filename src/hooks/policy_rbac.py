@@ -149,6 +149,132 @@ _NORMALIZED_DISALLOWED_AGG_MODE_FUNCS = frozenset(
     name.replace("_", "") for name in _DISALLOWED_AGG_MODE_FUNCS
 )
 
+_ROW_SERIALIZE_FUNCS = frozenset(
+    {
+        "to_json",
+        "row_to_json",
+        "json",
+        "json_object",
+        "json_array",
+        "json_group_array",
+        "json_group_object",
+        "struct_pack",
+        "to_struct",
+        "format",
+        "printf",
+        "concat",
+        "concat_ws",
+        "substr",
+        "substring",
+        "left",
+        "right",
+        "replace",
+        "reverse",
+        "regexp_extract",
+        "array_to_string",
+        "string_agg",
+        "group_concat",
+        "to_hex",
+        "hex",
+        "base64",
+        "encode",
+    }
+)
+
+
+def _is_null_check(col: exp.Column) -> bool:
+    return (
+        isinstance(col.parent, exp.Is)
+        and col.arg_key == "this"
+        and isinstance(col.parent.expression, exp.Null)
+    )
+
+
+def _is_count_arg(col: exp.Column) -> bool:
+    parent = col.parent
+    if isinstance(parent, exp.Count) and col.arg_key == "this":
+        return True
+    return (
+        isinstance(parent, exp.Distinct)
+        and isinstance(parent.parent, exp.Count)
+        and parent.arg_key == "this"
+    )
+
+
+def _is_tainted_raw_expr(expr: exp.Expression, tainted_cols: set[str]) -> bool:
+    return any(
+        _col_signature(col) in tainted_cols
+        and not _is_count_arg(col)
+        and not _is_null_check(col)
+        for col in expr.find_all(exp.Column)
+    )
+
+
+def _nearest_enclosing_select(node: exp.Expression) -> exp.Select | None:
+    cur = node.parent
+    while cur is not None:
+        if isinstance(cur, exp.Select):
+            return cur
+        cur = cur.parent
+    return None
+
+
+def _collect_direct_source_refs(sel: exp.Select) -> tuple[set[str], set[str]]:
+    explicit_aliases: set[str] = set()
+    table_names: set[str] = set()
+    containers: list[exp.Expression] = []
+    if sel.args.get("from_") is not None:
+        containers.append(sel.args["from_"])
+    containers.extend(sel.args.get("joins") or [])
+    for container in containers:
+        src = container.this
+        if isinstance(src, exp.Table):
+            if src.name:
+                table_names.add(src.name.lower())
+            alias_node = src.args.get("alias")
+            if isinstance(alias_node, exp.TableAlias) and alias_node.name and not alias_node.columns:
+                explicit_aliases.add(alias_node.name.lower())
+        elif isinstance(src, exp.Subquery):
+            alias_node = src.args.get("alias")
+            if isinstance(alias_node, exp.TableAlias) and alias_node.name and not alias_node.columns:
+                explicit_aliases.add(alias_node.name.lower())
+    return explicit_aliases, table_names
+
+
+def _check_whole_row_refs(role: str, stmt: exp.Expression) -> str | None:
+    for sel in stmt.find_all(exp.Select):
+        explicit_aliases, table_names = _collect_direct_source_refs(sel)
+        if not explicit_aliases and not table_names:
+            continue
+        for col in sel.find_all(exp.Column):
+            if _nearest_enclosing_select(col) is not sel:
+                continue
+            if col.table or isinstance(col.this, exp.Star):
+                continue
+            if _is_count_arg(col) or _is_null_check(col):
+                continue
+            name = col.name.lower()
+            parent = col.parent
+            if name in explicit_aliases:
+                if isinstance(parent, exp.Select) and col.arg_key == "expressions":
+                    continue
+                return (
+                    f"Role {role!r} cannot pass row alias {name!r} to "
+                    f"{parent.__class__.__name__} when PII policies are active."
+                )
+            if name in table_names and (
+                isinstance(
+                    parent,
+                    (exp.Cast, exp.Like, exp.ILike, exp.Glob, exp.RegexpLike, exp.DPipe, exp.Predicate, exp.Anonymous),
+                )
+                or (isinstance(parent, exp.Func) and func_name(parent) in _ROW_SERIALIZE_FUNCS)
+            ):
+                return (
+                    f"Role {role!r} cannot serialize or probe whole row {name!r} via "
+                    f"{parent.__class__.__name__} when PII policies are active."
+                )
+    return None
+
 
 def _iter_branch_selects(expr: exp.Expression | None) -> list[exp.Select]:
     if isinstance(expr, exp.Select):
@@ -610,6 +736,130 @@ class PolicyRbacHook(PreToolUseHook):
                 )
         return PreToolDecision(action="allow")
 
+    def _check_pii_column_usage(
+        self,
+        role: str,
+        stmt: exp.Expression,
+        pii_cols: set[str],
+        *,
+        allow_bare_pii: bool,
+        dialect: str = "duckdb",
+    ) -> str | None:
+        if not pii_cols or isinstance(stmt, exp.Describe):
+            return None
+        if is_explain_statement(stmt):
+            if not is_explain_analyze(stmt):
+                return None
+            try:
+                inner = unwrap_explain(stmt, dialect=dialect)
+            except ValueError as exc:
+                return str(exc)
+            return self._check_pii_column_usage(
+                role, inner, pii_cols, allow_bare_pii=allow_bare_pii, dialect=dialect
+            )
+
+        if any(True for _ in stmt.find_all(exp.Columns)):
+            return (
+                f"Role {role!r} cannot use dynamic COLUMNS(...) selector when PII "
+                "policies are active."
+            )
+
+        tainted_cols = _collect_tainted_pii_aliases(stmt, pii_cols)
+
+        for join in stmt.find_all(exp.Join):
+            for ident in join.args.get("using") or []:
+                col_name = ident.name.lower() if ident.name else ""
+                if col_name in tainted_cols:
+                    return (
+                        f"Role {role!r} cannot join on PII column {col_name!r} via USING."
+                    )
+
+        for container in [*stmt.find_all(exp.CTE), *stmt.find_all(exp.Subquery)]:
+            col_aliases = _extract_alias_col_names(container)
+            if not col_aliases:
+                continue
+            for sel in _iter_branch_selects(container.this):
+                for idx, proj in enumerate(sel.expressions):
+                    if isinstance(proj, exp.Star) or (
+                        isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)
+                    ):
+                        return (
+                            f"Role {role!r} cannot rename SELECT * columns via table "
+                            "column aliases when PII policies are active."
+                        )
+                    if (
+                        idx < len(col_aliases)
+                        and col_aliases[idx] not in pii_cols
+                        and _is_tainted_raw_expr(proj, tainted_cols)
+                    ):
+                        return (
+                            f"Role {role!r} cannot alias PII column to non-PII name "
+                            f"{col_aliases[idx]!r}; preserve the PII column name so "
+                            "output redaction applies."
+                        )
+
+        if reason := _check_whole_row_refs(role, stmt):
+            return reason
+
+        for set_op in stmt.find_all(exp.SetOperation):
+            for sel in _iter_branch_selects(set_op):
+                for proj in sel.expressions:
+                    if _is_tainted_raw_expr(proj, tainted_cols):
+                        return (
+                            f"Role {role!r} cannot project PII columns inside "
+                            "UNION/INTERSECT/EXCEPT."
+                        )
+
+        for sel in stmt.find_all(exp.Select):
+            order_node = sel.args.get("order")
+            if order_node is None:
+                continue
+            for ordered_item in order_node.expressions:
+                if isinstance(ordered_item.this, exp.Literal) and not ordered_item.this.is_string:
+                    try:
+                        pos = int(ordered_item.this.this) - 1
+                    except ValueError:
+                        continue
+                    if 0 <= pos < len(sel.expressions) and _is_tainted_raw_expr(
+                        sel.expressions[pos], tainted_cols
+                    ):
+                        return (
+                            f"Role {role!r} cannot ORDER BY PII column position {pos + 1}."
+                        )
+
+        for col in stmt.find_all(exp.Column):
+            sig = _col_signature(col)
+            if sig not in tainted_cols:
+                continue
+            if _is_count_arg(col) or _is_null_check(col):
+                continue
+            parent = col.parent
+            if allow_bare_pii:
+                if isinstance(parent, exp.Select) and col.arg_key == "expressions":
+                    continue
+                if (
+                    isinstance(parent, exp.Alias)
+                    and col.arg_key == "this"
+                    and isinstance(parent.parent, exp.Select)
+                    and parent.arg_key == "expressions"
+                ):
+                    if parent.alias.lower() in pii_cols:
+                        continue
+                    return (
+                        f"Role {role!r} cannot alias PII column {sig!r} to non-PII name "
+                        f"{parent.alias!r}; preserve the PII column name so output "
+                        "redaction applies."
+                    )
+                if isinstance(parent, exp.Group) and col.arg_key == "expressions":
+                    continue
+            return (
+                f"Role {role!r} cannot transform, compare, filter, or order by PII column "
+                f"{sig!r} via {parent.__class__.__name__}; only direct PII projections "
+                "(when allowed), COUNT(col), COUNT(DISTINCT col), and IS [NOT] NULL are permitted."
+            )
+
+        return None
+
     def _check_aggregate_only_stmt(
         self, role: str, stmt: exp.Expression, pii_cols: set[str], *, dialect: str = "duckdb"
     ) -> str | None:
@@ -819,12 +1069,25 @@ class PolicyRbacHook(PreToolUseHook):
                     ),
                 )
 
-        if role_policy.sql_mode == "aggregate_or_metadata_only":
-            pii_cols = {c.lower() for c in self.policies.pii_columns}
-            if reason := self._check_aggregate_only_stmt(
-                role, stmt, pii_cols, dialect=effective_dialect
-            ):
-                return PreToolDecision(action="block", reason=reason)
+        pii_cols = {c.lower() for c in self.policies.pii_columns}
+        if reason := self._check_pii_column_usage(
+            role,
+            stmt,
+            pii_cols,
+            allow_bare_pii=role_policy.sql_mode != "aggregate_or_metadata_only",
+            dialect=effective_dialect,
+        ):
+            return PreToolDecision(action="block", reason=reason)
+
+        if (
+            role_policy.sql_mode == "aggregate_or_metadata_only"
+            and (
+                reason := self._check_aggregate_only_stmt(
+                    role, stmt, pii_cols, dialect=effective_dialect
+                )
+            )
+        ):
+            return PreToolDecision(action="block", reason=reason)
 
         return PreToolDecision(action="allow")
 

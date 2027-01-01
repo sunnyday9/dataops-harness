@@ -1616,7 +1616,7 @@ def test_fold_matches_the_executed_sql_after_guard_rewrite_and_redaction(
 ) -> None:
     sql = "SELECT * FROM silver_orders WHERE order_date = DATE '2026-11-07'"
     if long_query:
-        sql += " AND customer_email = 'alice@example.com' AND ("
+        sql += " AND contact_note = 'alice@example.com' AND ("
         sql += " OR ".join(f"order_id = 'ORD-{i:04d}'" for i in range(190)) + ")"
     query = ToolCall(id="old", name="run_sql_readonly", arguments={"sql": sql})
     state = _probe_run(
