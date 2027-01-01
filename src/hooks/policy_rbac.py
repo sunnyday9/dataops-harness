@@ -524,13 +524,44 @@ class _PiiScopeChecker:
             return _unknown_schema(self.pii_cols), reason
         return left_schema, None
 
+    @staticmethod
+    def _proj_non_count_stars(proj: exp.Expression) -> list[exp.Star]:
+        return [
+            star
+            for star in proj.find_all(exp.Star)
+            if not isinstance(star.parent, exp.Count)
+        ]
+
+    @classmethod
+    def _has_wrapped_or_modified_star(cls, proj: exp.Expression) -> bool:
+        stars = cls._proj_non_count_stars(proj)
+        if not stars:
+            return False
+        if len(stars) > 1:
+            return True
+        star = stars[0]
+        if any(v for v in star.args.values()):
+            return True
+        return not (
+            proj is star
+            or (isinstance(proj, exp.Column) and proj.this is star)
+        )
+
     def _summarize_select_projections(
         self, sel: exp.Select, scope: _PiiScope
     ) -> _RelationSchema:
+        has_risky_coalesced_join = any(
+            join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL"
+            for join in (sel.args.get("joins") or [])
+        ) and any(s.has_pii_or_unknown for s in scope.sources.values())
         cols: list[tuple[str, bool]] = []
         known = True
         for proj in sel.expressions:
-            if isinstance(proj, exp.Star):
+            if self._has_wrapped_or_modified_star(proj) or (
+                has_risky_coalesced_join and self._proj_non_count_stars(proj)
+            ):
+                known = False
+            elif isinstance(proj, exp.Star):
                 if not scope.sources or any(not s.known for s in scope.sources.values()):
                     known = False
                 else:
@@ -571,53 +602,18 @@ class _PiiScopeChecker:
 
     def _check_positional_refs(
         self,
-        sel: exp.Select,
-        scope: _PiiScope,
         targets: list[exp.Expression],
         out_schema: _RelationSchema,
         *,
         clause_name: str,
     ) -> str | None:
-        has_coalesced_join = any(
-            join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL"
-            for join in (sel.args.get("joins") or [])
-        )
-        has_unknown_star = False
-        expanded_pii: list[bool] = []
-        for proj in sel.expressions:
-            star_node = (
-                proj
-                if isinstance(proj, exp.Star)
-                else proj.this
-                if isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)
-                else None
-            )
-            if star_node is not None:
-                has_modifier = any(star_node.args.get(k) for k in ("except_", "replace", "rename"))
-                if has_modifier or has_coalesced_join:
-                    has_unknown_star = True
-                elif isinstance(proj, exp.Star):
-                    if not scope.sources or any(not s.known for s in scope.sources.values()):
-                        has_unknown_star = True
-                    else:
-                        for src in scope.sources.values():
-                            expanded_pii.extend(is_pii for _, is_pii in src.cols)
-                else:
-                    tbl = proj.table.lower() if proj.table else ""
-                    src = scope.lookup_source(tbl) if tbl else None
-                    if src is None or not src.known:
-                        has_unknown_star = True
-                    else:
-                        expanded_pii.extend(is_pii for _, is_pii in src.cols)
-            else:
-                expanded_pii.append(self._expr_has_raw_pii(proj, scope))
-
+        expanded_pii = [is_pii for _, is_pii in out_schema.cols] if out_schema.known else []
         for raw_target in targets:
             target = raw_target
             while isinstance(target, (exp.Paren, exp.Collate)):
                 target = target.this
             if isinstance(target, exp.Var) and target.name.upper() == "ALL":
-                if not (out_schema.has_pii_or_unknown or has_unknown_star):
+                if not out_schema.has_pii_or_unknown:
                     continue
                 return (
                     f"Role {self.role!r} cannot use {clause_name} ALL on a projection "
@@ -628,7 +624,7 @@ class _PiiScopeChecker:
                     pos = int(target.this) - 1
                 except ValueError:
                     continue
-                if has_unknown_star:
+                if not out_schema.known:
                     return (
                         f"Role {self.role!r} cannot use {clause_name} column position {pos + 1} "
                         "over SELECT * with modifiers, USING/NATURAL joins, or unknown/PII schema."
@@ -698,8 +694,6 @@ class _PiiScopeChecker:
                 continue
             if key == "order" and isinstance(clause, exp.Order) and (
                 reason := self._check_positional_refs(
-                    sel,
-                    scope,
                     [item.this for item in clause.expressions],
                     out_schema,
                     clause_name="ORDER BY",
@@ -713,7 +707,7 @@ class _PiiScopeChecker:
                     list(on_node.expressions) if isinstance(on_node, exp.Tuple) else [on_node]
                 )
                 if reason := self._check_positional_refs(
-                    sel, scope, on_targets, out_schema, clause_name="DISTINCT ON"
+                    on_targets, out_schema, clause_name="DISTINCT ON"
                 ):
                     return _unknown_schema(self.pii_cols), reason
             items = clause if isinstance(clause, list) else [clause]

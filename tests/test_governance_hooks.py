@@ -1014,5 +1014,25 @@ def test_pii_positional_col_modified_star_sample_distinct_ordinal_and_collate_bl
         ("de", "SELECT user_id, email FROM silver_users ORDER BY (2) COLLATE 'C'", "duckdb", None),
         ("de", "SELECT user_id, email FROM silver_users ORDER BY 2 COLLATE 'C' DESC NULLS FIRST", "duckdb", None),
         ("de", "SELECT user_id, email FROM silver_users ORDER BY 2 COLLATE \"C\"", "postgres", None),
+        # Round-4: nested modified stars / USING joins and Star pattern selectors (ILIKE/LIKE/GLOB/SIMILAR TO)
+        ("de", "SELECT * FROM (SELECT u.* EXCLUDE (user_id) FROM (SELECT user_id, email FROM silver_users) u) t ORDER BY 1", "duckdb", None),
+        ("de", "WITH e AS (SELECT u.* EXCLUDE (user_id) FROM (SELECT user_id, email FROM silver_users) u) SELECT * FROM e ORDER BY 1 COLLATE 'C'", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT u.* EXCLUDE (country) FROM (SELECT user_id, country, email FROM silver_users) u) t ORDER BY 2", "duckdb", None),
+        ("da", "SELECT * FROM (SELECT u.* EXCLUDE (order_date) FROM (SELECT order_date, country, customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01') u) t ORDER BY 2", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id, email FROM silver_users) b USING (user_id)) t ORDER BY 3", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id, email FROM silver_users) b USING (user_id)) t ORDER BY 3", "postgres", None),
+        ("de", "SELECT DISTINCT ON (3) * FROM (SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id, email FROM silver_users) b USING (user_id)) t", "duckdb", None),
+        ("de", "SELECT DISTINCT ON (1) * FROM (SELECT u.* EXCLUDE (user_id) FROM (SELECT user_id, email FROM silver_users) u) t", "duckdb", None),
+        ("de", "SELECT u.* ILIKE '%mail%' FROM (SELECT user_id, email FROM silver_users) u ORDER BY 1", "duckdb", None),
+        ("de", "SELECT u.* LIKE '%mail%' FROM (SELECT user_id, email FROM silver_users) u ORDER BY 1", "duckdb", None),
+        ("de", "SELECT u.* GLOB '*mail*' FROM (SELECT user_id, email FROM silver_users) u ORDER BY 1", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT u.* SIMILAR TO '.*mail.*' FROM (SELECT user_id, email FROM silver_users) u) t ORDER BY 1", "duckdb", None),
+        ("de", "SELECT DISTINCT ON (1) u.* ILIKE '%mail%' FROM (SELECT user_id, email FROM silver_users) u", "duckdb", None),
+        ("da", "SELECT u.* ILIKE '%email%' FROM (SELECT order_date, customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01') u ORDER BY 1", "duckdb", None),
+        ("de", "SELECT u.* ILIKE '%mail%' FROM (SELECT user_id, email FROM silver_users) u ORDER BY 1", "spark", "spark"),
     ]:
         assert decide(role, sql, dialect=dialect, engine=engine) == "block", (role, dialect, sql)
+
+    assert decide("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id FROM silver_users) b USING (user_id) ORDER BY 1") == "allow"
+    assert decide("de", "SELECT COUNT(*) + 1 AS n, email FROM silver_users GROUP BY email ORDER BY 1") == "allow"
+    assert decide("de", "SELECT COUNT(*) + 1 AS n, email FROM silver_users GROUP BY email ORDER BY 2") == "block"
