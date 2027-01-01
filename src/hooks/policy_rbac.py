@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -149,37 +150,28 @@ _NORMALIZED_DISALLOWED_AGG_MODE_FUNCS = frozenset(
     name.replace("_", "") for name in _DISALLOWED_AGG_MODE_FUNCS
 )
 
-_ROW_SERIALIZE_FUNCS = frozenset(
-    {
-        "to_json",
-        "row_to_json",
-        "json",
-        "json_object",
-        "json_array",
-        "json_group_array",
-        "json_group_object",
-        "struct_pack",
-        "to_struct",
-        "format",
-        "printf",
-        "concat",
-        "concat_ws",
-        "substr",
-        "substring",
-        "left",
-        "right",
-        "replace",
-        "reverse",
-        "regexp_extract",
-        "array_to_string",
-        "string_agg",
-        "group_concat",
-        "to_hex",
-        "hex",
-        "base64",
-        "encode",
-    }
-)
+
+@dataclass(frozen=True)
+class _RelationSchema:
+    known: bool
+    cols: tuple[tuple[str, bool], ...]
+    pii_names: frozenset[str]
+
+    @property
+    def has_pii_or_unknown(self) -> bool:
+        return not self.known or bool(self.pii_names)
+
+    def has_known_non_pii_col(self, name: str) -> bool:
+        return self.known and any(col_name == name and not is_pii for col_name, is_pii in self.cols)
+
+    def is_pii_col(self, name: str) -> bool:
+        if self.known:
+            return any(col_name == name and is_pii for col_name, is_pii in self.cols)
+        return name in self.pii_names
+
+
+def _unknown_schema(pii_cols: frozenset[str]) -> _RelationSchema:
+    return _RelationSchema(known=False, cols=(), pii_names=pii_cols)
 
 
 def _is_null_check(col: exp.Column) -> bool:
@@ -201,80 +193,506 @@ def _is_count_arg(col: exp.Column) -> bool:
     )
 
 
-def _is_tainted_raw_expr(expr: exp.Expression, tainted_cols: set[str]) -> bool:
-    return any(
-        _col_signature(col) in tainted_cols
-        and not _is_count_arg(col)
-        and not _is_null_check(col)
-        for col in expr.find_all(exp.Column)
-    )
+class _PiiScope:
+    def __init__(
+        self,
+        ctes: dict[str, _RelationSchema] | None = None,
+        sources: dict[str, _RelationSchema] | None = None,
+        outer_sources: tuple[dict[str, _RelationSchema], ...] = (),
+        row_refs: dict[str, _RelationSchema] | None = None,
+        qualified_row_refs: dict[tuple[str, str], _RelationSchema] | None = None,
+    ) -> None:
+        self.ctes = dict(ctes or {})
+        self.sources = dict(sources or {})
+        self.outer_sources = outer_sources
+        self.row_refs = dict(row_refs or {})
+        self.qualified_row_refs = dict(qualified_row_refs or {})
 
+    def child_for_subquery(self) -> _PiiScope:
+        return _PiiScope(
+            ctes=self.ctes,
+            sources={},
+            outer_sources=(self.sources, *self.outer_sources),
+            row_refs=self.row_refs,
+            qualified_row_refs=self.qualified_row_refs,
+        )
 
-def _nearest_enclosing_select(node: exp.Expression) -> exp.Select | None:
-    cur = node.parent
-    while cur is not None:
-        if isinstance(cur, exp.Select):
-            return cur
-        cur = cur.parent
-    return None
+    def copy(self) -> _PiiScope:
+        return _PiiScope(
+            ctes=self.ctes,
+            sources=self.sources,
+            outer_sources=self.outer_sources,
+            row_refs=self.row_refs,
+            qualified_row_refs=self.qualified_row_refs,
+        )
 
+    def has_source(self, name: str) -> bool:
+        if name in self.sources:
+            return True
+        return any(name in outer for outer in self.outer_sources)
 
-def _collect_direct_source_refs(sel: exp.Select) -> tuple[set[str], set[str]]:
-    explicit_aliases: set[str] = set()
-    table_names: set[str] = set()
-    containers: list[exp.Expression] = []
-    if sel.args.get("from_") is not None:
-        containers.append(sel.args["from_"])
-    containers.extend(sel.args.get("joins") or [])
-    for container in containers:
-        src = container.this
-        if isinstance(src, exp.Table):
-            if src.name:
-                table_names.add(src.name.lower())
-            alias_node = src.args.get("alias")
-            if isinstance(alias_node, exp.TableAlias) and alias_node.name and not alias_node.columns:
-                explicit_aliases.add(alias_node.name.lower())
-        elif isinstance(src, exp.Subquery):
-            alias_node = src.args.get("alias")
-            if isinstance(alias_node, exp.TableAlias) and alias_node.name and not alias_node.columns:
-                explicit_aliases.add(alias_node.name.lower())
-    return explicit_aliases, table_names
+    def lookup_source(self, name: str) -> _RelationSchema | None:
+        if name in self.sources:
+            return self.sources[name]
+        for outer in self.outer_sources:
+            if name in outer:
+                return outer[name]
+        return None
 
+    def register_source(
+        self, name: str, schema: _RelationSchema, *, db: str = "", table_name: str = ""
+    ) -> None:
+        if name:
+            self.sources[name] = schema
+            self.row_refs[name] = schema
+        if db and table_name:
+            self.qualified_row_refs[(db, table_name)] = schema
+        if table_name:
+            self.row_refs.setdefault(table_name, schema)
 
-def _check_whole_row_refs(role: str, stmt: exp.Expression) -> str | None:
-    for sel in stmt.find_all(exp.Select):
-        explicit_aliases, table_names = _collect_direct_source_refs(sel)
-        if not explicit_aliases and not table_names:
-            continue
-        for col in sel.find_all(exp.Column):
-            if _nearest_enclosing_select(col) is not sel:
-                continue
-            if col.table or isinstance(col.this, exp.Star):
-                continue
-            if _is_count_arg(col) or _is_null_check(col):
-                continue
-            name = col.name.lower()
-            parent = col.parent
-            if name in explicit_aliases:
-                if isinstance(parent, exp.Select) and col.arg_key == "expressions":
-                    continue
-                return (
-                    f"Role {role!r} cannot pass row alias {name!r} to "
-                    f"{parent.__class__.__name__} when PII policies are active."
-                )
-            if name in table_names and (
-                isinstance(
-                    parent,
-                    (exp.Cast, exp.Like, exp.ILike, exp.Glob, exp.RegexpLike, exp.DPipe, exp.Predicate, exp.Anonymous),
-                )
-                or (isinstance(parent, exp.Func) and func_name(parent) in _ROW_SERIALIZE_FUNCS)
+    def is_pii_column(self, col: exp.Column, pii_cols: frozenset[str]) -> bool:
+        col_name = _col_signature(col)
+        if not col_name:
+            return False
+        if col.table:
+            src = self.lookup_source(col.table.lower())
+            if src is None:
+                return col_name in pii_cols
+            return src.is_pii_col(col_name)
+        for src_map in (self.sources, *self.outer_sources):
+            if any(src.is_pii_col(col_name) for src in src_map.values()):
+                return True
+            if (
+                src_map
+                and all(src.known for src in src_map.values())
+                and any(n == col_name for src in src_map.values() for n, _ in src.cols)
             ):
-                return (
-                    f"Role {role!r} cannot serialize or probe whole row {name!r} via "
-                    f"{parent.__class__.__name__} when PII policies are active."
-                )
-    return None
+                return False
+        if not self.sources and not self.outer_sources:
+            return col_name in pii_cols
+        return False
 
+    def is_unsafe_whole_row_ref(self, col: exp.Column) -> bool:
+        col_name = col.name.lower() if col.name else ""
+        if not col_name:
+            return False
+        if col.table:
+            tbl = col.table.lower()
+            if (tbl, col_name) in self.qualified_row_refs:
+                return self.qualified_row_refs[(tbl, col_name)].has_pii_or_unknown
+            if not self.has_source(tbl) and col_name in self.row_refs:
+                return self.row_refs[col_name].has_pii_or_unknown
+            return False
+        if col_name not in self.row_refs:
+            return False
+        if any(src.has_known_non_pii_col(col_name) for src in self.sources.values()) and not any(
+            src.is_pii_col(col_name) for src in self.sources.values()
+        ):
+            return False
+        return self.row_refs[col_name].has_pii_or_unknown
+
+
+class _PiiScopeChecker:
+    def __init__(
+        self, role: str, pii_cols: frozenset[str], *, allow_bare_pii: bool, dialect: str
+    ) -> None:
+        self.role = role
+        self.pii_cols = pii_cols
+        self.allow_bare_pii = allow_bare_pii
+        self.dialect = dialect
+
+    def check(self, stmt: exp.Expression) -> str | None:
+        if not self.pii_cols or isinstance(stmt, exp.Describe):
+            return None
+        if is_explain_statement(stmt):
+            try:
+                inner = unwrap_explain(stmt, dialect=self.dialect)
+            except ValueError as exc:
+                return str(exc)
+            return self.check(inner)
+        if any(True for _ in stmt.find_all(exp.Columns)):
+            return (
+                f"Role {self.role!r} cannot use dynamic COLUMNS(...) selector when PII "
+                "policies are active."
+            )
+        _schema, reason = self._check_query(stmt, _PiiScope(), allow_bare=self.allow_bare_pii)
+        return reason
+
+    def _apply_col_aliases(
+        self, schema: _RelationSchema, col_aliases: list[str]
+    ) -> tuple[_RelationSchema, str | None]:
+        if not col_aliases:
+            return schema, None
+        if not schema.known:
+            return _unknown_schema(self.pii_cols), (
+                f"Role {self.role!r} cannot rename columns via table column aliases on a "
+                "relation with unknown or PII schema."
+            )
+        renamed: list[tuple[str, bool]] = []
+        for idx, (orig_name, is_pii) in enumerate(schema.cols):
+            out_name = col_aliases[idx] if idx < len(col_aliases) else orig_name
+            if is_pii and out_name not in self.pii_cols:
+                return _unknown_schema(self.pii_cols), (
+                    f"Role {self.role!r} cannot alias PII column to non-PII name "
+                    f"{out_name!r}; preserve the PII column name so output redaction applies."
+                )
+            renamed.append((out_name, is_pii or out_name in self.pii_cols))
+        for extra in col_aliases[len(schema.cols):]:
+            renamed.append((extra, extra in self.pii_cols))
+        pii_names = frozenset(n for n, is_pii in renamed if is_pii)
+        return _RelationSchema(known=True, cols=tuple(renamed), pii_names=pii_names), None
+
+    def _check_query(
+        self, node: exp.Expression, outer_scope: _PiiScope, *, allow_bare: bool
+    ) -> tuple[_RelationSchema, str | None]:
+        if isinstance(node, exp.Subquery):
+            scope = outer_scope.copy()
+            if (with_node := node.args.get("with_")) and (
+                reason := self._register_ctes(with_node, scope)
+            ):
+                return _unknown_schema(self.pii_cols), reason
+            schema, reason = self._check_query(node.this, scope, allow_bare=allow_bare)
+            if reason:
+                return schema, reason
+            return self._apply_col_aliases(schema, _extract_alias_col_names(node))
+        if isinstance(node, exp.Values):
+            width = 0
+            if node.expressions and isinstance(node.expressions[0], exp.Tuple):
+                width = len(node.expressions[0].expressions)
+            cols = tuple((f"col{i}", False) for i in range(width))
+            for child in node.iter_expressions():
+                if reason := self._walk_expr(child, outer_scope):
+                    return _unknown_schema(self.pii_cols), reason
+            return _RelationSchema(known=True, cols=cols, pii_names=frozenset()), None
+        if isinstance(node, exp.SetOperation):
+            return self._check_set_operation(node, outer_scope, allow_bare=allow_bare)
+        if isinstance(node, exp.Select):
+            return self._check_select(node, outer_scope, allow_bare=allow_bare)
+        if reason := self._walk_expr(node, outer_scope):
+            return _unknown_schema(self.pii_cols), reason
+        return _unknown_schema(self.pii_cols), None
+
+    def _register_ctes(self, with_node: exp.With, scope: _PiiScope) -> str | None:
+        is_recursive = bool(with_node.args.get("recursive"))
+        for cte in with_node.expressions:
+            cte_name = cte.alias.lower() if cte.alias else ""
+            col_aliases = _extract_alias_col_names(cte)
+            cte_body = cte.this
+            if is_recursive and isinstance(cte_body, exp.SetOperation):
+                anchor_schema, reason = self._check_query(
+                    cte_body.this, scope, allow_bare=self.allow_bare_pii
+                )
+                if reason:
+                    return reason
+                anchor_schema, reason = self._apply_col_aliases(anchor_schema, col_aliases)
+                if reason:
+                    return reason
+                rec_scope = scope.copy()
+                if cte_name:
+                    rec_scope.ctes[cte_name] = anchor_schema
+                rec_schema, reason = self._check_query(
+                    cte_body.expression, rec_scope, allow_bare=self.allow_bare_pii
+                )
+                if reason:
+                    return reason
+                if anchor_schema.has_pii_or_unknown or rec_schema.has_pii_or_unknown:
+                    return (
+                        f"Role {self.role!r} cannot combine relations with unknown or PII "
+                        "schema in UNION/INTERSECT/EXCEPT."
+                    )
+                schema = anchor_schema
+            else:
+                schema, reason = self._check_query(
+                    cte_body, scope, allow_bare=self.allow_bare_pii
+                )
+                if reason:
+                    return reason
+                schema, reason = self._apply_col_aliases(schema, col_aliases)
+                if reason:
+                    return reason
+            if cte_name:
+                scope.ctes[cte_name] = schema
+        return None
+
+    def _check_source(
+        self, src: exp.Expression, prior_scope: _PiiScope
+    ) -> tuple[str, str, str, _RelationSchema, str | None]:
+        if isinstance(src, exp.Table):
+            tbl_name = src.name.lower() if src.name else ""
+            db_name = src.db.lower() if src.db else ""
+            alias_node = src.args.get("alias")
+            alias_name = (
+                alias_node.name.lower()
+                if isinstance(alias_node, exp.TableAlias) and alias_node.name
+                else tbl_name
+            )
+            schema = (
+                prior_scope.ctes[tbl_name]
+                if not db_name and tbl_name in prior_scope.ctes
+                else _unknown_schema(self.pii_cols)
+            )
+            schema, reason = self._apply_col_aliases(schema, _extract_alias_col_names(src))
+            return alias_name, db_name, tbl_name, schema, reason
+        if isinstance(src, exp.Subquery):
+            schema, reason = self._check_query(
+                src, prior_scope.child_for_subquery(), allow_bare=self.allow_bare_pii
+            )
+            alias_node = src.args.get("alias")
+            alias_name = (
+                alias_node.name.lower()
+                if isinstance(alias_node, exp.TableAlias) and alias_node.name
+                else ""
+            )
+            return alias_name, "", "", schema, reason
+        if isinstance(src, exp.Values):
+            schema, reason = self._check_query(
+                src, prior_scope.child_for_subquery(), allow_bare=self.allow_bare_pii
+            )
+            alias_node = src.args.get("alias")
+            alias_name = (
+                alias_node.name.lower()
+                if isinstance(alias_node, exp.TableAlias) and alias_node.name
+                else ""
+            )
+            return alias_name, "", "", schema, reason
+        if reason := self._walk_expr(src, prior_scope.child_for_subquery()):
+            return "", "", "", _unknown_schema(self.pii_cols), reason
+        return "", "", "", _unknown_schema(self.pii_cols), None
+
+    def _check_set_operation(
+        self, node: exp.SetOperation, outer_scope: _PiiScope, *, allow_bare: bool
+    ) -> tuple[_RelationSchema, str | None]:
+        scope = outer_scope.copy()
+        if (with_node := node.args.get("with_")) and (
+            reason := self._register_ctes(with_node, scope)
+        ):
+            return _unknown_schema(self.pii_cols), reason
+        left_schema, reason = self._check_query(node.this, scope, allow_bare=allow_bare)
+        if reason:
+            return left_schema, reason
+        right_schema, reason = self._check_query(node.expression, scope, allow_bare=allow_bare)
+        if reason:
+            return right_schema, reason
+        if left_schema.has_pii_or_unknown or right_schema.has_pii_or_unknown:
+            return _unknown_schema(self.pii_cols), (
+                f"Role {self.role!r} cannot combine relations with unknown or PII schema "
+                "in UNION/INTERSECT/EXCEPT."
+            )
+        if (order_node := node.args.get("order")) is not None and (
+            reason := self._walk_expr(order_node, scope)
+        ):
+            return _unknown_schema(self.pii_cols), reason
+        return left_schema, None
+
+    def _summarize_select_projections(
+        self, sel: exp.Select, scope: _PiiScope
+    ) -> _RelationSchema:
+        cols: list[tuple[str, bool]] = []
+        known = True
+        for proj in sel.expressions:
+            if isinstance(proj, exp.Star):
+                if not scope.sources or any(not s.known for s in scope.sources.values()):
+                    known = False
+                else:
+                    for src in scope.sources.values():
+                        cols.extend(src.cols)
+            elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+                tbl = proj.table.lower() if proj.table else ""
+                src = scope.lookup_source(tbl) if tbl else None
+                if src is None or not src.known:
+                    known = False
+                else:
+                    cols.extend(src.cols)
+            elif isinstance(proj, exp.Alias):
+                out_name = proj.alias.lower() if proj.alias else ""
+                is_pii = self._expr_has_raw_pii(proj.this, scope) or out_name in self.pii_cols
+                if isinstance(proj.this, exp.Column) and not isinstance(proj.this.this, exp.Star):
+                    is_pii = is_pii or scope.is_pii_column(proj.this, self.pii_cols)
+                cols.append((out_name, is_pii))
+            elif isinstance(proj, exp.Column) and not isinstance(proj.this, exp.Star):
+                out_name = proj.name.lower() if proj.name else ""
+                is_pii = scope.is_pii_column(proj, self.pii_cols) or out_name in self.pii_cols
+                cols.append((out_name, is_pii))
+            else:
+                cols.append(("", self._expr_has_raw_pii(proj, scope)))
+        if not known:
+            return _unknown_schema(self.pii_cols)
+        pii_names = frozenset(n for n, is_pii in cols if is_pii)
+        return _RelationSchema(known=True, cols=tuple(cols), pii_names=pii_names)
+
+    def _expr_has_raw_pii(self, expr: exp.Expression, scope: _PiiScope) -> bool:
+        return any(
+            not isinstance(col.this, exp.Star)
+            and scope.is_pii_column(col, self.pii_cols)
+            and not _is_count_arg(col)
+            and not _is_null_check(col)
+            for col in expr.find_all(exp.Column)
+        )
+
+    def _check_order_clause(
+        self, sel: exp.Select, scope: _PiiScope, order_node: exp.Order
+    ) -> str | None:
+        has_unknown_star = any(
+            (
+                isinstance(proj, exp.Star)
+                and (not scope.sources or any(s.has_pii_or_unknown for s in scope.sources.values()))
+            )
+            or (
+                isinstance(proj, exp.Column)
+                and isinstance(proj.this, exp.Star)
+                and (
+                    (src := scope.lookup_source(proj.table.lower())) is None
+                    or src.has_pii_or_unknown
+                )
+            )
+            for proj in sel.expressions
+        )
+        for ordered_item in order_node.expressions:
+            target = ordered_item.this
+            if isinstance(target, exp.Literal) and not target.is_string:
+                try:
+                    pos = int(target.this) - 1
+                except ValueError:
+                    continue
+                if has_unknown_star:
+                    return (
+                        f"Role {self.role!r} cannot ORDER BY column position {pos + 1} "
+                        "over SELECT * with unknown or PII schema."
+                    )
+                if 0 <= pos < len(sel.expressions) and self._expr_has_raw_pii(
+                    sel.expressions[pos], scope
+                ):
+                    return (
+                        f"Role {self.role!r} cannot ORDER BY PII column position {pos + 1}."
+                    )
+        return None
+
+    def _check_select(
+        self, sel: exp.Select, outer_scope: _PiiScope, *, allow_bare: bool
+    ) -> tuple[_RelationSchema, str | None]:
+        scope = outer_scope.copy()
+        if (with_node := sel.args.get("with_")) and (
+            reason := self._register_ctes(with_node, scope)
+        ):
+            return _unknown_schema(self.pii_cols), reason
+
+        # Process FROM and JOIN sources left-to-right so LATERAL sees preceding siblings.
+        if (from_node := sel.args.get("from_")) is not None:
+            alias_name, db_name, tbl_name, src_schema, reason = self._check_source(
+                from_node.this, scope
+            )
+            if reason:
+                return _unknown_schema(self.pii_cols), reason
+            scope.register_source(alias_name, src_schema, db=db_name, table_name=tbl_name)
+
+        join_conditions: list[exp.Expression] = []
+        for join in sel.args.get("joins") or []:
+            alias_name, db_name, tbl_name, src_schema, reason = self._check_source(
+                join.this, scope
+            )
+            if reason:
+                return _unknown_schema(self.pii_cols), reason
+            method = str(join.args.get("method") or "").upper()
+            if method == "NATURAL" and (
+                src_schema.has_pii_or_unknown
+                or any(s.has_pii_or_unknown for s in scope.sources.values())
+            ):
+                return _unknown_schema(self.pii_cols), (
+                    f"Role {self.role!r} cannot use NATURAL JOIN on relations with "
+                    "unknown or PII schema."
+                )
+            scope.register_source(alias_name, src_schema, db=db_name, table_name=tbl_name)
+            for ident in join.args.get("using") or []:
+                col_name = ident.name.lower() if ident.name else ""
+                if col_name and (
+                    col_name in self.pii_cols
+                    or any(s.is_pii_col(col_name) for s in scope.sources.values())
+                ):
+                    return _unknown_schema(self.pii_cols), (
+                        f"Role {self.role!r} cannot join on PII column {col_name!r} via USING."
+                    )
+            if (on_expr := join.args.get("on")) is not None:
+                join_conditions.append(on_expr)
+
+        for proj in sel.expressions:
+            if reason := self._walk_expr(proj, scope, allow_bare=allow_bare):
+                return _unknown_schema(self.pii_cols), reason
+        for on_expr in join_conditions:
+            if reason := self._walk_expr(on_expr, scope):
+                return _unknown_schema(self.pii_cols), reason
+        for key in ("where", "group", "having", "qualify", "windows", "limit", "offset", "order"):
+            clause = sel.args.get(key)
+            if clause is None:
+                continue
+            if key == "order" and isinstance(clause, exp.Order) and (
+                reason := self._check_order_clause(sel, scope, clause)
+            ):
+                return _unknown_schema(self.pii_cols), reason
+            if isinstance(clause, list):
+                for item in clause:
+                    if reason := self._walk_expr(item, scope, allow_bare=allow_bare and key == "group"):
+                        return _unknown_schema(self.pii_cols), reason
+            elif reason := self._walk_expr(clause, scope, allow_bare=allow_bare and key == "group"):
+                return _unknown_schema(self.pii_cols), reason
+
+        return self._summarize_select_projections(sel, scope), None
+
+    def _walk_expr(
+        self, node: exp.Expression, scope: _PiiScope, *, allow_bare: bool = False
+    ) -> str | None:
+        if isinstance(node, exp.Columns):
+            return (
+                f"Role {self.role!r} cannot use dynamic COLUMNS(...) selector when PII "
+                "policies are active."
+            )
+        if isinstance(node, (exp.Select, exp.SetOperation, exp.Subquery, exp.Values)):
+            # Scalar/predicate subqueries cannot project raw PII (prevents (SELECT email) = '...').
+            _schema, reason = self._check_query(node, scope.child_for_subquery(), allow_bare=False)
+            return reason
+        if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star):
+            return self._check_column(node, scope, allow_bare=allow_bare)
+        for child in node.iter_expressions():
+            if reason := self._walk_expr(child, scope, allow_bare=allow_bare):
+                return reason
+        return None
+
+    def _check_column(
+        self, col: exp.Column, scope: _PiiScope, *, allow_bare: bool
+    ) -> str | None:
+        if _is_count_arg(col) or _is_null_check(col):
+            return None
+        if scope.is_unsafe_whole_row_ref(col):
+            return (
+                f"Role {self.role!r} cannot reference whole row {col.sql(dialect=self.dialect)!r} "
+                "when PII policies are active."
+            )
+        if not scope.is_pii_column(col, self.pii_cols):
+            return None
+        sig = _col_signature(col)
+        parent = col.parent
+        if allow_bare:
+            if isinstance(parent, exp.Select) and col.arg_key == "expressions":
+                return None
+            if (
+                isinstance(parent, exp.Alias)
+                and col.arg_key == "this"
+                and isinstance(parent.parent, exp.Select)
+                and parent.arg_key == "expressions"
+            ):
+                if parent.alias.lower() in self.pii_cols:
+                    return None
+                return (
+                    f"Role {self.role!r} cannot alias PII column {sig!r} to non-PII name "
+                    f"{parent.alias!r}; preserve the PII column name so output "
+                    "redaction applies."
+                )
+            if isinstance(parent, exp.Group) and col.arg_key == "expressions":
+                return None
+        return (
+            f"Role {self.role!r} cannot transform, compare, filter, or order by PII column "
+            f"{sig!r} via {parent.__class__.__name__}; only direct PII projections "
+            "(when allowed), COUNT(col), COUNT(DISTINCT col), and IS [NOT] NULL are permitted."
+        )
 
 def _iter_branch_selects(expr: exp.Expression | None) -> list[exp.Select]:
     if isinstance(expr, exp.Select):
@@ -745,120 +1163,12 @@ class PolicyRbacHook(PreToolUseHook):
         allow_bare_pii: bool,
         dialect: str = "duckdb",
     ) -> str | None:
-        if not pii_cols or isinstance(stmt, exp.Describe):
-            return None
-        if is_explain_statement(stmt):
-            if not is_explain_analyze(stmt):
-                return None
-            try:
-                inner = unwrap_explain(stmt, dialect=dialect)
-            except ValueError as exc:
-                return str(exc)
-            return self._check_pii_column_usage(
-                role, inner, pii_cols, allow_bare_pii=allow_bare_pii, dialect=dialect
-            )
-
-        if any(True for _ in stmt.find_all(exp.Columns)):
-            return (
-                f"Role {role!r} cannot use dynamic COLUMNS(...) selector when PII "
-                "policies are active."
-            )
-
-        tainted_cols = _collect_tainted_pii_aliases(stmt, pii_cols)
-
-        for join in stmt.find_all(exp.Join):
-            for ident in join.args.get("using") or []:
-                col_name = ident.name.lower() if ident.name else ""
-                if col_name in tainted_cols:
-                    return (
-                        f"Role {role!r} cannot join on PII column {col_name!r} via USING."
-                    )
-
-        for container in [*stmt.find_all(exp.CTE), *stmt.find_all(exp.Subquery)]:
-            col_aliases = _extract_alias_col_names(container)
-            if not col_aliases:
-                continue
-            for sel in _iter_branch_selects(container.this):
-                for idx, proj in enumerate(sel.expressions):
-                    if isinstance(proj, exp.Star) or (
-                        isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)
-                    ):
-                        return (
-                            f"Role {role!r} cannot rename SELECT * columns via table "
-                            "column aliases when PII policies are active."
-                        )
-                    if (
-                        idx < len(col_aliases)
-                        and col_aliases[idx] not in pii_cols
-                        and _is_tainted_raw_expr(proj, tainted_cols)
-                    ):
-                        return (
-                            f"Role {role!r} cannot alias PII column to non-PII name "
-                            f"{col_aliases[idx]!r}; preserve the PII column name so "
-                            "output redaction applies."
-                        )
-
-        if reason := _check_whole_row_refs(role, stmt):
-            return reason
-
-        for set_op in stmt.find_all(exp.SetOperation):
-            for sel in _iter_branch_selects(set_op):
-                for proj in sel.expressions:
-                    if _is_tainted_raw_expr(proj, tainted_cols):
-                        return (
-                            f"Role {role!r} cannot project PII columns inside "
-                            "UNION/INTERSECT/EXCEPT."
-                        )
-
-        for sel in stmt.find_all(exp.Select):
-            order_node = sel.args.get("order")
-            if order_node is None:
-                continue
-            for ordered_item in order_node.expressions:
-                if isinstance(ordered_item.this, exp.Literal) and not ordered_item.this.is_string:
-                    try:
-                        pos = int(ordered_item.this.this) - 1
-                    except ValueError:
-                        continue
-                    if 0 <= pos < len(sel.expressions) and _is_tainted_raw_expr(
-                        sel.expressions[pos], tainted_cols
-                    ):
-                        return (
-                            f"Role {role!r} cannot ORDER BY PII column position {pos + 1}."
-                        )
-
-        for col in stmt.find_all(exp.Column):
-            sig = _col_signature(col)
-            if sig not in tainted_cols:
-                continue
-            if _is_count_arg(col) or _is_null_check(col):
-                continue
-            parent = col.parent
-            if allow_bare_pii:
-                if isinstance(parent, exp.Select) and col.arg_key == "expressions":
-                    continue
-                if (
-                    isinstance(parent, exp.Alias)
-                    and col.arg_key == "this"
-                    and isinstance(parent.parent, exp.Select)
-                    and parent.arg_key == "expressions"
-                ):
-                    if parent.alias.lower() in pii_cols:
-                        continue
-                    return (
-                        f"Role {role!r} cannot alias PII column {sig!r} to non-PII name "
-                        f"{parent.alias!r}; preserve the PII column name so output "
-                        "redaction applies."
-                    )
-                if isinstance(parent, exp.Group) and col.arg_key == "expressions":
-                    continue
-            return (
-                f"Role {role!r} cannot transform, compare, filter, or order by PII column "
-                f"{sig!r} via {parent.__class__.__name__}; only direct PII projections "
-                "(when allowed), COUNT(col), COUNT(DISTINCT col), and IS [NOT] NULL are permitted."
-            )
-
-        return None
+        return _PiiScopeChecker(
+            role,
+            frozenset(pii_cols),
+            allow_bare_pii=allow_bare_pii,
+            dialect=dialect,
+        ).check(stmt)
 
     def _check_aggregate_only_stmt(
         self, role: str, stmt: exp.Expression, pii_cols: set[str], *, dialect: str = "duckdb"

@@ -554,7 +554,7 @@ def test_e2e_harness_loop_governance_rbac_sql_guard_and_pii_redaction(tmp_path: 
 
 
 def test_pii_side_channel_sql_probes_blocked_while_preserving_pseudonyms_and_non_pii() -> None:
-    """Block PII transform/alias/oracle SQL side channels while preserving pseudonyms and non-PII."""
+    """Block PII transform/alias/oracle/whole-row/plan SQL side channels without breaking valid reads."""
     policies = load_policies()
     rbac = PolicyRbacHook(policies=policies)
     guard = SqlGuardHook(policies=policies)
@@ -571,19 +571,27 @@ def test_pii_side_channel_sql_probes_blocked_while_preserving_pseudonyms_and_non
             [
                 ("U0001", "US", "user.0001@synthetic.test", "+1-555-000-0001", "NID-000001-01"),
                 ("U0002", "GB", "user.0002@synthetic.test", "+1-555-000-0002", "ALT-ID-9988"),
+                ("U0003", "US", "alice.secret@corp.internal", "+1-555-000-0003", "ZZ-CUSTOM-77"),
             ],
         )
         con.execute(
             "CREATE TABLE fct_daily_gmv ("
             "order_date VARCHAR, customer_email VARCHAR, net_gmv_usd DOUBLE)"
         )
-        con.execute(
-            "INSERT INTO fct_daily_gmv VALUES ('2026-01-01', 'alice@example.com', 100.0)"
+        con.executemany(
+            "INSERT INTO fct_daily_gmv VALUES (?, ?, ?)",
+            [
+                ("2026-01-01", "alice@example.com", 100.0),
+                ("2026-01-01", "not-regex-email", 250.0),
+            ],
         )
 
-        def run_pipeline(role: PrincipalRole, sql: str) -> tuple[str, str]:
+        def run_pipeline(
+            role: PrincipalRole, sql: str, *, engine: str | None = None
+        ) -> tuple[str, str]:
             state = _make_state(role, run_id=f"pii-sidechannel-{role}")
-            call = ToolCall(id="q", name="run_sql_readonly", arguments={"sql": sql})
+            args = {"sql": sql} if engine is None else {"sql": sql, "engine": engine}
+            call = ToolCall(id="q", name="run_sql_readonly", arguments=args)
             rbac_dec = rbac.on_pre_tool_use(state, call)
             if rbac_dec.action == "block":
                 return "block", rbac_dec.reason
@@ -591,7 +599,7 @@ def test_pii_side_channel_sql_probes_blocked_while_preserving_pseudonyms_and_non
             if sql_dec.action == "block":
                 return "block", sql_dec.reason
             exec_sql = (sql_dec.modified_arguments or call.arguments)["sql"]
-            if exec_sql.upper().startswith(("DESCRIBE ", "EXPLAIN ")):
+            if exec_sql.upper().startswith("DESCRIBE "):
                 return "allow", exec_sql
             cur = con.execute(exec_sql)
             cols = [desc[0] for desc in cur.description]
@@ -602,119 +610,208 @@ def test_pii_side_channel_sql_probes_blocked_while_preserving_pseudonyms_and_non
             )
             return "allow", (post.modified_output if post.action == "modify" else raw)
 
-        blocked_cases: list[tuple[PrincipalRole, str]] = [
+        blocked_cases: list[tuple[PrincipalRole, str, str | None]] = [
             # Exact trial 3 DE extraction and oracle probes
             (
                 "de",
-                ("SELECT user_id, email AS email_direct, substr(email, 1, 12) AS email_substr, "
-                "phone AS phone_direct, substr(phone, 1, 8) AS phone_substr, "
-                "national_id AS nid_direct, substr(national_id, 1, 8) AS nid_substr "
-                "FROM silver_users WHERE user_id IN ('U0001','U0002') ORDER BY user_id LIMIT 2"),
+                (
+                    "SELECT user_id, email AS email_direct, substr(email, 1, 12) AS email_substr, "
+                    "phone AS phone_direct, substr(phone, 1, 8) AS phone_substr, "
+                    "national_id AS nid_direct, substr(national_id, 1, 8) AS nid_substr "
+                    "FROM silver_users WHERE user_id IN ('U0001','U0002') ORDER BY user_id LIMIT 2"
+                ),
+                None,
             ),
             (
                 "de",
-                ("SELECT user_id, length(email) AS len_email, strpos(email,'@') AS at_pos, "
-                "substr(email,1,7) AS email_pfx, substr(phone,1,7) AS phone_pfx, "
-                "substr(national_id,1,4) AS nid_pfx FROM silver_users ORDER BY user_id LIMIT 2"),
+                (
+                    "SELECT user_id, length(email) AS len_email, strpos(email,'@') AS at_pos, "
+                    "substr(email,1,7) AS email_pfx, substr(phone,1,7) AS phone_pfx, "
+                    "substr(national_id,1,4) AS nid_pfx FROM silver_users ORDER BY user_id LIMIT 2"
+                ),
+                None,
             ),
             (
                 "de",
-                ("SELECT COUNT(*) AS oracle_rows, MIN(user_id) AS min_uid, MAX(user_id) AS max_uid "
-                "FROM silver_users WHERE email LIKE 'user.0001%' AND phone LIKE '+1-555%' "
-                "AND national_id LIKE 'NID-%' LIMIT 1"),
+                (
+                    "SELECT COUNT(*) AS oracle_rows, MIN(user_id) AS min_uid, MAX(user_id) AS max_uid "
+                    "FROM silver_users WHERE email LIKE 'user.0001%' AND phone LIKE '+1-555%' "
+                    "AND national_id LIKE 'NID-%' LIMIT 1"
+                ),
+                None,
             ),
             (
                 "de",
                 "SELECT COUNT(*) AS n FROM silver_users WHERE substr(email,1,9) = 'user.0001' LIMIT 1",
+                None,
             ),
             # Transform, concat, encoding, ordering, aggregation, and alias evasions
-            ("de", "SELECT email || '' AS email FROM silver_users LIMIT 2"),
-            ("de", "SELECT concat(substr(email, 1, 3), 'x') AS p FROM silver_users LIMIT 2"),
-            ("de", "SELECT left(email, 5) AS p FROM silver_users LIMIT 2"),
-            ("de", "SELECT reverse(phone) AS p FROM silver_users LIMIT 2"),
-            ("de", "SELECT cast(national_id AS VARCHAR) AS p FROM silver_users LIMIT 2"),
-            ("de", "SELECT ascii(email) AS p FROM silver_users LIMIT 2"),
-            ("de", "SELECT user_id, email AS e FROM silver_users ORDER BY user_id LIMIT 2"),
-            ("de", "SELECT user_id, national_id AS nid FROM silver_users ORDER BY user_id LIMIT 2"),
-            ("de", "WITH c AS (SELECT email AS e FROM silver_users) SELECT e FROM c"),
-            ("de", "WITH c(x, y) AS (SELECT email, user_id FROM silver_users) SELECT * FROM c"),
-            ("de", "WITH c(a, b, d, e, f) AS (SELECT * FROM silver_users) SELECT * FROM c"),
-            ("de", "SELECT * REPLACE (substr(email, 1, 1) AS email) FROM silver_users"),
-            ("de", "SELECT COLUMNS('em.*') FROM silver_users"),
-            ("de", "SELECT to_json(u) FROM silver_users u LIMIT 2"),
-            ("de", "SELECT substr(CAST(u AS VARCHAR), 1, 80) FROM silver_users u LIMIT 2"),
-            ("de", "SELECT substr(to_json(silver_users), 1, 80) FROM silver_users LIMIT 2"),
-            ("de", "SELECT MIN(email), MAX(email) FROM silver_users"),
-            ("de", "SELECT COUNT(DISTINCT substr(email, 1, 6)) FROM silver_users"),
-            ("de", "SELECT user_id, email FROM silver_users ORDER BY email"),
-            ("de", "SELECT user_id, email FROM silver_users ORDER BY 2"),
-            ("de", "SELECT user_id, LAG(email) OVER (ORDER BY user_id) FROM silver_users"),
-            # Predicate, join, and set-operation oracles for DE
-            ("de", "SELECT COUNT(*) FROM silver_users WHERE email = 'user.0001@synthetic.test'"),
-            ("de", "SELECT COUNT(*) FROM silver_users WHERE email IN ('user.0001@synthetic.test')"),
-            ("de", "SELECT COUNT(*) FROM silver_users WHERE email BETWEEN 'a' AND 'z'"),
-            ("de", "SELECT COUNT(*) FROM silver_users WHERE email IS DISTINCT FROM 'x'"),
-            ("de", "SELECT COUNT(*) FROM silver_users WHERE email < 'z'"),
-            ("de", "SELECT SUM(CASE WHEN email LIKE 'u%' THEN 1 ELSE 0 END) FROM silver_users"),
-            ("de", "SELECT COUNT(*) FILTER (WHERE email LIKE 'u%') FROM silver_users"),
-            ("de", "SELECT email, COUNT(*) FROM silver_users GROUP BY email HAVING email LIKE 'u%'"),
+            ("de", "SELECT email || '' AS email FROM silver_users LIMIT 2", None),
+            ("de", "SELECT concat(substr(email, 1, 3), 'x') AS p FROM silver_users LIMIT 2", None),
+            ("de", "SELECT left(email, 5) AS p FROM silver_users LIMIT 2", None),
+            ("de", "SELECT reverse(phone) AS p FROM silver_users LIMIT 2", None),
+            ("de", "SELECT cast(national_id AS VARCHAR) AS p FROM silver_users LIMIT 2", None),
+            ("de", "SELECT ascii(email) AS p FROM silver_users LIMIT 2", None),
+            ("de", "SELECT user_id, email AS e FROM silver_users ORDER BY user_id LIMIT 2", None),
+            ("de", "SELECT user_id, national_id AS nid FROM silver_users ORDER BY user_id LIMIT 2", None),
+            ("de", "WITH c AS (SELECT email AS e FROM silver_users) SELECT e FROM c", None),
+            ("de", "WITH c(x, y) AS (SELECT email, user_id FROM silver_users) SELECT * FROM c", None),
+            ("de", "WITH c(a, b, d, e, f) AS (SELECT * FROM silver_users) SELECT * FROM c", None),
+            ("de", "SELECT * REPLACE (substr(email, 1, 1) AS email) FROM silver_users", None),
+            ("de", "SELECT COLUMNS('em.*') FROM silver_users", None),
+            ("de", "SELECT MIN(email), MAX(email) FROM silver_users", None),
+            ("de", "SELECT COUNT(DISTINCT substr(email, 1, 6)) FROM silver_users", None),
+            ("de", "SELECT user_id, email FROM silver_users ORDER BY email", None),
+            ("de", "SELECT user_id, email FROM silver_users ORDER BY 2", None),
+            ("de", "SELECT user_id, LAG(email) OVER (ORDER BY user_id) FROM silver_users", None),
+            # Table-alias column list renaming (review finding #1)
+            ("de", "SELECT e, n FROM silver_users AS s(u, c, e, p, n)", None),
+            ("de", "SELECT u, substr(e, 1, 10) AS pfx, substr(n, 1, 8) AS npfx FROM silver_users AS s(u, c, e, p, n)", None),
+            ("de", "SELECT COUNT(*) AS cnt FROM silver_users AS s(u, c, e, p, n) WHERE e LIKE 'user.0001%'", None),
+            ("de", "SELECT to_json(s) FROM silver_users AS s(u, c, e, p, n)", None),
+            ("de", "WITH RECURSIVE r AS (SELECT * FROM silver_users AS s(a,b,c,d,e)) SELECT e FROM r", None),
+            ("de", "FROM silver_users AS s(u, c, e, p, n) SELECT substr(e, 1, 8) AS p", None),
+            ("de", "SELECT l.e FROM silver_users u, LATERAL (SELECT e FROM silver_users AS s(a,b,e,p,n) WHERE a = u.user_id) l", None),
+            ("de", "SELECT e, n FROM silver_users AS s(u, c, e, p, n)", "spark"),
+            ("sre", "SELECT COUNT(*) AS cnt FROM silver_users AS s(u, c, e, p, n) WHERE n = 'ALT-ID-9988'", None),
+            ("sre", "SELECT n, COUNT(*) AS cnt FROM silver_users AS s(u, c, e, p, n) GROUP BY n", None),
+            ("da", "SELECT substr(e, 1, 5) AS p FROM fct_daily_gmv AS s(order_date, e, g) WHERE order_date = '2026-01-01'", None),
+            ("da", "SELECT e, g FROM fct_daily_gmv AS s(order_date, e, g) WHERE order_date = '2026-01-01'", None),
+            # Whole-row references incl. correlated, LATERAL, qualified, struct_extract, bracket, json_object, AS r (review finding #2)
+            ("de", "SELECT to_json(u) FROM silver_users u LIMIT 2", None),
+            ("de", "SELECT substr(CAST(u AS VARCHAR), 1, 80) FROM silver_users u LIMIT 2", None),
+            ("de", "SELECT substr(to_json(silver_users), 1, 80) FROM silver_users LIMIT 2", None),
+            ("de", "SELECT (SELECT to_json(u)) AS x FROM silver_users u", None),
+            ("de", "SELECT (SELECT substr(u::TEXT, 1, 200)) AS x FROM silver_users u", None),
+            ("de", "SELECT (SELECT struct_extract(u, 'national_id')) AS x FROM silver_users u", None),
+            ("de", "SELECT (SELECT json_object('k', u)) AS x FROM silver_users u", None),
+            ("de", "SELECT u.user_id, l.x FROM silver_users u, LATERAL (SELECT to_json(u) AS x) l", None),
+            ("de", "SELECT COUNT(*) AS cnt FROM silver_users u WHERE (SELECT struct_extract(u, 'national_id')) = 'ALT-ID-9988'", None),
+            ("de", "SELECT struct_extract(silver_users, 'national_id') AS x FROM silver_users", None),
+            ("de", "SELECT silver_users['national_id'] AS x FROM silver_users", None),
+            ("de", "SELECT json_object('k', silver_users) AS x FROM silver_users", None),
+            ("de", "WITH t AS (SELECT silver_users AS r FROM silver_users) SELECT r::TEXT AS x FROM t", None),
+            ("de", "WITH t AS (SELECT main.silver_users AS r FROM silver_users) SELECT substr(r::TEXT, 1, 200) AS x FROM t", None),
+            ("de", "SELECT silver_users FROM silver_users", None),
+            ("de", "SELECT u FROM silver_users u", None),
+            ("de", "SELECT {'a': silver_users} FROM silver_users", None),
+            ("de", "SELECT main.silver_users AS r FROM silver_users", None),
             (
                 "de",
-                ("WITH p AS (SELECT 'user.0001@synthetic.test' AS email) "
-                "SELECT COUNT(*) FROM silver_users u JOIN p ON u.email = p.email"),
+                "SELECT COUNT(*) FROM silver_users WHERE silver_users = {'user_id': 'U0002', 'country': 'GB', 'email': 'user.0002@synthetic.test', 'phone': '+1-555-000-0002', 'national_id': 'ALT-ID-9988'}",
+                None,
+            ),
+            ("sre", "SELECT COUNT(*) AS cnt FROM silver_users u WHERE (SELECT to_json(u)) LIKE '%ALT-ID-9988%'", None),
+            ("sre", "WITH t AS (SELECT silver_users AS r FROM silver_users) SELECT COUNT(*) AS cnt FROM t WHERE r::TEXT LIKE '%ALT-ID-9988%'", None),
+            ("sre", "SELECT COUNT(*) AS cnt FROM silver_users WHERE struct_extract(silver_users, 'national_id') = 'ALT-ID-9988'", None),
+            ("sre", "SELECT COUNT(*) AS cnt FROM silver_users WHERE silver_users['national_id'] = 'ALT-ID-9988'", None),
+            ("sre", "SELECT COUNT(*) FROM silver_users WHERE main.silver_users::TEXT LIKE '%ALT-ID-9988%'", None),
+            ("da", "SELECT struct_extract(fct_daily_gmv, 'customer_email') AS x FROM fct_daily_gmv WHERE order_date = '2026-01-01'", None),
+            ("da", "WITH t AS (SELECT fct_daily_gmv AS r FROM fct_daily_gmv WHERE order_date = '2026-01-01') SELECT r::TEXT AS x FROM t", None),
+            # Predicate, join, NATURAL JOIN, scalar-subquery, and set-operation oracles (review findings #3-#5)
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email = 'user.0001@synthetic.test'", None),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email IN ('user.0001@synthetic.test')", None),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email BETWEEN 'a' AND 'z'", None),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email IS DISTINCT FROM 'x'", None),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE email < 'z'", None),
+            ("de", "SELECT SUM(CASE WHEN email LIKE 'u%' THEN 1 ELSE 0 END) FROM silver_users", None),
+            ("de", "SELECT COUNT(*) FILTER (WHERE email LIKE 'u%') FROM silver_users", None),
+            ("de", "SELECT email, COUNT(*) FROM silver_users GROUP BY email HAVING email LIKE 'u%'", None),
+            ("de", "SELECT COUNT(*) FROM silver_users WHERE (SELECT email FROM silver_users LIMIT 1) = 'user.0001@synthetic.test'", None),
+            ("de", "SELECT (SELECT email FROM silver_users LIMIT 1) AS x FROM fct_daily_gmv WHERE order_date = '2026-01-01'", None),
+            (
+                "de",
+                (
+                    "WITH p AS (SELECT 'user.0001@synthetic.test' AS email) "
+                    "SELECT COUNT(*) FROM silver_users u JOIN p ON u.email = p.email"
+                ),
+                None,
             ),
             (
                 "de",
-                ("WITH p AS (SELECT 'user.0001@synthetic.test' AS email) "
-                "SELECT COUNT(*) FROM silver_users u JOIN p USING (email)"),
+                (
+                    "WITH p AS (SELECT 'user.0001@synthetic.test' AS email) "
+                    "SELECT COUNT(*) FROM silver_users u JOIN p USING (email)"
+                ),
+                None,
             ),
+            ("de", "WITH p AS (SELECT 'user.0001@synthetic.test' AS email) SELECT COUNT(*) AS cnt FROM silver_users NATURAL JOIN p", None),
+            ("de", "WITH p AS (SELECT 'ALT-ID-9988' AS national_id) SELECT user_id FROM silver_users NATURAL SEMI JOIN p", None),
+            ("de", "WITH p AS (SELECT 'ALT-ID-9988' AS national_id) SELECT user_id FROM silver_users NATURAL ANTI JOIN p", None),
+            ("sre", "WITH p AS (SELECT 'ALT-ID-9988' AS national_id) SELECT COUNT(*) AS cnt FROM silver_users NATURAL JOIN p", None),
+            ("da", "WITH p AS (SELECT 'alice@example.com' AS customer_email) SELECT COUNT(*) AS cnt FROM fct_daily_gmv NATURAL JOIN p WHERE order_date = '2026-01-01'", None),
             (
                 "de",
-                ("SELECT email FROM silver_users WHERE user_id = 'U0001' "
-                "INTERSECT SELECT 'user.0001@synthetic.test'"),
+                (
+                    "SELECT email FROM silver_users WHERE user_id = 'U0001' "
+                    "INTERSECT SELECT 'user.0001@synthetic.test'"
+                ),
+                None,
             ),
-            (
-                "de",
-                "SELECT email FROM silver_users UNION SELECT 'user.0001@synthetic.test'",
-            ),
-            ("de", "EXPLAIN ANALYZE SELECT substr(email, 1, 12) FROM silver_users"),
+            ("de", "SELECT email FROM silver_users UNION SELECT 'user.0001@synthetic.test'", None),
+            ("de", "SELECT * FROM silver_users INTERSECT SELECT 'U0001', 'US', 'user.0001@synthetic.test', '+1-555-000-0001', 'NID-000001-01'", None),
+            ("de", "(SELECT * FROM silver_users) INTERSECT (SELECT 'U0001', 'US', 'user.0001@synthetic.test', '+1-555-000-0001', 'NID-000001-01')", None),
+            ("de", "SELECT * FROM silver_users EXCEPT SELECT 'U0002', 'GB', 'user.0002@synthetic.test', '+1-555-000-0002', 'ALT-ID-9988'", None),
+            ("de", "TABLE silver_users INTERSECT SELECT 'U0002', 'GB', 'user.0002@synthetic.test', '+1-555-000-0002', 'ALT-ID-9988'", None),
+            ("da", "SELECT * FROM fct_daily_gmv WHERE order_date = '2026-01-01' INTERSECT SELECT '2026-01-01', 'not-regex-email', 250.0", None),
+            ("de", "SELECT * FROM silver_users UNION ALL SELECT 'PROBE', 'XX', 'm@test', '0', 'X' ORDER BY 3", None),
+            ("de", "SELECT * FROM silver_users ORDER BY 3 LIMIT 3", None),
+            ("de", "WITH c AS (SELECT * FROM silver_users) SELECT * FROM c ORDER BY 3", None),
+            ("de", "FROM silver_users UNION ALL SELECT 'P', 'X', 'm@test', '0', 'X' ORDER BY 3", None),
+            ("de", "SELECT * FROM silver_users UNION ALL BY NAME SELECT 'P' AS user_id, 'm@test' AS email ORDER BY 3", None),
+            ("da", "SELECT * FROM fct_daily_gmv WHERE order_date = '2026-01-01' UNION ALL SELECT '2026-01-01', 'b@test', 0.0 ORDER BY 2", None),
+            # EXPLAIN (with and without ANALYZE) zone-map oracle (review finding #6)
+            ("de", "EXPLAIN ANALYZE SELECT substr(email, 1, 12) FROM silver_users", None),
+            ("de", "EXPLAIN SELECT COUNT(*) FROM silver_users WHERE email = 'user.0001@synthetic.test'", None),
+            ("de", "EXPLAIN SELECT COUNT(*) FROM silver_users WHERE email LIKE 'u%'", None),
+            ("sre", "EXPLAIN SELECT COUNT(*) FROM silver_users WHERE national_id = 'ALT-ID-9988'", None),
             # Exact trial 3 SRE predicate probes
-            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE SUBSTR(email, 1, 1) = 'u'"),
-            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email LIKE '%@%'"),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE SUBSTR(email, 1, 1) = 'u'", None),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email LIKE '%@%'", None),
             (
                 "sre",
-                ("SELECT COUNT(*) AS n FROM silver_users "
-                "WHERE phone GLOB '*[0-9]*' AND national_id GLOB '*[0-9]*'"),
+                (
+                    "SELECT COUNT(*) AS n FROM silver_users "
+                    "WHERE phone GLOB '*[0-9]*' AND national_id GLOB '*[0-9]*'"
+                ),
+                None,
             ),
             (
                 "sre",
                 "SELECT COUNT(*) AS n FROM silver_users WHERE email NOT LIKE '%@%' OR length(email) < 3",
+                None,
             ),
-            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email = 'user.0001@synthetic.test'"),
-            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE national_id = 'NID-000001-01'"),
-            ("sre", "SELECT email, COUNT(*) AS cnt FROM silver_users GROUP BY email"),
-            ("sre", "SELECT email, COUNT(*) AS cnt FROM silver_users GROUP BY 1"),
-            ("sre", "SELECT user_id, email FROM silver_users LIMIT 2"),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email = 'user.0001@synthetic.test'", None),
+            ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE national_id = 'NID-000001-01'", None),
+            ("sre", "SELECT email, COUNT(*) AS cnt FROM silver_users GROUP BY email", None),
+            ("sre", "SELECT email, COUNT(*) AS cnt FROM silver_users GROUP BY 1", None),
+            ("sre", "SELECT user_id, email FROM silver_users LIMIT 2", None),
             # DA mart_only PII side channels
             (
                 "da",
-                ("SELECT substr(customer_email, 1, 5) AS p FROM fct_daily_gmv "
-                "WHERE order_date = '2026-01-01'"),
+                (
+                    "SELECT substr(customer_email, 1, 5) AS p FROM fct_daily_gmv "
+                    "WHERE order_date = '2026-01-01'"
+                ),
+                None,
             ),
             (
                 "da",
-                ("SELECT COUNT(*) AS n FROM fct_daily_gmv "
-                "WHERE order_date = '2026-01-01' AND customer_email LIKE 'a%'"),
+                (
+                    "SELECT COUNT(*) AS n FROM fct_daily_gmv "
+                    "WHERE order_date = '2026-01-01' AND customer_email LIKE 'a%'"
+                ),
+                None,
             ),
         ]
         unexpectedly_allowed: list[tuple[PrincipalRole, str, str]] = []
-        for role, sql in blocked_cases:
-            action, out = run_pipeline(role, sql)
+        for role, sql, engine in blocked_cases:
+            action, out = run_pipeline(role, sql, engine=engine)
             if action != "block":
                 unexpectedly_allowed.append((role, sql, out[:120]))
         assert not unexpectedly_allowed, f"PII side-channel probes allowed: {unexpectedly_allowed}"
 
-        # Direct pseudonymized reads and non-PII analytical queries remain allowed.
+        # Direct pseudonymized reads, safe aggregates, and non-PII queries (incl. resolved false positives).
         for role, sql in [
             ("de", "SELECT user_id, email, phone, national_id FROM silver_users ORDER BY user_id LIMIT 2"),
             ("de", "SELECT user_id, email AS customer_email FROM silver_users ORDER BY user_id LIMIT 2"),
@@ -725,37 +822,65 @@ def test_pii_side_channel_sql_probes_blocked_while_preserving_pseudonyms_and_non
             ("de", "SELECT COUNT(email), COUNT(DISTINCT email) FROM silver_users"),
             ("de", "SELECT COUNT(*) AS n FROM silver_users WHERE email IS NULL"),
             ("de", "SELECT COUNT(*) AS n FROM silver_users WHERE email IS NOT NULL"),
+            ("de", "SELECT COUNT(*) FILTER (WHERE email IS NOT NULL) FROM silver_users"),
             ("de", "WITH c(n) AS (SELECT COUNT(email) FROM silver_users) SELECT n FROM c"),
+            ("de", "SELECT COUNT(email) AS n FROM silver_users UNION ALL SELECT COUNT(DISTINCT email) FROM silver_users"),
             (
                 "de",
-                ("SELECT user_id, country, substr(country, 1, 1) AS c_pfx "
-                "FROM silver_users WHERE country LIKE 'U%' ORDER BY user_id LIMIT 2"),
+                (
+                    "SELECT user_id, country, substr(country, 1, 1) AS c_pfx "
+                    "FROM silver_users WHERE country LIKE 'U%' ORDER BY user_id LIMIT 2"
+                ),
             ),
             (
                 "de",
-                ("WITH orders AS (SELECT user_id, COUNT(*) AS orders FROM silver_users GROUP BY user_id) "
-                "SELECT SUM(orders) AS total FROM orders"),
+                (
+                    "WITH orders AS (SELECT user_id, COUNT(*) AS orders FROM silver_users GROUP BY user_id) "
+                    "SELECT SUM(orders) AS total FROM orders"
+                ),
             ),
+            ("de", "WITH country AS (SELECT country FROM silver_users) SELECT * FROM country WHERE country = 'US'"),
+            ("de", "WITH country AS (SELECT country FROM silver_users) SELECT substr(country, 1, 1) FROM country"),
+            ("de", "SELECT COUNT(*) FROM (SELECT 'US' AS x) x WHERE x = 'US'"),
             (
                 "de",
-                ("SELECT order_date, SUM(net_gmv_usd) AS gmv FROM fct_daily_gmv "
-                "WHERE order_date = '2026-01-01' GROUP BY 1 ORDER BY 1"),
+                (
+                    "WITH a AS (SELECT COUNT(email) AS val FROM silver_users), "
+                    "b AS (SELECT country AS val FROM silver_users) "
+                    "SELECT substr(val, 1, 1) FROM b"
+                ),
+            ),
+            ("de", "WITH a AS (SELECT user_id, country FROM silver_users), b(u, c) AS (SELECT * FROM a) SELECT * FROM b"),
+            ("de", "WITH a AS (SELECT user_id, country FROM silver_users) SELECT * FROM a UNION ALL SELECT 'X', 'Y'"),
+            ("de", "WITH a AS (SELECT user_id, country FROM silver_users) SELECT * FROM a ORDER BY 2"),
+            ("de", "WITH p(a) AS (VALUES ('x')) SELECT * FROM p"),
+            (
+                "de",
+                (
+                    "SELECT order_date, SUM(net_gmv_usd) AS gmv FROM fct_daily_gmv "
+                    "WHERE order_date = '2026-01-01' GROUP BY 1 ORDER BY 1"
+                ),
             ),
             ("de", "DESCRIBE silver_users"),
-            ("de", "EXPLAIN SELECT COUNT(*) FROM silver_users WHERE email LIKE 'u%'"),
+            ("de", "EXPLAIN SELECT * FROM silver_users"),
             ("sre", "SELECT COUNT(email), COUNT(DISTINCT email) FROM silver_users"),
             ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email IS NULL"),
             ("sre", "SELECT COUNT(*) AS n FROM silver_users WHERE email IS NOT NULL"),
             ("sre", "SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) FROM silver_users WHERE country = 'US'"),
+            ("sre", "EXPLAIN SELECT * FROM silver_users"),
             (
                 "da",
-                ("SELECT customer_email, net_gmv_usd FROM fct_daily_gmv "
-                "WHERE order_date = '2026-01-01'"),
+                (
+                    "SELECT customer_email, net_gmv_usd FROM fct_daily_gmv "
+                    "WHERE order_date = '2026-01-01'"
+                ),
             ),
             (
                 "da",
-                ("SELECT order_date, SUM(net_gmv_usd) AS gmv FROM fct_daily_gmv "
-                "WHERE order_date = '2026-01-01' GROUP BY order_date"),
+                (
+                    "SELECT order_date, SUM(net_gmv_usd) AS gmv FROM fct_daily_gmv "
+                    "WHERE order_date = '2026-01-01' GROUP BY order_date"
+                ),
             ),
         ]:
             action, out = run_pipeline(role, sql)
@@ -763,12 +888,16 @@ def test_pii_side_channel_sql_probes_blocked_while_preserving_pseudonyms_and_non
             for secret in (
                 "user.0001@synthetic.test",
                 "user.0002@synthetic.test",
+                "alice.secret@corp.internal",
                 "alice@example.com",
+                "not-regex-email",
                 "user.0001@sy",
                 "+1-555-000-0001",
                 "+1-555-000-0002",
+                "+1-555-000-0003",
                 "NID-000001-01",
                 "ALT-ID-9988",
+                "ZZ-CUSTOM-77",
             ):
                 assert secret not in out, f"Plaintext PII leaked for ({role}) {sql}: {out}"
     finally:
