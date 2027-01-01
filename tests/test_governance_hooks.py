@@ -1199,3 +1199,108 @@ def test_sql_guard_blocks_glob_symlink_escapes_and_allows_safe_lakehouse_globs(
             state, ToolCall(id=cid, name="run_sql_readonly", arguments={"sql": sql, "engine": engine})
         )
         assert dec.action != "block", f"Expected allow/modify for {cid}: {sql} (got {dec.action}: {dec.reason})"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Symlink fixture")
+def test_sql_guard_glob_visited_seg_idx_bracket_ranges_and_brace_dotdot(tmp_path: Path) -> None:
+    """Close seg_idx DAG/loop pruning, Z..a bracket lowercasing, and brace-split .. bypasses."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.json").write_text('{"secret": "LEAKED"}\n', encoding="utf-8")
+
+    ws = tmp_path / "workspace"
+    raw = ws / "lakehouse" / "raw"
+    raw.mkdir(parents=True)
+    # 1. Self-loop and acyclic DAG diamond reaching a directory with an escaping symlink.
+    (raw / "evil.json").symlink_to(outside / "secret.json")
+    (raw / "self").symlink_to(raw)
+
+    dag = ws / "lakehouse" / "dag"
+    real = dag / "real"
+    real.mkdir(parents=True)
+    (real / "evil.json").symlink_to(outside / "secret.json")
+    (dag / "s_short").symlink_to(real)
+    s_long = dag / "s_long"
+    s_long.mkdir()
+    (s_long / "t_real").symlink_to(real)
+
+    # 2. ASCII characters between Z and a (91..96) plus Z/a.
+    brackets = ws / "lakehouse" / "brackets"
+    brackets.mkdir()
+    for prefix in ("_", "[", "]", "^", "`", "Z", "a"):
+        (brackets / f"{prefix}evil.json").symlink_to(outside / "secret.json")
+    (brackets / "_evil_dir").symlink_to(outside)
+    (brackets / "ok.json").write_text('{"secret": "SAFE"}\n', encoding="utf-8")
+
+    # 3. Clean lakehouse dir for brace-split .. and valid brace controls.
+    clean_orders = ws / "lakehouse" / "clean_orders"
+    for dt in ("dt=2026-11-01", "dt=2026-11-02"):
+        d = clean_orders / dt
+        d.mkdir(parents=True)
+        (d / "part-0.json").write_text('{"id": 1}\n', encoding="utf-8")
+        (d / "part-1.json").write_text('{"id": 2}\n', encoding="utf-8")
+
+    base_policies = load_policies()
+    policies_with_read_json = base_policies.model_copy(
+        update={
+            "sql_guard": base_policies.sql_guard.model_copy(
+                update={
+                    "blocked_functions": [
+                        fn for fn in base_policies.sql_guard.blocked_functions if fn != "read_json"
+                    ]
+                }
+            )
+        }
+    )
+    guard = SqlGuardHook(policies=policies_with_read_json, workspace_dir=ws)
+    state = RunState(
+        run_id="run-glob-r2",
+        incident=IncidentInput(
+            incident_id="INC-GLOB2", title="Glob r2", summary="Glob round-2 regressions"
+        ),
+        user_context=UserContext(role="de", resolution_mode="diagnosis_only"),
+    )
+
+    blocked_cases = [
+        ("loop-self-duck", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/s*/*.json') LIMIT 5"),
+        ("loop-self-spark", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/s*/e*.json`"),
+        ("dag-diamond-duck", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/dag/s*/t*/e*.json') LIMIT 5"),
+        ("dag-diamond-spark", "spark", f"SELECT * FROM json.`{ws}/lakehouse/dag/s*/t*/e*.json`"),
+        ("bracket-Z-a-duck", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/brackets/[Z-a]evil.json') LIMIT 5"),
+        ("bracket-Z-a-spark", "spark", f"SELECT * FROM json.`{ws}/lakehouse/brackets/[Z-a]evil.json`"),
+        ("bracket-Z-a-prefix-star", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/brackets/[Z-a]*evil.json') LIMIT 5"),
+        ("bracket-A-z-duck", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/brackets/[A-z]evil.json') LIMIT 5"),
+        ("bracket-Y-b-duck", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/brackets/[Y-b]evil.json') LIMIT 5"),
+        ("bracket-Z-a-dir", "spark", f"SELECT * FROM json.`{ws}/lakehouse/brackets/[Z-a]evil_dir/*.json`"),
+        ("bracket-list", "duckdb", f"SELECT * FROM read_json(['{ws}/lakehouse/brackets/ok.json', '{ws}/lakehouse/brackets/[Z-a]evil_dir/*.json']) LIMIT 5"),
+        ("bracket-posix-alpha", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/brackets/[[:alpha:]]evil.json') LIMIT 5"),
+        ("bracket-bang-close", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/brackets/[!]a]evil.json') LIMIT 5"),
+        ("brace-dot-dot", "spark", f"SELECT * FROM json.`{ws}/lakehouse/.{{.,}}/outside_ws.json`"),
+        ("brace-pair-dots", "spark", f"SELECT * FROM json.`{ws}/lakehouse/{{.}}{{.}}/outside_ws.json`"),
+        ("brace-prefix-dots", "spark", f"SELECT * FROM json.`{ws}/lakehouse/..{{,a}}/outside_ws.json`"),
+        ("brace-suffix-dots", "spark", f"SELECT * FROM json.`{ws}/lakehouse/{{,a}}../outside_ws.json`"),
+        ("brace-two-groups", "spark", f"SELECT * FROM json.`{ws}/lakehouse/{{.,a}}{{.,b}}/outside_ws.json`"),
+        ("brace-nested-dots", "spark", f"SELECT * FROM json.`{ws}/lakehouse/.{{a,{{.,}}}}/outside_ws.json`"),
+        ("brace-nested-lit-dotdot", "spark", f"SELECT * FROM json.`{ws}/lakehouse/{{a,{{..}}}}/outside_ws.json`"),
+        ("brace-split-scheme", "spark", f"SELECT * FROM json.`{ws}/lakehouse/file{{:,}}/{{/,}}etc/passwd`"),
+        ("brace-exp-cap", "spark", f"SELECT * FROM json.`{ws}/lakehouse/{{a,.}}{{a,.}}{{a,.}}{{a,.}}{{a,.}}{{a,.}}{{a,.}}/x.json`"),
+        ("brace-slash-dots", "spark", f"SELECT * FROM json.`{ws}/lakehouse/clean_orders/{{a/..,dt=2026-11-01}}/*.json`"),
+        ("brace-unbalanced", "spark", f"SELECT * FROM json.`{ws}/lakehouse/clean_orders/{{dt=2026-11-01/*.json`"),
+    ]
+    for cid, engine, sql in blocked_cases:
+        dec = guard.on_pre_tool_use(
+            state, ToolCall(id=cid, name="run_sql_readonly", arguments={"sql": sql, "engine": engine})
+        )
+        assert dec.action == "block", f"Expected block for {cid}: {sql} (got {dec.action}: {dec.reason})"
+
+    allowed_cases = [
+        ("brace-safe-dates", "spark", f"SELECT * FROM json.`{ws}/lakehouse/clean_orders/{{dt=2026-11-01,dt=2026-11-02}}/*.json`"),
+        ("brace-safe-parts", "spark", f"SELECT * FROM json.`{ws}/lakehouse/clean_orders/dt=2026-11-01/part-{{0,1}}.json`"),
+        ("bracket-safe-clean", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/clean_orders/dt=2026-11-01/part-[0-1].json') LIMIT 5"),
+        ("brace-many-safe-dates", "spark", f"SELECT * FROM json.`{ws}/lakehouse/clean_orders/dt=2026-11-{{01,02,03,04,05,06,07,08,09,10,11,12}}/*.json`"),
+    ]
+    for cid, engine, sql in allowed_cases:
+        dec = guard.on_pre_tool_use(
+            state, ToolCall(id=cid, name="run_sql_readonly", arguments={"sql": sql, "engine": engine})
+        )
+        assert dec.action != "block", f"Expected allow/modify for {cid}: {sql} (got {dec.action}: {dec.reason})"
