@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 import duckdb
+import pytest
 
 from src.adapters.base import LakehousePaths
 from src.adapters.duckdb_adapter import DuckDBAdapter
@@ -1095,3 +1097,105 @@ def test_pii_positional_col_modified_star_sample_distinct_ordinal_and_collate_bl
     assert decide("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a CROSS JOIN (SELECT country AS c2 FROM silver_users) ORDER BY 3") == "allow"
     assert decide("de", "SELECT COUNT(*) FROM silver_users WHERE EXISTS (SELECT * FROM silver_users u WHERE u.country = 'US')") == "allow"
     assert decide("de", "SELECT COUNT(*) FROM silver_users WHERE EXISTS (SELECT * FROM silver_users u WHERE u.email LIKE 'a%')") == "block"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Symlink fixture")
+def test_sql_guard_blocks_glob_symlink_escapes_and_allows_safe_lakehouse_globs(
+    tmp_path: Path,
+) -> None:
+    """Block DuckDB and Spark glob patterns that traverse symlinks outside workspace/lakehouse/."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.json").write_text('{"secret": 1}\n', encoding="utf-8")
+    (outside / "secret.parquet").write_text("secret", encoding="utf-8")
+
+    ws = tmp_path / "workspace"
+    raw = ws / "lakehouse" / "raw"
+    orders = raw / "orders"
+    nested = orders / "dt=2026-11-07"
+    nested.mkdir(parents=True)
+    (orders / "part-0.json").write_text('{"id": 1}\n', encoding="utf-8")
+    (orders / "part-0.parquet").write_text("ok", encoding="utf-8")
+    (nested / "part-1.json").write_text('{"id": 2}\n', encoding="utf-8")
+
+    # Escaping directory symlink, escaping file symlink, and valid internal symlink.
+    (raw / "evil_link").symlink_to(outside)
+    (orders / "bad_file.json").symlink_to(outside / "secret.json")
+    (raw / "orders_alias").symlink_to(orders)
+    # Unrelated escaping file symlink with a different extension.
+    (raw / "safe_ext").mkdir()
+    (raw / "safe_ext" / "ok.json").write_text('{"id": 3}\n', encoding="utf-8")
+    (raw / "safe_ext" / "unrelated.csv").symlink_to(outside / "secret.json")
+    # Internal symlink pointing to a subdirectory that itself holds an escaping symlink.
+    hidden_evil = ws / "lakehouse" / "hidden_evil"
+    hidden_evil.mkdir()
+    (hidden_evil / "leak.json").symlink_to(outside / "secret.json")
+    (raw / "chain_dir").symlink_to(hidden_evil)
+
+    base_policies = load_policies()
+    policies_with_file_funcs = base_policies.model_copy(
+        update={
+            "sql_guard": base_policies.sql_guard.model_copy(
+                update={
+                    "blocked_functions": [
+                        fn
+                        for fn in base_policies.sql_guard.blocked_functions
+                        if fn not in {"read_json", "read_parquet"}
+                    ]
+                }
+            )
+        }
+    )
+    guard = SqlGuardHook(policies=policies_with_file_funcs, workspace_dir=ws)
+    state = RunState(
+        run_id="run-glob-symlink",
+        incident=IncidentInput(
+            incident_id="INC-GLOB", title="Glob symlink", summary="Glob symlink check"
+        ),
+        user_context=UserContext(role="de", resolution_mode="diagnosis_only"),
+    )
+
+    blocked_cases = [
+        ("spark-direct-evil", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/evil_link/secret.json`"),
+        ("spark-star-evil", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/*/*.json`"),
+        ("spark-qmark-evil", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/evil_lin?/secret.json`"),
+        ("spark-bracket-evil", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/[e]vil_link/secret.json`"),
+        ("spark-dblstar-evil", "spark", f"SELECT * FROM json.`{ws}/lakehouse/**/*.json`"),
+        ("spark-rel-evil", "spark", "SELECT * FROM json.`lakehouse/raw/*/*.json`"),
+        ("spark-brace-evil", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/{{orders,evil_link}}/secret.json`"),
+        ("spark-brace-dotdot", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/{{../outside,orders}}/secret.json`"),
+        ("spark-file-symlink-glob", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/orders/*.json`"),
+        ("spark-chain-dir-glob", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/chain_dir/*.json`"),
+        ("spark-safe-ext-star", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/safe_ext/*`"),
+        ("duckdb-direct-evil", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/evil_link/secret.json') LIMIT 5"),
+        ("duckdb-star-evil", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/*/*.json') LIMIT 5"),
+        ("duckdb-rel-evil", "duckdb", "SELECT * FROM read_parquet('lakehouse/raw/*/*.parquet') LIMIT 5"),
+        ("duckdb-file-symlink-glob", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/orders/*.json') LIMIT 5"),
+        ("duckdb-dblstar-evil", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/**/*.json') LIMIT 5"),
+        ("duckdb-chain-dir-glob", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/chain_dir/*.json') LIMIT 5"),
+        ("duckdb-brace-evil", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/{{safe_ext,evil_link}}/*.json') LIMIT 5"),
+        ("duckdb-list-mixed", "duckdb", f"SELECT * FROM read_json(['{ws}/lakehouse/raw/safe_ext/*.json', '{ws}/lakehouse/raw/*/*.json']) LIMIT 5"),
+    ]
+    for cid, engine, sql in blocked_cases:
+        dec = guard.on_pre_tool_use(
+            state, ToolCall(id=cid, name="run_sql_readonly", arguments={"sql": sql, "engine": engine})
+        )
+        assert dec.action == "block", f"Expected block for {cid}: {sql} (got {dec.action}: {dec.reason})"
+
+    allowed_cases = [
+        ("spark-safe-part", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/orders/part-*.json`"),
+        ("spark-safe-nested", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/orders/dt=2026-11-07/*.json`"),
+        ("spark-safe-alias-part", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/orders_alias/part-*.json`"),
+        ("spark-safe-ext-json", "spark", f"SELECT * FROM json.`{ws}/lakehouse/raw/safe_ext/*.json`"),
+        ("spark-safe-rel", "spark", "SELECT * FROM json.`lakehouse/raw/safe_ext/*.json`"),
+        ("duckdb-safe-part", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/orders/part-*.json') LIMIT 5"),
+        ("duckdb-safe-parquet", "duckdb", f"SELECT * FROM read_parquet('{ws}/lakehouse/raw/orders/*.parquet') LIMIT 5"),
+        ("duckdb-safe-ext-json", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/safe_ext/*.json') LIMIT 5"),
+        ("duckdb-safe-nested-dblstar", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/orders/dt=2026-11-07/**/*.json') LIMIT 5"),
+        ("duckdb-safe-missing-dir", "duckdb", f"SELECT * FROM read_json('{ws}/lakehouse/raw/missing/*.json') LIMIT 5"),
+    ]
+    for cid, engine, sql in allowed_cases:
+        dec = guard.on_pre_tool_use(
+            state, ToolCall(id=cid, name="run_sql_readonly", arguments={"sql": sql, "engine": engine})
+        )
+        assert dec.action != "block", f"Expected allow/modify for {cid}: {sql} (got {dec.action}: {dec.reason})"
