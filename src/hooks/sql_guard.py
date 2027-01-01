@@ -7,7 +7,7 @@ from typing import Any
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
 from sqlglot.optimizer.scope import Scope, build_scope
 
 from src.core.context import RunState, ToolCall
@@ -230,7 +230,7 @@ def parse_single_statement(sql: str, dialect: str = "duckdb") -> exp.Expression:
     read_dialect = normalize_sql_dialect(dialect)
     try:
         parsed = sqlglot.parse(sql, read=read_dialect)
-    except ParseError as exc:
+    except (ParseError, TokenError) as exc:
         raise ValueError(f"Unparseable SQL: {exc}") from exc
 
     if not parsed or len(parsed) != 1 or parsed[0] is None:
@@ -394,7 +394,7 @@ def _is_path_inside_lakehouse(
     workspace_dir: Path | None = None,
 ) -> bool:
     cleaned = raw_path.strip().replace("\\", "/")
-    if not cleaned:
+    if not cleaned or "\x00" in cleaned:
         return False
     lowered = cleaned.lower()
     if "://" in lowered or cleaned.startswith("~"):
