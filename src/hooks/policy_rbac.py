@@ -198,13 +198,17 @@ class _PiiScope:
         self,
         ctes: dict[str, _RelationSchema] | None = None,
         sources: dict[str, _RelationSchema] | None = None,
+        source_schemas: list[_RelationSchema] | None = None,
         outer_sources: tuple[dict[str, _RelationSchema], ...] = (),
+        outer_source_schemas: tuple[tuple[_RelationSchema, ...], ...] = (),
         row_refs: dict[str, _RelationSchema] | None = None,
         qualified_row_refs: dict[tuple[str, str], _RelationSchema] | None = None,
     ) -> None:
         self.ctes = dict(ctes or {})
         self.sources = dict(sources or {})
+        self.source_schemas = list(source_schemas or [])
         self.outer_sources = outer_sources
+        self.outer_source_schemas = outer_source_schemas
         self.row_refs = dict(row_refs or {})
         self.qualified_row_refs = dict(qualified_row_refs or {})
 
@@ -212,7 +216,9 @@ class _PiiScope:
         return _PiiScope(
             ctes=self.ctes,
             sources={},
+            source_schemas=[],
             outer_sources=(self.sources, *self.outer_sources),
+            outer_source_schemas=(tuple(self.source_schemas), *self.outer_source_schemas),
             row_refs=self.row_refs,
             qualified_row_refs=self.qualified_row_refs,
         )
@@ -221,7 +227,9 @@ class _PiiScope:
         return _PiiScope(
             ctes=self.ctes,
             sources=self.sources,
+            source_schemas=self.source_schemas,
             outer_sources=self.outer_sources,
+            outer_source_schemas=self.outer_source_schemas,
             row_refs=self.row_refs,
             qualified_row_refs=self.qualified_row_refs,
         )
@@ -242,11 +250,9 @@ class _PiiScope:
     def register_source(
         self, name: str, schema: _RelationSchema, *, db: str = "", table_name: str = ""
     ) -> None:
-        if name and name not in self.sources:
-            self.sources[name] = schema
-        else:
-            self.sources[f"\0anon_{len(self.sources)}"] = schema
+        self.source_schemas.append(schema)
         if name:
+            self.sources[name] = schema
             self.row_refs[name] = schema
         if db and table_name:
             self.qualified_row_refs[(db, table_name)] = schema
@@ -262,13 +268,13 @@ class _PiiScope:
             if src is None:
                 return col_name in pii_cols
             return src.is_pii_col(col_name)
-        for src_map in (self.sources, *self.outer_sources):
-            if any(src.is_pii_col(col_name) for src in src_map.values()):
+        for src_list in (self.source_schemas, *self.outer_source_schemas):
+            if any(src.is_pii_col(col_name) for src in src_list):
                 return True
             if (
-                src_map
-                and all(src.known for src in src_map.values())
-                and any(n == col_name for src in src_map.values() for n, _ in src.cols)
+                src_list
+                and all(src.known for src in src_list)
+                and any(n == col_name for src in src_list for n, _ in src.cols)
             ):
                 return False
         return col_name in pii_cols
@@ -286,8 +292,8 @@ class _PiiScope:
             return False
         if col_name not in self.row_refs:
             return False
-        if any(src.has_known_non_pii_col(col_name) for src in self.sources.values()) and not any(
-            src.is_pii_col(col_name) for src in self.sources.values()
+        if any(src.has_known_non_pii_col(col_name) for src in self.source_schemas) and not any(
+            src.is_pii_col(col_name) for src in self.source_schemas
         ):
             return False
         return self.row_refs[col_name].has_pii_or_unknown
@@ -456,7 +462,7 @@ class _PiiScopeChecker:
             if b_name and (
                 b_name in self.pii_cols
                 or (schema is not None and schema.is_pii_col(b_name))
-                or any(s.is_pii_col(b_name) for s in scope.sources.values())
+                or any(s.is_pii_col(b_name) for s in scope.source_schemas)
             ):
                 return f"Role {self.role!r} cannot sample on PII column {b_name!r}."
         for child in sample_node.iter_expressions():
@@ -485,7 +491,7 @@ class _PiiScopeChecker:
         return None
 
     def _check_source(
-        self, src: exp.Expression, prior_scope: _PiiScope
+        self, src: exp.Expression, prior_scope: _PiiScope, *, allow_bare: bool
     ) -> tuple[str, str, str, _RelationSchema, str | None]:
         if isinstance(src, exp.Table):
             tbl_name = src.name.lower() if src.name else ""
@@ -509,7 +515,7 @@ class _PiiScopeChecker:
             return alias_name, db_name, tbl_name, schema, None
         if isinstance(src, (exp.Subquery, exp.Values)):
             schema, reason = self._check_query(
-                src, prior_scope.child_for_subquery(), allow_bare=self.allow_bare_pii
+                src, prior_scope.child_for_subquery(), allow_bare=allow_bare
             )
             if not reason and isinstance(src, exp.Values):
                 schema, reason = self._apply_col_aliases(schema, _extract_alias_col_names(src))
@@ -612,10 +618,10 @@ class _PiiScopeChecker:
             ):
                 known = False
             elif isinstance(proj, exp.Star):
-                if not scope.sources or any(not s.known for s in scope.sources.values()):
+                if not scope.source_schemas or any(not s.known for s in scope.source_schemas):
                     known = False
                 else:
-                    for src in scope.sources.values():
+                    for src in scope.source_schemas:
                         cols.extend(src.cols)
             elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
                 tbl = proj.table.lower() if proj.table else ""
@@ -697,7 +703,7 @@ class _PiiScopeChecker:
         # Process FROM and JOIN sources left-to-right so LATERAL sees preceding siblings.
         if (from_node := sel.args.get("from_")) is not None:
             alias_name, db_name, tbl_name, src_schema, reason = self._check_source(
-                from_node.this, scope
+                from_node.this, scope, allow_bare=allow_bare
             )
             if reason:
                 return _unknown_schema(self.pii_cols), reason
@@ -706,14 +712,19 @@ class _PiiScopeChecker:
         join_conditions: list[exp.Expression] = []
         for join in sel.args.get("joins") or []:
             alias_name, db_name, tbl_name, src_schema, reason = self._check_source(
-                join.this, scope
+                join.this, scope, allow_bare=allow_bare
             )
             if reason:
                 return _unknown_schema(self.pii_cols), reason
+            if alias_name and alias_name in scope.sources:
+                return _unknown_schema(self.pii_cols), (
+                    f"Role {self.role!r} cannot reuse source alias {alias_name!r} "
+                    "in the same SELECT when PII policies are active."
+                )
             method = str(join.args.get("method") or "").upper()
             if method == "NATURAL" and (
                 src_schema.has_pii_or_unknown
-                or any(s.has_pii_or_unknown for s in scope.sources.values())
+                or any(s.has_pii_or_unknown for s in scope.source_schemas)
             ):
                 return _unknown_schema(self.pii_cols), (
                     f"Role {self.role!r} cannot use NATURAL JOIN on relations with "
@@ -724,7 +735,7 @@ class _PiiScopeChecker:
                 col_name = ident.name.lower() if ident.name else ""
                 if col_name and (
                     col_name in self.pii_cols
-                    or any(s.is_pii_col(col_name) for s in scope.sources.values())
+                    or any(s.is_pii_col(col_name) for s in scope.source_schemas)
                 ):
                     return _unknown_schema(self.pii_cols), (
                         f"Role {self.role!r} cannot join on PII column {col_name!r} via USING."

@@ -1063,6 +1063,17 @@ def test_pii_positional_col_modified_star_sample_distinct_ordinal_and_collate_bl
         ("de", "WITH j AS (SELECT *, 1 AS email FROM (SELECT user_id, country FROM silver_users) a SEMI JOIN (SELECT user_id FROM silver_users) b ON a.user_id = b.user_id) SELECT * FROM j ORDER BY 3", "duckdb", None),
         ("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a RIGHT SEMI JOIN (SELECT user_id, email FROM silver_users) b ON a.user_id = b.user_id ORDER BY 2", "spark", "spark"),
         ("de", "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(id, email) ORDER BY 2", "duckdb", None),
+        # Round-7: synthetic key collision, duplicate aliases, and scalar-subquery nested derived PII oracle
+        ("de", 'WITH j(e, c) AS (SELECT * FROM (SELECT national_id FROM silver_users) AS "\x00anon_1" CROSS JOIN (SELECT country FROM silver_users)) SELECT e FROM j LIMIT 3', "duckdb", None),
+        ("de", 'WITH j(e, c, u) AS (SELECT * FROM (SELECT national_id FROM silver_users) AS "\x00anon_2" CROSS JOIN (SELECT country FROM silver_users) b CROSS JOIN (SELECT user_id FROM silver_users)) SELECT DISTINCT e FROM j LIMIT 10', "duckdb", None),
+        ("da", 'WITH j(e, d) AS (SELECT * FROM (SELECT customer_email FROM fct_daily_gmv WHERE order_date = \'2026-01-01\') AS "\x00anon_1" CROSS JOIN (SELECT order_date FROM fct_daily_gmv WHERE order_date = \'2026-01-01\')) SELECT e FROM j LIMIT 3', "duckdb", None),
+        ("de", 'SELECT * FROM (SELECT national_id FROM silver_users) AS "\x00anon_1" CROSS JOIN (SELECT country FROM silver_users) INTERSECT SELECT \'ZZ-CUSTOM-77\', \'DE\'', "duckdb", None),
+        ("de", 'WITH j(e, c) AS (SELECT * FROM (SELECT national_id FROM silver_users) AS "\x00anon_1" CROSS JOIN (SELECT country FROM silver_users)) SELECT e FROM j', "postgres", None),
+        ("de", 'WITH j(e, c) AS (SELECT * FROM (SELECT national_id FROM silver_users) AS `\x00anon_1` CROSS JOIN (SELECT country FROM silver_users)) SELECT e FROM j', "clickhouse", None),
+        ("de", "SELECT substr(a.email, 1, 5) FROM (SELECT country FROM silver_users) a CROSS JOIN (SELECT email FROM silver_users) a", "duckdb", None),
+        ("de", "SELECT a.email FROM (SELECT country FROM silver_users) a CROSS JOIN (SELECT email FROM silver_users) a", "duckdb", None),
+        ("de", "SELECT COUNT(*) FROM silver_users WHERE (SELECT * FROM (SELECT email) z) = 'user.0001@synthetic.test'", "duckdb", None),
+        ("da", "SELECT COUNT(*) FROM fct_daily_gmv WHERE order_date = '2026-01-01' AND (SELECT * FROM (SELECT customer_email) z) = 'not-regex-email'", "duckdb", None),
     ]:
         assert decide(role, sql, dialect=dialect, engine=engine) == "block", (role, dialect, sql)
 
