@@ -362,6 +362,28 @@ class _PiiScopeChecker:
             schema, reason = self._check_query(node.this, scope, allow_bare=allow_bare)
             if reason:
                 return schema, reason
+            if node.args.get("joins"):
+                return _unknown_schema(self.pii_cols), (
+                    f"Role {self.role!r} cannot use parenthesized joins when PII "
+                    "policies are active."
+                )
+            for key, clause in node.args.items():
+                if key in {"this", "with_", "alias", "joins"} or clause is None:
+                    continue
+                if key == "order" and isinstance(clause, exp.Order) and (
+                    reason := self._check_positional_refs(
+                        [item.this for item in clause.expressions],
+                        schema,
+                        clause_name="ORDER BY",
+                    )
+                ):
+                    return _unknown_schema(self.pii_cols), reason
+                items = clause if isinstance(clause, list) else [clause]
+                for item in items:
+                    if isinstance(item, exp.Expression) and (
+                        reason := self._walk_expr(item, scope)
+                    ):
+                        return _unknown_schema(self.pii_cols), reason
             return self._apply_col_aliases(schema, _extract_alias_col_names(node))
         if isinstance(node, exp.Values):
             width = 0
@@ -518,10 +540,31 @@ class _PiiScopeChecker:
                 f"Role {self.role!r} cannot combine relations with unknown or PII schema "
                 "in UNION/INTERSECT/EXCEPT."
             )
-        if (order_node := node.args.get("order")) is not None and (
-            reason := self._walk_expr(order_node, scope)
-        ):
-            return _unknown_schema(self.pii_cols), reason
+        if node.args.get("joins"):
+            return _unknown_schema(self.pii_cols), (
+                f"Role {self.role!r} cannot attach joins directly to a set operation "
+                "when PII policies are active."
+            )
+        for key, clause in node.args.items():
+            if (
+                key in {"with_", "this", "expression", "distinct", "by_name", "side", "kind", "on", "joins"}
+                or clause is None
+            ):
+                continue
+            if key == "order" and isinstance(clause, exp.Order) and (
+                reason := self._check_positional_refs(
+                    [item.this for item in clause.expressions],
+                    left_schema,
+                    clause_name="ORDER BY",
+                )
+            ):
+                return _unknown_schema(self.pii_cols), reason
+            items = clause if isinstance(clause, list) else [clause]
+            for item in items:
+                if isinstance(item, exp.Expression) and (
+                    reason := self._walk_expr(item, scope)
+                ):
+                    return _unknown_schema(self.pii_cols), reason
         return left_schema, None
 
     @staticmethod
@@ -553,7 +596,7 @@ class _PiiScopeChecker:
         has_risky_coalesced_join = any(
             join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL"
             for join in (sel.args.get("joins") or [])
-        ) and any(s.has_pii_or_unknown for s in scope.sources.values())
+        )
         cols: list[tuple[str, bool]] = []
         known = True
         for proj in sel.expressions:

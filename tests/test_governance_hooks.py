@@ -1030,9 +1030,25 @@ def test_pii_positional_col_modified_star_sample_distinct_ordinal_and_collate_bl
         ("de", "SELECT DISTINCT ON (1) u.* ILIKE '%mail%' FROM (SELECT user_id, email FROM silver_users) u", "duckdb", None),
         ("da", "SELECT u.* ILIKE '%email%' FROM (SELECT order_date, customer_email FROM fct_daily_gmv WHERE order_date = '2026-01-01') u ORDER BY 1", "duckdb", None),
         ("de", "SELECT u.* ILIKE '%mail%' FROM (SELECT user_id, email FROM silver_users) u ORDER BY 1", "spark", "spark"),
+        # Round-5: parenthesized joins, parenthesized ORDER BY, and coalesced USING + literal PII column shift
+        ("de", "SELECT * FROM ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, national_id AS leaked_col FROM silver_users) b USING (user_id))", "duckdb", None),
+        ("de", "SELECT * FROM ((SELECT user_id FROM silver_users) a CROSS JOIN (SELECT national_id AS leaked_col FROM silver_users) b)", "duckdb", None),
+        ("de", "SELECT * FROM ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, national_id AS leaked_col FROM silver_users) b ON true)", "duckdb", None),
+        ("de", "SELECT * FROM (((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, national_id AS leaked_col FROM silver_users) b USING (user_id)))", "duckdb", None),
+        ("de", "SELECT * FROM ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, national_id AS leaked_col FROM silver_users) b USING (user_id))", "postgres", None),
+        ("de", "SELECT * FROM ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, national_id AS leaked_col FROM silver_users) b USING (user_id))", "spark", "spark"),
+        ("de", "SELECT * FROM ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, national_id AS leaked_col FROM silver_users) b USING (user_id))", "clickhouse", None),
+        ("de", "SELECT * FROM (SELECT 1 AS k) x CROSS JOIN ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, email FROM silver_users) b USING (user_id)) ORDER BY 3", "duckdb", None),
+        ("de", "SELECT * FROM (SELECT 1 AS k) x CROSS JOIN ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, email FROM silver_users) b USING (user_id)) ORDER BY 3 COLLATE 'C'", "duckdb", None),
+        ("de", "SELECT DISTINCT ON (3) * FROM (SELECT 1 AS k) x CROSS JOIN ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id, email FROM silver_users) b USING (user_id))", "duckdb", None),
+        ("sre", "SELECT COUNT(*) FROM ((SELECT user_id FROM silver_users) a JOIN (SELECT user_id FROM silver_users WHERE email LIKE 'a%') b USING (user_id))", "duckdb", None),
+        ("da", "SELECT COUNT(*) FROM ((SELECT order_date FROM fct_daily_gmv WHERE order_date = '2026-01-01') a JOIN (SELECT order_date FROM fct_daily_gmv WHERE order_date = '2026-01-01' AND customer_email LIKE 'a%') b USING (order_date))", "duckdb", None),
+        ("de", "SELECT * FROM ((SELECT user_id, email FROM silver_users) ORDER BY 2) t", "duckdb", None),
+        ("de", "SELECT *, 1 AS email FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id FROM silver_users) b USING (user_id) ORDER BY 3", "duckdb", None),
+        ("de", "WITH j AS (SELECT *, 1 AS email FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id FROM silver_users) b USING (user_id)) SELECT * FROM j ORDER BY 3", "duckdb", None),
     ]:
         assert decide(role, sql, dialect=dialect, engine=engine) == "block", (role, dialect, sql)
 
-    assert decide("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id FROM silver_users) b USING (user_id) ORDER BY 1") == "allow"
+    assert decide("de", "SELECT * FROM (SELECT user_id, country FROM silver_users) a JOIN (SELECT user_id FROM silver_users) b USING (user_id) ORDER BY 1") == "block"
     assert decide("de", "SELECT COUNT(*) + 1 AS n, email FROM silver_users GROUP BY email ORDER BY 1") == "allow"
     assert decide("de", "SELECT COUNT(*) + 1 AS n, email FROM silver_users GROUP BY email ORDER BY 2") == "block"
