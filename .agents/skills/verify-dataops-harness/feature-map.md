@@ -101,15 +101,27 @@ This feature map documents every runnable DataOps-Harness workflow exercised end
   - `timeout_cancel_teardown`: `res.passed=false` with timeout failure reason, no oracle verdict, `state="timed_out"`, `timed_out=true`, `cancelled=true`, `poll` count `>= 2`, cleanup order `cancel < fetch_logs < fetch_metrics < teardown`, evidence preserved with timeout logs, `shadow` directory deleted, and zero active/outstanding jobs.
 - **Durable Proof Artifact**: `remote_spark_e2e.json` (`passed=true`, `duration_seconds`, `expected_checks`, `counts`, per-check `checks`, `active_jobs=[]`, and `outstanding_jobs=[]`).
 
-## 10. Ephemeral Instance Teardown & Evidence Persistence
+## 10. ClickHouse Shadow Backend (Optional Live E2E)
 
-- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox is deleted completely and verified absent (`isolated_removed=true`), while all 8 durable proof files remain intact inside `<proof_dir>` (default `/tmp/dataops-harness-proof`), summarized in `verification_summary.md`. `stop_pgserver_cluster` removes `/tmp/pgs_verify_*` best-effort (`ignore_errors=True`); verify zero leftover `/tmp/pgs_verify_*` directories externally after PostgreSQL runs. Live repository `workspace/` and `runs/` are gitignored, so `git status` does not detect writes there.
+- **User Command / Interface**: Set `DATAOPS_CLICKHOUSE_URL` to a reachable ClickHouse HTTP endpoint (with optional `--extra clickhouse` installed for `dbt-clickhouse`), or pass `--skip-clickhouse` to skip explicitly. `run_verification.py` creates a minimal `dbt-clickhouse` project in `<isolated_root>/clickhouse` and an ephemeral `verify_ch_prod_<id>` database so the database in `DATAOPS_CLICKHOUSE_URL` is never mutated.
+  - `cost_guard_precheck`: runs `ClickHouseAdapter.execute_readonly` with `ClickHouseCostGuard(max_rows=500)` and `ClickHouseCostGuard(max_bytes=1)` against `verify_ch_prod_<id>.raw_orders`, then flushes and reads `system.query_log`.
+  - `shadow_lifecycle_teardown`: runs `ClickHouseShadowBackend` (`prepare_shadow`, `execute_subset`, `diff_against_prod`, and `teardown`) against `verify_ch_prod_<id>` with stale totals for customer IDs `1` and `2` in `mart_revenue`.
+- **Expected Outcome**:
+  - When skipped via `--skip-clickhouse` or unset `DATAOPS_CLICKHOUSE_URL`, `clickhouse_e2e.json` records `passed=false`, `skipped=true`, `skip_code` (`"flag"` or `"env_unset"`), matching `reason`, `checks=[]`, and `leaked_shadow_databases=[]`. Skipping is rejected when `DATAOPS_CLICKHOUSE_URL` is set without `--skip-clickhouse`.
+  - When run live, both checks pass with zero failures, skips, or missing results, `connection` stores only `host`, `port`, `secure`, and `prod_database` (never `password` or `url`), credentials are redacted from errors, `verify_ch_prod_<id>` and `shadow_*` are dropped, and `leaked_shadow_databases=[]`.
+  - `cost_guard_precheck`: blocks both probes with `ClickHouseCostGuardError`, records `rows_executed=0`, `bytes_executed=0`, `rows_explain >= 1`, and `bytes_explain >= 1`.
+  - `shadow_lifecycle_teardown`: `dbt_passed=true`, `diff_changed_keys=["1", "2"]`, `diff_added_keys=[]`, `diff_removed_keys=[]`, `prod_snapshot_unchanged=true`, `shadow_database_removed=true`, `total_seconds < 180.0`, and `teardown_seconds < 30.0`.
+- **Durable Proof Artifact**: `clickhouse_e2e.json` (`passed`, `skipped`, `skip_code`/`reason` when skipped, `duration_seconds`, `expected_checks`, `counts`, `checks`, `connection` when live, and `leaked_shadow_databases=[]`).
+
+## 11. Ephemeral Instance Teardown & Evidence Persistence
+
+- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox is deleted completely and verified absent (`isolated_removed=true`), while all 9 durable proof files remain intact inside `<proof_dir>` (default `/tmp/dataops-harness-proof`), summarized in `verification_summary.md`. `stop_pgserver_cluster` removes `/tmp/pgs_verify_*` best-effort (`ignore_errors=True`); verify zero leftover `/tmp/pgs_verify_*` directories externally after PostgreSQL runs. Live repository `workspace/` and `runs/` are gitignored, so `git status` does not detect writes there.
 
 ## Uncovered Surfaces (Verify Separately)
 
 The following user-facing surfaces are outside `run_verification.py` and require their own checks:
 
 - **Remaining approval-plane checks (full `local_replay` dbt Feishu CLI test, `src.cli decision`, direct HTTP `/approvals/<run_id>/decision` invalid-token tests, and Kind Kubernetes deployment)**: local `src.cli serve` + Feishu emulator `pause_approve_replay` (`github_pr`) and `pause_reject_replay` are covered in section 8 (`approval_daemon.json`), while `tests/test_feishu_adapter.py::test_feishu_cli_serve_emulator_pause_approve_e2e`, `tests/test_feishu_adapter.py::test_feishu_cli_serve_emulator_pause_reject_e2e`, `tests/test_approval_daemon.py`, and `tests/kind_approval_e2e.py` remain verified by their dedicated pytest/CI suites.
-- **ClickHouse shadow backend (`dbt-clickhouse`, optional extra `clickhouse`)**: `src/adapters/clickhouse_adapter.py`, `tests/test_clickhouse_shadow_backend.py`.
+- **ClickHouse unit, contract, and CI container tests (`dbt-clickhouse`, optional extra `clickhouse`)**: optional live `ClickHouseShadowBackend` E2E verification is covered in section 10 (`clickhouse_e2e.json`) when `DATAOPS_CLICKHOUSE_URL` is configured, while unit, contract, and CI container tests in `tests/test_clickhouse_shadow_backend.py` (including `test_clickhouse_container_live_e2e`) remain verified separately.
 - **Live Remote Spark backends (Kubernetes Jobs & Databricks Jobs API 2.2)**: fake-transport `RemoteSparkShadowBackend` lifecycle is covered in section 9 (`remote_spark_e2e.json`), while live Kubernetes Jobs (`src/adapters/kubernetes_spark.py`, `tests/kind_kubernetes_spark_e2e.py`) and live Databricks Jobs API 2.2 (`src/adapters/databricks_spark.py`, `tests/databricks_live_gate.py`) remain verified separately.
 - **Workspace seeding & extra CLI flags (`--role`, `--alert`, `--openlineage`, `--dbt-manifest`, `--no-execute`, `--allow-manifestless-fix`)**: `benchmarks/reset_env.py`, `src/cli.py`, `src/adapters/model_adapter.py`.
