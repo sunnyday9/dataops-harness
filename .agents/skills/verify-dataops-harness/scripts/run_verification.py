@@ -31,9 +31,15 @@ from src.adapters.base import LakehousePaths
 from src.adapters.github_pr import build_incident_branch_name
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
+from src.adapters.remote_spark import (
+    FakeRemoteSparkBackend,
+    FakeRemoteSparkScenario,
+    RemoteSparkShadowBackend,
+)
 from src.core.context import CheckpointStore, IncidentInput, RunState, ToolCall, UserContext
 from src.core.loop import HarnessLoop
 from src.core.policy import load_policies
+from src.core.project import discover_project
 from src.core.rca import RcaReport
 from src.core.shadow_verifier import ShadowOverlayVerifier
 from src.core.telemetry import JsonlTraceExporter
@@ -85,6 +91,13 @@ from tests.test_feishu_adapter import (
     _serve_cli,
     verify_feishu_action_value,
 )
+from tests.test_remote_spark_protocol import (
+    _SAFE_JOB_NAME_RE,
+    _create_remote_spark_repo,
+    _events_for,
+    _FakeClock,
+    _worktree_with_patch,
+)
 
 FAST_VERIFY_SCENARIOS: list[str] = [
     "dbt_fx_fanout",
@@ -95,11 +108,23 @@ APPROVAL_DAEMON_CHECK_NAMES: tuple[str, ...] = (
     "pause_approve_replay",
     "pause_reject_replay",
 )
+REMOTE_SPARK_CHECK_NAMES: tuple[str, ...] = (
+    "success_lifecycle",
+    "timeout_cancel_teardown",
+)
+REMOTE_SPARK_SUCCESS_EVENTS: list[str] = [
+    "submit",
+    "poll",
+    "fetch_logs",
+    "fetch_metrics",
+    "teardown",
+]
 EXPECTED_PROOF_ARTIFACTS: tuple[str, ...] = (
     "doctor.json",
     "cli_lifecycle.json",
     "formal_check.json",
     "approval_daemon.json",
+    "remote_spark_e2e.json",
     "ablation_report.md",
     "external_e2e.json",
     "verification_summary.md",
@@ -1215,6 +1240,393 @@ def drive_approval_daemon_e2e(
     }
 
 
+def _run_remote_spark_success_check(sandbox_dir: Path) -> dict[str, Any]:
+    """Verify RemoteSparkShadowBackend submit->poll->fetch_logs->fetch_metrics->teardown."""
+    started = time.monotonic()
+    success_root = sandbox_dir / "success"
+    repo = _create_remote_spark_repo(success_root, with_dbt_test=True)
+    project = discover_project(repo)
+    expected_logs = "remote spark shard logs\nstage=1 ok\n"
+    expected_metrics = {"num_tasks": 4, "failed_tasks": 0, "duration_ms": 12.5}
+    fake = FakeRemoteSparkBackend(
+        default_scenario=FakeRemoteSparkScenario(
+            polls_until_terminal=1,
+            logs=expected_logs,
+            metrics=expected_metrics,
+        )
+    )
+    backend = RemoteSparkShadowBackend(project, transport=fake, poll_interval_seconds=0.0)
+    runs_dir = success_root / "runs"
+    run_id = "run-verify-remote-ok"
+    wt = _worktree_with_patch(repo, runs_dir, run_id)
+    res = ShadowOverlayVerifier(repo, runs_dir, project=project, backend=backend).verify(run_id, wt)
+
+    if res.passed is not True:
+        raise RuntimeError(f"Expected remote Spark success verify to pass: {res.failure_reasons}")
+    if res.backend_name != "remote_spark":
+        raise RuntimeError(f"Unexpected backend_name: {res.backend_name!r}")
+    if (
+        res.oracle_verdict is None
+        or res.oracle_verdict.passed is not True
+        or res.oracle_verdict.oracle_name != "default_integrity"
+    ):
+        raise RuntimeError(f"Unexpected remote Spark oracle verdict: {res.oracle_verdict!r}")
+    if len(res.spark_runs) != 1:
+        raise RuntimeError(f"Expected 1 remote Spark run, got {len(res.spark_runs)}")
+
+    run = res.spark_runs[0]
+    if (
+        run.get("state") != "succeeded"
+        or run.get("returncode") != 0
+        or run.get("timed_out") is not False
+        or run.get("cancelled") is not False
+    ):
+        raise RuntimeError(f"Unexpected remote Spark run status: {run!r}")
+    if (
+        run.get("logs") != expected_logs
+        or run.get("stdout") != expected_logs
+        or run.get("metrics") != expected_metrics
+    ):
+        raise RuntimeError(f"Unexpected remote Spark logs/metrics: {run!r}")
+
+    job_name = str(run.get("job_name") or "")
+    if not job_name.startswith("dsh-") or len(job_name) > 63 or not _SAFE_JOB_NAME_RE.fullmatch(job_name):
+        raise RuntimeError(f"Invalid remote Spark job_name: {job_name!r}")
+
+    artifact_paths = run.get("artifact_paths") or {}
+    if set(artifact_paths) != {"logs", "metrics", "evidence"}:
+        raise RuntimeError(f"Unexpected remote Spark artifact keys: {artifact_paths!r}")
+    for path_str in artifact_paths.values():
+        if not Path(path_str).is_file():
+            raise RuntimeError(f"Missing remote Spark artifact file: {path_str}")
+    if Path(artifact_paths["logs"]).read_text(encoding="utf-8") != expected_logs:
+        raise RuntimeError("Remote Spark logs artifact content mismatch")
+    if json.loads(Path(artifact_paths["metrics"]).read_text(encoding="utf-8")) != expected_metrics:
+        raise RuntimeError("Remote Spark metrics artifact content mismatch")
+    evidence = json.loads(Path(artifact_paths["evidence"]).read_text(encoding="utf-8"))
+    if (
+        evidence.get("request", {}).get("job_path") != "spark_jobs/trivial_shadow.py"
+        or evidence.get("artifacts", {}).get("logs") != expected_logs
+        or evidence.get("artifacts", {}).get("metrics") != expected_metrics
+    ):
+        raise RuntimeError(f"Unexpected remote Spark evidence payload: {evidence!r}")
+
+    summaries = res.shadow_metadata.get("remote_spark_jobs") or []
+    if (
+        len(summaries) != 1
+        or summaries[0].get("metrics") != expected_metrics
+        or summaries[0].get("evidence_path") != artifact_paths["evidence"]
+    ):
+        raise RuntimeError(f"Unexpected remote Spark metadata summaries: {summaries!r}")
+    evidence_dir = res.shadow_metadata.get("remote_spark_evidence_dir")
+    if not evidence_dir or not Path(evidence_dir).is_dir():
+        raise RuntimeError(f"Missing remote Spark evidence dir: {evidence_dir!r}")
+    if (runs_dir / run_id / "shadow").exists():
+        raise RuntimeError("Remote Spark shadow dir was not removed on teardown")
+    if fake.active_jobs or fake.outstanding_jobs:
+        raise RuntimeError(
+            f"Remote Spark jobs remained active={fake.active_jobs} outstanding={fake.outstanding_jobs}"
+        )
+    events = _events_for(fake, job_name)
+    if events != REMOTE_SPARK_SUCCESS_EVENTS:
+        raise RuntimeError(f"Unexpected remote Spark lifecycle events: {events!r}")
+
+    return {
+        "name": "success_lifecycle",
+        "status": "passed",
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "backend_name": res.backend_name,
+        "job_name": job_name,
+        "state": run["state"],
+        "events": events,
+        "oracle_name": res.oracle_verdict.oracle_name,
+        "oracle_passed": res.oracle_verdict.passed,
+        "metrics": expected_metrics,
+        "evidence_artifacts": sorted(artifact_paths),
+        "shadow_dir_removed": True,
+        "active_jobs": list(fake.active_jobs),
+        "outstanding_jobs": list(fake.outstanding_jobs),
+    }
+
+
+def _run_remote_spark_timeout_cancel_check(sandbox_dir: Path) -> dict[str, Any]:
+    """Verify timeout cancels remote Spark job, preserves evidence, and tears down cleanly."""
+    started = time.monotonic()
+    timeout_root = sandbox_dir / "timeout"
+    repo = _create_remote_spark_repo(timeout_root)
+    project = discover_project(repo)
+    clock = _FakeClock()
+    expected_logs = "partial timeout log\n"
+    expected_metrics = {"num_tasks": 1}
+    fake = FakeRemoteSparkBackend(
+        default_scenario=FakeRemoteSparkScenario(
+            polls_until_terminal=None,
+            logs=expected_logs,
+            metrics=expected_metrics,
+        )
+    )
+    backend = RemoteSparkShadowBackend(
+        project,
+        transport=fake,
+        poll_interval_seconds=0.01,
+        job_timeout_seconds=0.03,
+        max_polls=100,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    runs_dir = timeout_root / "runs"
+    run_id = "run-verify-remote-timeout"
+    wt = _worktree_with_patch(repo, runs_dir, run_id)
+    res = ShadowOverlayVerifier(repo, runs_dir, project=project, backend=backend).verify(run_id, wt)
+
+    if res.passed is not False:
+        raise RuntimeError("Expected timed-out remote Spark verify to fail")
+    if not any("timed out" in reason for reason in res.failure_reasons):
+        raise RuntimeError(f"Expected timeout failure reason, got {res.failure_reasons!r}")
+    if res.oracle_verdict is not None:
+        raise RuntimeError(f"Expected no oracle verdict on timeout, got {res.oracle_verdict!r}")
+    if len(res.spark_runs) != 1:
+        raise RuntimeError(f"Expected 1 timed-out remote Spark run, got {len(res.spark_runs)}")
+
+    run = res.spark_runs[0]
+    if (
+        run.get("state") != "timed_out"
+        or run.get("timed_out") is not True
+        or run.get("cancelled") is not True
+        or run.get("logs") != expected_logs
+        or run.get("metrics") != expected_metrics
+        or int(run.get("polls", 0)) < 2
+    ):
+        raise RuntimeError(f"Unexpected timed-out remote Spark run: {run!r}")
+
+    job_name = str(run.get("job_name") or "")
+    events = _events_for(fake, job_name)
+    if not events or events[0] != "submit" or events.count("poll") < 2:
+        raise RuntimeError(f"Unexpected timeout submit/poll events: {events!r}")
+    cancel_idx = events.index("cancel")
+    logs_idx = events.index("fetch_logs")
+    metrics_idx = events.index("fetch_metrics")
+    teardown_idx = events.index("teardown")
+    if not (cancel_idx < logs_idx < metrics_idx < teardown_idx):
+        raise RuntimeError(f"Unexpected timeout cleanup event order: {events!r}")
+    if fake.active_jobs or fake.outstanding_jobs:
+        raise RuntimeError(
+            f"Timed-out remote Spark jobs leaked active={fake.active_jobs} "
+            f"outstanding={fake.outstanding_jobs}"
+        )
+    if (runs_dir / run_id / "shadow").exists():
+        raise RuntimeError("Timed-out remote Spark shadow dir was not removed")
+    evidence_path = Path(run["artifact_paths"]["evidence"])
+    if not evidence_path.is_file():
+        raise RuntimeError(f"Missing timeout evidence file: {evidence_path}")
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    if (
+        evidence.get("timed_out") is not True
+        or evidence.get("artifacts", {}).get("logs") != expected_logs
+    ):
+        raise RuntimeError(f"Unexpected timeout evidence payload: {evidence!r}")
+
+    return {
+        "name": "timeout_cancel_teardown",
+        "status": "passed",
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "job_name": job_name,
+        "state": run["state"],
+        "timed_out": True,
+        "cancelled": True,
+        "events": events,
+        "shadow_dir_removed": True,
+        "active_jobs": list(fake.active_jobs),
+        "outstanding_jobs": list(fake.outstanding_jobs),
+    }
+
+
+def drive_remote_spark_e2e(
+    isolated_root: Path,
+    *,
+    checks: tuple[tuple[str, Callable[[Path], dict[str, Any]]], ...] | None = None,
+) -> dict[str, Any]:
+    """Run RemoteSparkShadowBackend fake-transport lifecycle checks sequentially."""
+    sandbox_dir = isolated_root / "remote_spark"
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    selected_checks = (
+        checks
+        if checks is not None
+        else (
+            ("success_lifecycle", _run_remote_spark_success_check),
+            ("timeout_cancel_teardown", _run_remote_spark_timeout_cancel_check),
+        )
+    )
+
+    started = time.monotonic()
+    results: list[dict[str, Any]] = []
+    expected_set = set(REMOTE_SPARK_CHECK_NAMES)
+    seen_expected: set[str] = set()
+    passed_expected: set[str] = set()
+    failed_count = 0
+    skipped_count = 0
+    active_jobs: list[str] = []
+    outstanding_jobs: list[str] = []
+
+    for check_name, check_fn in selected_checks:
+        check_started = time.monotonic()
+        try:
+            raw_entry = check_fn(sandbox_dir)
+            if not isinstance(raw_entry, dict):
+                raise TypeError(
+                    f"Check {check_name!r} must return a dict, got {type(raw_entry).__name__}"
+                )
+            entry = dict(raw_entry)
+            entry["name"] = check_name
+            entry.setdefault("duration_seconds", round(time.monotonic() - check_started, 3))
+            for list_field, target in (
+                ("active_jobs", active_jobs),
+                ("outstanding_jobs", outstanding_jobs),
+            ):
+                if list_field in entry:
+                    raw_jobs = entry[list_field]
+                    if not isinstance(raw_jobs, list) or any(
+                        not isinstance(item, str) for item in raw_jobs
+                    ):
+                        raise TypeError(
+                            f"Check {check_name!r} field {list_field!r} must be a list of strings"
+                        )
+                    for item in raw_jobs:
+                        if item not in target:
+                            target.append(item)
+            status = entry.get("status")
+        except (
+            AssertionError,
+            AttributeError,
+            IndexError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            entry = {
+                "name": check_name,
+                "status": "failed",
+                "duration_seconds": round(time.monotonic() - check_started, 3),
+                "error": str(exc),
+            }
+            status = "failed"
+
+        results.append(entry)
+        if check_name in expected_set:
+            seen_expected.add(check_name)
+        if status == "passed" and check_name in expected_set:
+            passed_expected.add(check_name)
+        elif status == "skipped":
+            skipped_count += 1
+        elif status != "passed":
+            failed_count += 1
+
+    elapsed = time.monotonic() - started
+    active_jobs.sort()
+    outstanding_jobs.sort()
+    counts = {
+        "expected": len(REMOTE_SPARK_CHECK_NAMES),
+        "passed": len(passed_expected),
+        "failed": failed_count,
+        "skipped": skipped_count,
+        "missing": len(expected_set - seen_expected),
+    }
+    passed = (
+        counts["passed"] == len(REMOTE_SPARK_CHECK_NAMES)
+        and counts["failed"] == 0
+        and counts["skipped"] == 0
+        and counts["missing"] == 0
+        and len(results) == len(REMOTE_SPARK_CHECK_NAMES)
+        and not active_jobs
+        and not outstanding_jobs
+    )
+    return {
+        "passed": passed,
+        "duration_seconds": round(elapsed, 3),
+        "expected_checks": list(REMOTE_SPARK_CHECK_NAMES),
+        "counts": counts,
+        "checks": results,
+        "active_jobs": active_jobs,
+        "outstanding_jobs": outstanding_jobs,
+    }
+
+
+def _is_non_negative_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def _validate_check_suite_proof(
+    name: str,
+    data: dict[str, Any],
+    expected_check_names: tuple[str, ...],
+    *,
+    empty_list_fields: tuple[str, ...],
+) -> list[str]:
+    errors: list[str] = []
+    expected_check_set = set(expected_check_names)
+    expected_check_count = len(expected_check_names)
+
+    if data.get("expected_checks") != list(expected_check_names):
+        errors.append(f"{name}: expected_checks mismatch")
+    if not _is_non_negative_finite_number(data.get("duration_seconds")):
+        errors.append(f"{name}: invalid duration_seconds")
+
+    checks = data.get("checks")
+    checks_valid = False
+    if not isinstance(checks, list) or len(checks) != expected_check_count:
+        errors.append(f"{name}: checks list does not match expected checks")
+    elif any(
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("name"), str)
+        or entry.get("status") != "passed"
+        or not _is_non_negative_finite_number(entry.get("duration_seconds"))
+        for entry in checks
+    ) or {entry["name"] for entry in checks} != expected_check_set:
+        errors.append(f"{name}: not all expected checks passed")
+    else:
+        checks_valid = True
+
+    expected_counts = {
+        "expected": expected_check_count,
+        "passed": expected_check_count,
+        "failed": 0,
+        "skipped": 0,
+        "missing": 0,
+    }
+    counts = data.get("counts")
+    if (
+        not isinstance(counts, dict)
+        or set(counts) != set(expected_counts)
+        or any(type(counts[k]) is not int or counts[k] != v for k, v in expected_counts.items())
+    ):
+        errors.append(f"{name}: counts mismatch")
+
+    for field in empty_list_fields:
+        if data.get(field) != []:
+            if field == "lingering_daemon_pids":
+                errors.append(f"{name}: lingering daemon PIDs present")
+            else:
+                errors.append(f"{name}: non-empty or invalid {field}")
+
+    if name == "remote_spark_e2e.json" and checks_valid:
+        checks_by_name = {entry["name"]: entry for entry in checks}
+        if checks_by_name["success_lifecycle"].get("events") != REMOTE_SPARK_SUCCESS_EVENTS:
+            errors.append("remote_spark_e2e.json: success_lifecycle events mismatch")
+        timeout_entry = checks_by_name["timeout_cancel_teardown"]
+        if timeout_entry.get("timed_out") is not True or timeout_entry.get("cancelled") is not True:
+            errors.append("remote_spark_e2e.json: timeout_cancel_teardown flags mismatch")
+
+    return errors
+
+
 def validate_proof_artifacts(
     proof_dir: Path,
     expected_artifacts: tuple[str, ...] = EXPECTED_PROOF_ARTIFACTS,
@@ -1222,9 +1634,6 @@ def validate_proof_artifacts(
     """Return `(missing, invalid)` artifact diagnostics for durable proof files."""
     missing: list[str] = []
     invalid: list[str] = []
-    expected_check_set = set(APPROVAL_DAEMON_CHECK_NAMES)
-    expected_check_count = len(APPROVAL_DAEMON_CHECK_NAMES)
-
     for name in expected_artifacts:
         path = proof_dir / name
         if not path.is_file() or path.stat().st_size == 0:
@@ -1244,42 +1653,23 @@ def validate_proof_artifacts(
             invalid.append(f"{name}: passed is not true")
             continue
         if name == "approval_daemon.json":
-            if data.get("expected_checks") != list(APPROVAL_DAEMON_CHECK_NAMES):
-                invalid.append("approval_daemon.json: expected_checks mismatch")
-            duration = data.get("duration_seconds")
-            if (
-                isinstance(duration, bool)
-                or not isinstance(duration, (int, float))
-                or not math.isfinite(duration)
-                or duration < 0
-            ):
-                invalid.append("approval_daemon.json: invalid duration_seconds")
-            checks = data.get("checks")
-            if not isinstance(checks, list) or len(checks) != expected_check_count:
-                invalid.append("approval_daemon.json: checks list does not match expected checks")
-            elif any(
-                not isinstance(entry, dict)
-                or not isinstance(entry.get("name"), str)
-                or entry.get("status") != "passed"
-                for entry in checks
-            ) or {entry["name"] for entry in checks} != expected_check_set:
-                invalid.append("approval_daemon.json: not all expected checks passed")
-            expected_counts = {
-                "expected": expected_check_count,
-                "passed": expected_check_count,
-                "failed": 0,
-                "skipped": 0,
-                "missing": 0,
-            }
-            counts = data.get("counts")
-            if (
-                not isinstance(counts, dict)
-                or set(counts) != set(expected_counts)
-                or any(type(counts[k]) is not int or counts[k] != v for k, v in expected_counts.items())
-            ):
-                invalid.append("approval_daemon.json: counts mismatch")
-            if data.get("lingering_daemon_pids") != []:
-                invalid.append("approval_daemon.json: lingering daemon PIDs present")
+            invalid.extend(
+                _validate_check_suite_proof(
+                    name,
+                    data,
+                    APPROVAL_DAEMON_CHECK_NAMES,
+                    empty_list_fields=("lingering_daemon_pids",),
+                )
+            )
+        elif name == "remote_spark_e2e.json":
+            invalid.extend(
+                _validate_check_suite_proof(
+                    name,
+                    data,
+                    REMOTE_SPARK_CHECK_NAMES,
+                    empty_list_fields=("active_jobs", "outstanding_jobs"),
+                )
+            )
 
     return missing, invalid
 
@@ -1320,6 +1710,7 @@ def main(argv: list[str] | None = None) -> int:
     external_duck_proof: dict[str, Any] = {}
     external_pg_proof: dict[str, Any] = {}
     approval_daemon_proof: dict[str, Any] = {}
+    remote_spark_proof: dict[str, Any] = {}
 
     try:
         doctor_proof = run_doctor_checks()
@@ -1358,14 +1749,22 @@ def main(argv: list[str] | None = None) -> int:
             isolated_root, skip_postgres=args.skip_postgres
         )
         approval_proof_path = proof_dir / "approval_daemon.json"
-        if approval_proof_path.exists():
-            approval_proof_path.unlink()
+        approval_proof_path.unlink(missing_ok=True)
         approval_daemon_proof = drive_approval_daemon_e2e(isolated_root)
         approval_proof_path.write_text(
             json.dumps(approval_daemon_proof, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         if not approval_daemon_proof["passed"]:
             raise RuntimeError(f"Approval daemon proof failed: {approval_daemon_proof}")
+
+        remote_spark_proof_path = proof_dir / "remote_spark_e2e.json"
+        remote_spark_proof_path.unlink(missing_ok=True)
+        remote_spark_proof = drive_remote_spark_e2e(isolated_root)
+        remote_spark_proof_path.write_text(
+            json.dumps(remote_spark_proof, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        if not remote_spark_proof["passed"]:
+            raise RuntimeError(f"Remote Spark proof failed: {remote_spark_proof}")
     finally:
         if isolated_root.exists():
             shutil.rmtree(isolated_root)
@@ -1421,6 +1820,14 @@ def main(argv: list[str] | None = None) -> int:
             f"`duration_seconds={approval_daemon_proof.get('duration_seconds')}` "
             "([approval_daemon.json](approval_daemon.json))"
         ),
+        (
+            f"- **Remote Spark (`RemoteSparkShadowBackend` Fake Transport)**: "
+            f"`passed={remote_spark_proof.get('passed')}`, "
+            f"`checks_passed={remote_spark_proof.get('counts', {}).get('passed', 0)}"
+            f"/{remote_spark_proof.get('counts', {}).get('expected', 0)}`, "
+            f"`duration_seconds={remote_spark_proof.get('duration_seconds')}` "
+            "([remote_spark_e2e.json](remote_spark_e2e.json))"
+        ),
         "",
     ]
     (proof_dir / "verification_summary.md").write_text(
@@ -1433,6 +1840,7 @@ def main(argv: list[str] | None = None) -> int:
         and not missing
         and not invalid
         and bool(approval_daemon_proof.get("passed"))
+        and bool(remote_spark_proof.get("passed"))
         and bool(external_proof["passed"])
     )
     print(
@@ -1448,6 +1856,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ablation_summary": ablation_summary,
                 "external_e2e": external_proof,
                 "approval_daemon": approval_daemon_proof,
+                "remote_spark": remote_spark_proof,
             },
             indent=2,
             ensure_ascii=False,

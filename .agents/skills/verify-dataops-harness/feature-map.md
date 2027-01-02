@@ -91,9 +91,19 @@ This feature map documents every runnable DataOps-Harness workflow exercised end
   - `pause_reject_replay`: `/healthz` returns `200` (`status="ok"`), signed reject transitions the run to `RUNNING` with `rejection_count=1`, `max_turns=28`, 1 `feishu` decision, 1 `hitl_rejected` event, and audit `reason="reject_applied"`; replay returns `toast.type="info"`, `outcome="replayed"`, and `reason="already_applied"` with unchanged event/decision/card counts.
 - **Durable Proof Artifact**: `approval_daemon.json` (`passed=true`, `duration_seconds`, `expected_checks`, `counts`, per-check `checks`, and `lingering_daemon_pids=[]`).
 
-## 9. Ephemeral Instance Teardown & Evidence Persistence
+## 9. Remote Spark Shadow Backend (Fake Transport Lifecycle)
 
-- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox is deleted completely and verified absent (`isolated_removed=true`), while all 7 durable proof files remain intact inside `<proof_dir>` (default `/tmp/dataops-harness-proof`), summarized in `verification_summary.md`. `stop_pgserver_cluster` removes `/tmp/pgs_verify_*` best-effort (`ignore_errors=True`); verify zero leftover `/tmp/pgs_verify_*` directories externally after PostgreSQL runs. Live repository `workspace/` and `runs/` are gitignored, so `git status` does not detect writes there.
+- **User Command / Interface**: `run_verification.py` executes two sequential checks directly inside `<isolated_root>/remote_spark` using real `RemoteSparkShadowBackend` and `ShadowOverlayVerifier` backed by `FakeRemoteSparkBackend` helpers imported from `tests/test_remote_spark_protocol.py`:
+  - `success_lifecycle`: builds an isolated Spark+dbt repository, patches `spark_jobs/trivial_shadow.py` in a run worktree, and runs `ShadowOverlayVerifier.verify(...)` against a `FakeRemoteSparkBackend` scenario returning shard logs and task metrics.
+  - `timeout_cancel_teardown`: runs `ShadowOverlayVerifier.verify(...)` with a deterministic `_FakeClock` and non-terminating poll scenario to force timeout cancellation and cleanup.
+- **Expected Outcome**: Both checks pass with zero failures, skips, or missing results, zero leaked shadow directories, and `active_jobs=[]` / `outstanding_jobs=[]`.
+  - `success_lifecycle`: `res.passed=true`, `backend_name="remote_spark"`, `oracle_name="default_integrity"` (`passed=true`), safe `dsh-*` job name (`<= 63` chars), exact lifecycle order `submit -> poll -> fetch_logs -> fetch_metrics -> teardown`, matching `logs`, `metrics`, and `evidence` files persisted on disk, `shadow` directory deleted, and zero active/outstanding jobs.
+  - `timeout_cancel_teardown`: `res.passed=false` with timeout failure reason, no oracle verdict, `state="timed_out"`, `timed_out=true`, `cancelled=true`, `poll` count `>= 2`, cleanup order `cancel < fetch_logs < fetch_metrics < teardown`, evidence preserved with timeout logs, `shadow` directory deleted, and zero active/outstanding jobs.
+- **Durable Proof Artifact**: `remote_spark_e2e.json` (`passed=true`, `duration_seconds`, `expected_checks`, `counts`, per-check `checks`, `active_jobs=[]`, and `outstanding_jobs=[]`).
+
+## 10. Ephemeral Instance Teardown & Evidence Persistence
+
+- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox is deleted completely and verified absent (`isolated_removed=true`), while all 8 durable proof files remain intact inside `<proof_dir>` (default `/tmp/dataops-harness-proof`), summarized in `verification_summary.md`. `stop_pgserver_cluster` removes `/tmp/pgs_verify_*` best-effort (`ignore_errors=True`); verify zero leftover `/tmp/pgs_verify_*` directories externally after PostgreSQL runs. Live repository `workspace/` and `runs/` are gitignored, so `git status` does not detect writes there.
 
 ## Uncovered Surfaces (Verify Separately)
 
@@ -101,5 +111,5 @@ The following user-facing surfaces are outside `run_verification.py` and require
 
 - **Remaining approval-plane checks (full `local_replay` dbt Feishu CLI test, `src.cli decision`, direct HTTP `/approvals/<run_id>/decision` invalid-token tests, and Kind Kubernetes deployment)**: local `src.cli serve` + Feishu emulator `pause_approve_replay` (`github_pr`) and `pause_reject_replay` are covered in section 8 (`approval_daemon.json`), while `tests/test_feishu_adapter.py::test_feishu_cli_serve_emulator_pause_approve_e2e`, `tests/test_feishu_adapter.py::test_feishu_cli_serve_emulator_pause_reject_e2e`, `tests/test_approval_daemon.py`, and `tests/kind_approval_e2e.py` remain verified by their dedicated pytest/CI suites.
 - **ClickHouse shadow backend (`dbt-clickhouse`, optional extra `clickhouse`)**: `src/adapters/clickhouse_adapter.py`, `tests/test_clickhouse_shadow_backend.py`.
-- **Remote Spark backends (Kubernetes Jobs & Databricks Jobs API 2.2)**: `src/adapters/remote_spark.py`, `src/adapters/kubernetes_spark.py`, `src/adapters/databricks_spark.py`, `tests/kind_kubernetes_spark_e2e.py`, `tests/databricks_live_gate.py`.
+- **Live Remote Spark backends (Kubernetes Jobs & Databricks Jobs API 2.2)**: fake-transport `RemoteSparkShadowBackend` lifecycle is covered in section 9 (`remote_spark_e2e.json`), while live Kubernetes Jobs (`src/adapters/kubernetes_spark.py`, `tests/kind_kubernetes_spark_e2e.py`) and live Databricks Jobs API 2.2 (`src/adapters/databricks_spark.py`, `tests/databricks_live_gate.py`) remain verified separately.
 - **Workspace seeding & extra CLI flags (`--role`, `--alert`, `--openlineage`, `--dbt-manifest`, `--no-execute`, `--allow-manifestless-fix`)**: `benchmarks/reset_env.py`, `src/cli.py`, `src/adapters/model_adapter.py`.

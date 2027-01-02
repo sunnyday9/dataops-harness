@@ -431,6 +431,39 @@ def _stub_heavy_verifier_stages(
         "drive_external_postgres_e2e",
         lambda _root, skip_postgres=False: {"skipped": True, "reason": "stub"},
     )
+    monkeypatch.setattr(
+        mod,
+        "drive_remote_spark_e2e",
+        lambda _root: {
+            "passed": True,
+            "duration_seconds": 0.25,
+            "expected_checks": list(mod.REMOTE_SPARK_CHECK_NAMES),
+            "counts": {
+                "expected": 2,
+                "passed": 2,
+                "failed": 0,
+                "skipped": 0,
+                "missing": 0,
+            },
+            "checks": [
+                {
+                    "name": "success_lifecycle",
+                    "status": "passed",
+                    "duration_seconds": 0.15,
+                    "events": list(mod.REMOTE_SPARK_SUCCESS_EVENTS),
+                },
+                {
+                    "name": "timeout_cancel_teardown",
+                    "status": "passed",
+                    "duration_seconds": 0.1,
+                    "timed_out": True,
+                    "cancelled": True,
+                },
+            ],
+            "active_jobs": [],
+            "outstanding_jobs": [],
+        },
+    )
 
 
 def test_verify_dataops_harness_feature_map_covers_approval_daemon() -> None:
@@ -686,8 +719,327 @@ def test_verify_dataops_harness_approval_daemon_failure_propagation(
         assert mod.main(["--proof-dir", str(proof_case)]) == 1, case_name
 
 
+def test_verify_dataops_harness_feature_map_covers_remote_spark() -> None:
+    """Verify skill docs reference remote_spark_e2e.json, checks, and protocol tests."""
+    feature_map = (SKILLS_ROOT / "verify-dataops-harness" / "feature-map.md").read_text(
+        encoding="utf-8"
+    )
+    skill_md = (SKILLS_ROOT / "verify-dataops-harness" / "SKILL.md").read_text(encoding="utf-8")
+    protocol_tests = (REPO_ROOT / "tests" / "test_remote_spark_protocol.py").read_text(
+        encoding="utf-8"
+    )
+
+    for token in (
+        "remote_spark_e2e.json",
+        "success_lifecycle",
+        "timeout_cancel_teardown",
+        "RemoteSparkShadowBackend",
+    ):
+        assert token in skill_md, f"Missing {token!r} in SKILL.md"
+        assert token in feature_map, f"Missing {token!r} in feature-map.md"
+    assert "FakeRemoteSparkBackend" in protocol_tests
+    for func_name in (
+        "test_shadow_verifier_remote_spark_success_logs_metrics_oracle_and_teardown",
+        "test_shadow_verifier_remote_timeout_cancels_tears_down_and_keeps_evidence",
+    ):
+        assert f"def {func_name}(" in protocol_tests
+
+
+def test_verify_dataops_harness_remote_spark_failure_propagation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failures, skips, missing checks, leaked jobs, and bad proofs must fail verification."""
+    mod = _load_run_verification_module()
+
+    def _ok_success(_sandbox: Path) -> dict[str, object]:
+        return {
+            "name": "success_lifecycle",
+            "status": "passed",
+            "duration_seconds": 0.1,
+            "events": list(mod.REMOTE_SPARK_SUCCESS_EVENTS),
+            "active_jobs": [],
+            "outstanding_jobs": [],
+        }
+
+    def _ok_timeout(_sandbox: Path) -> dict[str, object]:
+        return {
+            "name": "timeout_cancel_teardown",
+            "status": "passed",
+            "duration_seconds": 0.1,
+            "timed_out": True,
+            "cancelled": True,
+            "active_jobs": [],
+            "outstanding_jobs": [],
+        }
+
+    for exc_label, boom in (
+        ("runtime_error", lambda _s: (_ for _ in ()).throw(RuntimeError("boom"))),
+        ("type_error", lambda _s: (_ for _ in ()).throw(TypeError("bad type"))),
+        ("index_error", lambda _s: (_ for _ in ()).throw(IndexError("empty list"))),
+        ("non_dict", lambda _s: None),
+    ):
+        fail_res = mod.drive_remote_spark_e2e(
+            tmp_path / f"iso_rs_{exc_label}",
+            checks=(
+                ("success_lifecycle", _ok_success),
+                ("timeout_cancel_teardown", boom),
+            ),
+        )
+        assert fail_res["passed"] is False, exc_label
+        assert fail_res["counts"] == {
+            "expected": 2,
+            "passed": 1,
+            "failed": 1,
+            "skipped": 0,
+            "missing": 0,
+        }, exc_label
+
+    skip_res = mod.drive_remote_spark_e2e(
+        tmp_path / "iso_rs_skip",
+        checks=(
+            ("success_lifecycle", _ok_success),
+            (
+                "timeout_cancel_teardown",
+                lambda _s: {"name": "timeout_cancel_teardown", "status": "skipped", "duration_seconds": 0.0},
+            ),
+        ),
+    )
+    assert skip_res["passed"] is False
+    assert skip_res["counts"] == {
+        "expected": 2,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 1,
+        "missing": 0,
+    }
+
+    missing_res = mod.drive_remote_spark_e2e(
+        tmp_path / "iso_rs_missing",
+        checks=(("success_lifecycle", _ok_success),),
+    )
+    assert missing_res["passed"] is False
+    assert missing_res["counts"] == {
+        "expected": 2,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "missing": 1,
+    }
+
+    spoof_res = mod.drive_remote_spark_e2e(
+        tmp_path / "iso_rs_spoof",
+        checks=(
+            ("success_lifecycle", lambda _s: {**_ok_success(_s), "name": "bogus"}),
+            ("timeout_cancel_teardown", _ok_timeout),
+        ),
+    )
+    assert spoof_res["passed"] is True
+    assert [c["name"] for c in spoof_res["checks"]] == [
+        "success_lifecycle",
+        "timeout_cancel_teardown",
+    ]
+
+    for leak_field in ("active_jobs", "outstanding_jobs"):
+        leak_res = mod.drive_remote_spark_e2e(
+            tmp_path / f"iso_rs_leak_{leak_field}",
+            checks=(
+                ("success_lifecycle", lambda _s, _f=leak_field: {**_ok_success(_s), _f: ["dsh-1"]}),
+                ("timeout_cancel_teardown", _ok_timeout),
+            ),
+        )
+        assert leak_res["passed"] is False, leak_field
+        assert leak_res[leak_field] == ["dsh-1"], leak_field
+
+    _stub_heavy_verifier_stages(mod, monkeypatch)
+    monkeypatch.setattr(
+        mod,
+        "drive_approval_daemon_e2e",
+        lambda _root: {
+            "passed": True,
+            "duration_seconds": 0.5,
+            "expected_checks": list(mod.APPROVAL_DAEMON_CHECK_NAMES),
+            "counts": {"expected": 2, "passed": 2, "failed": 0, "skipped": 0, "missing": 0},
+            "checks": [
+                {"name": "pause_approve_replay", "status": "passed", "duration_seconds": 0.3},
+                {"name": "pause_reject_replay", "status": "passed", "duration_seconds": 0.2},
+            ],
+            "lingering_daemon_pids": [],
+        },
+    )
+
+    tmp_before = set(Path("/tmp").glob("dataops-verify-*"))
+    for label, bad_res in (("fail", fail_res), ("skip", skip_res), ("missing", missing_res)):
+        proof_bad = tmp_path / f"rs_proof_{label}"
+        proof_bad.mkdir(parents=True, exist_ok=True)
+        (proof_bad / "remote_spark_e2e.json").write_text(
+            json.dumps({"passed": True, "stale": True}), encoding="utf-8"
+        )
+        monkeypatch.setattr(mod, "drive_remote_spark_e2e", lambda _root, _r=bad_res: _r)
+        with pytest.raises(RuntimeError, match="Remote Spark proof failed"):
+            mod.main(["--proof-dir", str(proof_bad)])
+        persisted = json.loads((proof_bad / "remote_spark_e2e.json").read_text(encoding="utf-8"))
+        assert persisted["passed"] is False
+        assert "stale" not in persisted
+    assert set(Path("/tmp").glob("dataops-verify-*")) - tmp_before == set()
+
+    valid_remote_spark = {
+        "passed": True,
+        "duration_seconds": 0.4,
+        "expected_checks": list(mod.REMOTE_SPARK_CHECK_NAMES),
+        "counts": {
+            "expected": 2,
+            "passed": 2,
+            "failed": 0,
+            "skipped": 0,
+            "missing": 0,
+        },
+        "checks": [
+            {
+                "name": "success_lifecycle",
+                "status": "passed",
+                "duration_seconds": 0.25,
+                "events": list(mod.REMOTE_SPARK_SUCCESS_EVENTS),
+            },
+            {
+                "name": "timeout_cancel_teardown",
+                "status": "passed",
+                "duration_seconds": 0.15,
+                "timed_out": True,
+                "cancelled": True,
+            },
+        ],
+        "active_jobs": [],
+        "outstanding_jobs": [],
+    }
+    orig_validate = mod.validate_proof_artifacts
+    monkeypatch.setattr(mod, "drive_remote_spark_e2e", lambda _root: valid_remote_spark)
+
+    for case_name, mutate in (
+        ("missing", lambda p: p.unlink()),
+        ("malformed", lambda p: p.write_text("{bad json", encoding="utf-8")),
+        ("invalid_utf8", lambda p: p.write_bytes(b"\xff\xfe\x00")),
+        (
+            "bool_in_counts",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_remote_spark,
+                        "counts": {**valid_remote_spark["counts"], "failed": False},
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "wrong_expected_checks",
+            lambda p: p.write_text(
+                json.dumps({**valid_remote_spark, "expected_checks": ["bogus"]}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "bool_duration",
+            lambda p: p.write_text(
+                json.dumps({**valid_remote_spark, "duration_seconds": True}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "check_bool_duration",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_remote_spark,
+                        "checks": [
+                            {**valid_remote_spark["checks"][0], "duration_seconds": False},
+                            valid_remote_spark["checks"][1],
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "unhashable_check_name",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_remote_spark,
+                        "checks": [
+                            valid_remote_spark["checks"][0],
+                            {**valid_remote_spark["checks"][1], "name": ["bad"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "wrong_events_order",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_remote_spark,
+                        "checks": [
+                            {
+                                **valid_remote_spark["checks"][0],
+                                "events": ["submit", "poll", "teardown"],
+                            },
+                            valid_remote_spark["checks"][1],
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "skipped_with_passed_true",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_remote_spark,
+                        "counts": {**valid_remote_spark["counts"], "passed": 1, "skipped": 1},
+                        "checks": [
+                            valid_remote_spark["checks"][0],
+                            {**valid_remote_spark["checks"][1], "status": "skipped"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "active_jobs_non_empty",
+            lambda p: p.write_text(
+                json.dumps({**valid_remote_spark, "active_jobs": ["dsh-active"]}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "outstanding_jobs_non_empty",
+            lambda p: p.write_text(
+                json.dumps({**valid_remote_spark, "outstanding_jobs": ["dsh-leftover"]}),
+                encoding="utf-8",
+            ),
+        ),
+    ):
+        proof_case = tmp_path / f"rs_case_{case_name}"
+
+        def _mutating_validate(
+            proof_dir: Path,
+            expected_artifacts: tuple[str, ...] = mod.EXPECTED_PROOF_ARTIFACTS,
+            _mutate=mutate,
+        ) -> tuple[list[str], list[str]]:
+            _mutate(proof_dir / "remote_spark_e2e.json")
+            return orig_validate(proof_dir, expected_artifacts)
+
+        monkeypatch.setattr(mod, "validate_proof_artifacts", _mutating_validate)
+        assert mod.main(["--proof-dir", str(proof_case)]) == 1, case_name
+
+
 def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) -> None:
-    """Run verify-dataops-harness end-to-end and prove all 7 proof artifacts survive teardown."""
+    """Run verify-dataops-harness end-to-end and prove all 8 proof artifacts survive teardown."""
     proof_dir = tmp_path / "durable_proof"
     script = SKILLS_ROOT / "verify-dataops-harness" / "scripts" / "run_verification.py"
     ws_before = _snapshot_tree(REPO_ROOT / "workspace")
@@ -710,13 +1062,16 @@ def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) ->
     assert summary["missing_artifacts"] == []
     assert summary["invalid_artifacts"] == []
     assert "approval_daemon.json" in summary["artifacts"]
+    assert "remote_spark_e2e.json" in summary["artifacts"]
     assert summary["approval_daemon"]["passed"] is True
+    assert summary["remote_spark"]["passed"] is True
 
     expected_artifacts = (
         "doctor.json",
         "cli_lifecycle.json",
         "formal_check.json",
         "approval_daemon.json",
+        "remote_spark_e2e.json",
         "ablation_report.md",
         "external_e2e.json",
         "verification_summary.md",
@@ -728,6 +1083,7 @@ def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) ->
 
     summary_md = (proof_dir / "verification_summary.md").read_text(encoding="utf-8")
     assert "approval_daemon.json" in summary_md
+    assert "remote_spark_e2e.json" in summary_md
 
     approval_data = json.loads((proof_dir / "approval_daemon.json").read_text(encoding="utf-8"))
     assert approval_data["passed"] is True
@@ -751,6 +1107,35 @@ def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) ->
     assert checks_by_name["pause_reject_replay"]["rejection_count"] == 1
     assert checks_by_name["pause_reject_replay"]["max_turns"] == 28
     assert checks_by_name["pause_reject_replay"]["replay_toast_type"] == "info"
+
+    rs_data = json.loads((proof_dir / "remote_spark_e2e.json").read_text(encoding="utf-8"))
+    assert rs_data["passed"] is True
+    assert rs_data["duration_seconds"] >= 0
+    assert rs_data["counts"] == {
+        "expected": 2,
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0,
+        "missing": 0,
+    }
+    assert rs_data["active_jobs"] == []
+    assert rs_data["outstanding_jobs"] == []
+    rs_by_name = {entry["name"]: entry for entry in rs_data["checks"]}
+    assert set(rs_by_name) == {"success_lifecycle", "timeout_cancel_teardown"}
+    assert rs_by_name["success_lifecycle"]["state"] == "succeeded"
+    assert rs_by_name["success_lifecycle"]["events"] == [
+        "submit",
+        "poll",
+        "fetch_logs",
+        "fetch_metrics",
+        "teardown",
+    ]
+    assert rs_by_name["success_lifecycle"]["oracle_passed"] is True
+    assert rs_by_name["success_lifecycle"]["shadow_dir_removed"] is True
+    assert rs_by_name["timeout_cancel_teardown"]["state"] == "timed_out"
+    assert rs_by_name["timeout_cancel_teardown"]["timed_out"] is True
+    assert rs_by_name["timeout_cancel_teardown"]["cancelled"] is True
+    assert rs_by_name["timeout_cancel_teardown"]["shadow_dir_removed"] is True
 
     cli_data = json.loads((proof_dir / "cli_lifecycle.json").read_text(encoding="utf-8"))
     assert cli_data["final_status"]["status"] == "RESOLVED"
