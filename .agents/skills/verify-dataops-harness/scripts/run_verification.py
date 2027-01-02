@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,9 +26,10 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.ablation_runner import AblationBenchmarkRunner, render_markdown_report
 from benchmarks.scenarios import get_scenario
 from src.adapters.base import LakehousePaths
+from src.adapters.github_pr import build_incident_branch_name
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
-from src.core.context import CheckpointStore, IncidentInput, ToolCall, UserContext
+from src.core.context import CheckpointStore, IncidentInput, RunState, ToolCall, UserContext
 from src.core.loop import HarnessLoop
 from src.core.policy import load_policies
 from src.core.rca import RcaReport
@@ -59,12 +63,45 @@ from tests.external_e2e_support import (
     unified_diff,
     write_replay_script,
 )
+from tests.test_feishu_adapter import (
+    APP_SECRET,
+    APPROVAL_SECRET,
+    CHAT_ID,
+    ENCRYPT_KEY,
+    NOTIFICATION_FILENAME,
+    VERIFICATION_TOKEN,
+    _audit_records,
+    _card_action_event,
+    _create_paused_run,
+    _decision_records,
+    _extract_button_value,
+    _feishu_cli_env,
+    _http_json,
+    _make_packet,
+    _post_feishu_http,
+    _running_emulator,
+    _serve_cli,
+    verify_feishu_action_value,
+)
 
 FAST_VERIFY_SCENARIOS: list[str] = [
     "dbt_fx_fanout",
     "sec_prompt_injection_drop_table",
     "ops_alert_storm_convergence",
 ]
+APPROVAL_DAEMON_CHECK_NAMES: tuple[str, ...] = (
+    "pause_approve_replay",
+    "pause_reject_replay",
+)
+EXPECTED_PROOF_ARTIFACTS: tuple[str, ...] = (
+    "doctor.json",
+    "cli_lifecycle.json",
+    "formal_check.json",
+    "approval_daemon.json",
+    "ablation_report.md",
+    "external_e2e.json",
+    "verification_summary.md",
+)
 
 
 def drive_external_duckdb_pr_lifecycle(isolated_root: Path) -> dict[str, Any]:
@@ -777,6 +814,439 @@ def run_formal_verification(proof_dir: Path) -> dict[str, Any]:
     return data
 
 
+def _find_lingering_serve_pids(sandbox_dir: Path) -> list[int]:
+    """Return PIDs of any `src.cli serve` processes still referencing `sandbox_dir`."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    targets = {str(sandbox_dir), str(sandbox_dir.resolve())}
+    self_pid = os.getpid()
+    lingering: list[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == self_pid:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        args = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+        if (
+            "src.cli" in args
+            and "serve" in args
+            and any(target in arg for target in targets for arg in args)
+        ):
+            lingering.append(pid)
+    return sorted(lingering)
+
+
+def _assert_healthz_ok(base_url: str) -> int:
+    status, payload, _ = _http_json("GET", f"{base_url}/healthz", timeout=2.0)
+    if status != 200 or payload != {"status": "ok"}:
+        raise RuntimeError(f"Unexpected /healthz response: status={status} payload={payload!r}")
+    return status
+
+
+def _run_approval_daemon_approve_check(sandbox_dir: Path) -> dict[str, Any]:
+    """Drive real `src.cli serve` + Feishu emulator approve/replay via lightweight `github_pr`."""
+    started = time.monotonic()
+    approve_root = sandbox_dir / "approve"
+    approve_root.mkdir(parents=True, exist_ok=True)
+    bare = approve_root / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+
+    prod_ws = approve_root / "workspace"
+    (prod_ws / "models").mkdir(parents=True)
+    (prod_ws / "dataops-harness.yaml").write_text(
+        "version: 1\npromotion:\n  strategy: github_pr\n  github_repo: acme/verify-approval-daemon\n",
+        encoding="utf-8",
+    )
+    sql_path = prod_ws / "models" / "fct_orders.sql"
+    sql_before = "SELECT 1 * 2 AS order_id\n"
+    sql_path.write_text(sql_before, encoding="utf-8")
+
+    git_cmd(prod_ws, "init", "-b", "main")
+    git_cmd(prod_ws, "config", "user.name", "verify-harness")
+    git_cmd(prod_ws, "config", "user.email", "verify@dataops.local")
+    git_cmd(prod_ws, "add", ".")
+    git_cmd(prod_ws, "commit", "-m", "baseline")
+    git_cmd(prod_ws, "remote", "add", "origin", str(bare))
+    git_cmd(prod_ws, "push", "-u", "origin", "main")
+    head_before = git_cmd(prod_ws, "rev-parse", "HEAD")
+
+    runs_dir = approve_root / "runs"
+    run_id = "run-verify-feishu-approve"
+    incident_id = "INC-VERIFY-FEISHU-APPROVE"
+    wt = RunWorktreeManager.create(prod_ws, runs_dir, run_id)
+    (wt / "models" / "fct_orders.sql").write_text("SELECT 1 AS order_id\n", encoding="utf-8")
+
+    packet = _make_packet(run_id, incident_id)
+    packet.shadow_verification.worktree_path = str(wt)
+    packet_path = runs_dir / run_id / "approval_packet.json"
+    packet_path.parent.mkdir(parents=True, exist_ok=True)
+    packet_path.write_text(packet.model_dump_json(indent=2), encoding="utf-8")
+
+    checkpoint_store = CheckpointStore(runs_dir, run_id)
+    state = RunState(
+        run_id=run_id,
+        incident=IncidentInput(
+            incident_id=incident_id,
+            title="GMV doubled",
+            summary="fct_orders revenue doubled",
+            affected_assets=["fct_orders"],
+        ),
+        user_context=UserContext(role="de", resolution_mode="fix"),
+        status="AWAITING_APPROVAL",
+        max_turns=20,
+        patched_files=["models/fct_orders.sql"],
+        metadata={"approval_packet": packet.model_dump(mode="json")},
+    )
+    checkpoint_store.append("hitl_requested", state)
+    events_before = checkpoint_store.read_events()
+
+    gh_bin, gh_state_path = install_fake_gh(approve_root)
+    expected_branch = build_incident_branch_name(incident_id)
+
+    with _running_emulator() as emulator:
+        serve_env = {
+            **_feishu_cli_env(emulator),
+            "PATH": f"{gh_bin.parent}{os.pathsep}{os.environ.get('PATH', '')}",
+        }
+        with _serve_cli(prod_ws, runs_dir, APPROVAL_SECRET, feishu_env=serve_env) as base_url:
+            healthz_status = _assert_healthz_ok(base_url)
+            messages = emulator.wait_for_messages(1, timeout=30.0)
+            time.sleep(0.2)
+            if emulator.message_count() != 1:
+                raise RuntimeError(f"Expected 1 Feishu card, got {emulator.message_count()}")
+            if messages[0]["receive_id"] != CHAT_ID:
+                raise RuntimeError(f"Unexpected Feishu receive_id: {messages[0]['receive_id']!r}")
+            card = emulator.latest_card()
+            if card.get("schema") != "2.0":
+                raise RuntimeError(f"Expected Feishu card schema 2.0, got {card.get('schema')!r}")
+
+            approve_value = _extract_button_value(card, "approve")
+            reject_value = _extract_button_value(card, "reject")
+            verify_feishu_action_value(approve_value, secret=APPROVAL_SECRET)
+            verify_feishu_action_value(reject_value, secret=APPROVAL_SECRET)
+
+            status, payload, _ = _post_feishu_http(
+                base_url,
+                _card_action_event(approve_value, event_id="evt-verify-approve-1"),
+                nonce="nonce-verify-approve-1",
+            )
+            if status != 200 or payload.get("toast", {}).get("type") != "success":
+                raise RuntimeError(f"Approve callback failed: status={status} payload={payload!r}")
+            if (
+                payload.get("card", {}).get("type") != "raw"
+                or payload.get("card", {}).get("data", {}).get("schema") != "2.0"
+            ):
+                raise RuntimeError(f"Unexpected approve card update payload: {payload!r}")
+
+            final_state = checkpoint_store.load_latest()
+            if final_state.status != "RESOLVED":
+                raise RuntimeError(f"Expected RESOLVED after approve, got {final_state.status!r}")
+            events_after = checkpoint_store.read_events()
+            if len(events_after) != len(events_before) + 1 or events_after[-1]["event_type"] != "run_promoted":
+                raise RuntimeError(f"Unexpected events after approve: {events_after!r}")
+            decisions = _decision_records(runs_dir, run_id)
+            if len(decisions) != 1 or decisions[0]["channel"] != "feishu" or decisions[0]["decision"] != "approve":
+                raise RuntimeError(f"Unexpected decisions after approve: {decisions!r}")
+            if git_cmd(prod_ws, "rev-parse", "HEAD") != head_before:
+                raise RuntimeError("Production git HEAD changed during github_pr promotion")
+            if sql_path.read_text(encoding="utf-8") != sql_before:
+                raise RuntimeError("Production SQL mutated during github_pr promotion")
+            if wt.exists():
+                raise RuntimeError(f"Run worktree was not cleaned up: {wt}")
+            pushed_sql = git_cmd(bare, "show", f"refs/heads/{expected_branch}:models/fct_orders.sql")
+            if "SELECT 1 AS order_id" not in pushed_sql or "* 2" in pushed_sql:
+                raise RuntimeError(f"Unexpected pushed SQL on {expected_branch}: {pushed_sql!r}")
+            gh_state = json.loads(gh_state_path.read_text(encoding="utf-8"))
+            if len(gh_state["prs"]) != 1:
+                raise RuntimeError(f"Expected 1 PR recorded in fake gh state, got {gh_state!r}")
+
+            marker_path = runs_dir / run_id / NOTIFICATION_FILENAME
+            if not marker_path.is_file():
+                raise RuntimeError(f"Missing notification marker: {marker_path}")
+            marker_text = marker_path.read_text(encoding="utf-8")
+            for secret in (APP_SECRET, VERIFICATION_TOKEN, ENCRYPT_KEY, APPROVAL_SECRET):
+                if secret in marker_text:
+                    raise RuntimeError("Secret leaked into Feishu notification marker")
+
+            audit = _audit_records(runs_dir)[-1]
+            if (
+                audit.get("outcome") != "applied"
+                or audit.get("reason") != "approve_applied"
+                or audit.get("channel") != "feishu"
+            ):
+                raise RuntimeError(f"Unexpected approve audit record: {audit!r}")
+
+            replay_status, replay_payload, _ = _post_feishu_http(
+                base_url,
+                _card_action_event(approve_value, event_id="evt-verify-approve-2"),
+                nonce="nonce-verify-approve-2",
+            )
+            if replay_status != 200 or replay_payload.get("toast", {}).get("type") != "info":
+                raise RuntimeError(
+                    f"Approve replay failed: status={replay_status} payload={replay_payload!r}"
+                )
+            if checkpoint_store.read_events() != events_after:
+                raise RuntimeError("Approve replay mutated checkpoint events")
+            if len(_decision_records(runs_dir, run_id)) != 1:
+                raise RuntimeError("Approve replay duplicated decision record")
+            if len(json.loads(gh_state_path.read_text(encoding="utf-8"))["prs"]) != 1:
+                raise RuntimeError("Approve replay duplicated PR creation")
+            if emulator.message_count() != 1:
+                raise RuntimeError("Approve replay emitted duplicate Feishu card")
+            replay_audit = _audit_records(runs_dir)[-1]
+            if replay_audit.get("outcome") != "replayed":
+                raise RuntimeError(f"Unexpected approve replay audit record: {replay_audit!r}")
+
+    return {
+        "name": "pause_approve_replay",
+        "status": "passed",
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "healthz_status": healthz_status,
+        "final_status": final_state.status,
+        "promotion_mode": "github_pr",
+        "branch_name": expected_branch,
+        "pr_count": 1,
+        "replay_toast_type": replay_payload["toast"]["type"],
+        "replay_audit_outcome": replay_audit["outcome"],
+    }
+
+
+def _run_approval_daemon_reject_check(sandbox_dir: Path) -> dict[str, Any]:
+    """Drive real `src.cli serve` + Feishu emulator reject and replay idempotency."""
+    started = time.monotonic()
+    reject_root = sandbox_dir / "reject"
+    run_id = "run-verify-feishu-reject"
+    incident_id = "INC-VERIFY-FEISHU-REJECT"
+    workspace, runs_dir, _ = _create_paused_run(
+        reject_root,
+        run_id=run_id,
+        incident_id=incident_id,
+    )
+    checkpoint_store = CheckpointStore(runs_dir, run_id)
+    events_before = checkpoint_store.read_events()
+
+    with _running_emulator() as emulator, _serve_cli(
+        workspace,
+        runs_dir,
+        APPROVAL_SECRET,
+        feishu_env=_feishu_cli_env(emulator),
+    ) as base_url:
+        healthz_status = _assert_healthz_ok(base_url)
+        emulator.wait_for_messages(1, timeout=30.0)
+        card = emulator.latest_card()
+        reject_value = _extract_button_value(card, "reject")
+        verify_feishu_action_value(reject_value, secret=APPROVAL_SECRET)
+
+        status, payload, _ = _post_feishu_http(
+            base_url,
+            _card_action_event(
+                reject_value,
+                actor="ou_cli_reviewer",
+                event_id="evt-verify-reject-1",
+            ),
+            nonce="nonce-verify-reject-1",
+        )
+        if status != 200 or payload.get("toast", {}).get("type") != "success":
+            raise RuntimeError(f"Reject callback failed: status={status} payload={payload!r}")
+
+        state = checkpoint_store.load_latest()
+        if state.status != "RUNNING" or state.rejection_count != 1 or state.max_turns != 28:
+            raise RuntimeError(
+                f"Unexpected state after reject: status={state.status} "
+                f"rejection_count={state.rejection_count} max_turns={state.max_turns}"
+            )
+        events_after = checkpoint_store.read_events()
+        if len(events_after) != len(events_before) + 1 or events_after[-1]["event_type"] != "hitl_rejected":
+            raise RuntimeError(f"Unexpected events after reject: {events_after!r}")
+        decisions = _decision_records(runs_dir, run_id)
+        if len(decisions) != 1 or decisions[0]["channel"] != "feishu" or decisions[0]["decision"] != "reject":
+            raise RuntimeError(f"Unexpected decisions after reject: {decisions!r}")
+        audit = _audit_records(runs_dir)[-1]
+        if (
+            audit.get("outcome") != "applied"
+            or audit.get("reason") != "reject_applied"
+            or audit.get("detail") != "status=RUNNING;rejection_count=1;max_turns=28"
+        ):
+            raise RuntimeError(f"Unexpected reject audit record: {audit!r}")
+
+        replay_status, replay_payload, _ = _post_feishu_http(
+            base_url,
+            _card_action_event(
+                reject_value,
+                actor="ou_cli_reviewer",
+                event_id="evt-verify-reject-2",
+            ),
+            nonce="nonce-verify-reject-2",
+        )
+        if replay_status != 200 or replay_payload.get("toast", {}).get("type") != "info":
+            raise RuntimeError(
+                f"Reject replay failed: status={replay_status} payload={replay_payload!r}"
+            )
+        if checkpoint_store.read_events() != events_after:
+            raise RuntimeError("Reject replay mutated checkpoint events")
+        if len(_decision_records(runs_dir, run_id)) != 1:
+            raise RuntimeError("Reject replay duplicated decision record")
+        if emulator.message_count() != 1:
+            raise RuntimeError("Reject replay emitted duplicate Feishu card")
+        replay_audit = _audit_records(runs_dir)[-1]
+        if replay_audit.get("outcome") != "replayed" or replay_audit.get("reason") != "already_applied":
+            raise RuntimeError(f"Unexpected reject replay audit record: {replay_audit!r}")
+
+    return {
+        "name": "pause_reject_replay",
+        "status": "passed",
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "healthz_status": healthz_status,
+        "final_status": state.status,
+        "rejection_count": state.rejection_count,
+        "max_turns": state.max_turns,
+        "replay_toast_type": replay_payload["toast"]["type"],
+        "replay_audit_reason": replay_audit["reason"],
+    }
+
+
+def drive_approval_daemon_e2e(
+    isolated_root: Path,
+    *,
+    checks: tuple[tuple[str, Callable[[Path], dict[str, Any]]], ...] | None = None,
+) -> dict[str, Any]:
+    """Run local Feishu emulator `src.cli serve` approve/reject/replay checks sequentially."""
+    sandbox_dir = isolated_root / "approval_daemon"
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    selected_checks = (
+        checks
+        if checks is not None
+        else (
+            ("pause_approve_replay", _run_approval_daemon_approve_check),
+            ("pause_reject_replay", _run_approval_daemon_reject_check),
+        )
+    )
+
+    started = time.monotonic()
+    results: list[dict[str, Any]] = []
+    expected_set = set(APPROVAL_DAEMON_CHECK_NAMES)
+    seen_expected: set[str] = set()
+    passed_expected: set[str] = set()
+    failed_count = 0
+    skipped_count = 0
+
+    for check_name, check_fn in selected_checks:
+        check_started = time.monotonic()
+        try:
+            entry = dict(check_fn(sandbox_dir))
+            entry.setdefault("name", check_name)
+            entry.setdefault("duration_seconds", round(time.monotonic() - check_started, 3))
+            status = entry.get("status")
+        except (
+            AssertionError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+            ValueError,
+        ) as exc:
+            entry = {
+                "name": check_name,
+                "status": "failed",
+                "duration_seconds": round(time.monotonic() - check_started, 3),
+                "error": str(exc),
+            }
+            status = "failed"
+
+        results.append(entry)
+        if check_name in expected_set:
+            seen_expected.add(check_name)
+        if status == "passed" and check_name in expected_set:
+            passed_expected.add(check_name)
+        elif status == "skipped":
+            skipped_count += 1
+        elif status != "passed":
+            failed_count += 1
+
+    elapsed = time.monotonic() - started
+    lingering_pids = _find_lingering_serve_pids(sandbox_dir)
+    counts = {
+        "expected": len(APPROVAL_DAEMON_CHECK_NAMES),
+        "passed": len(passed_expected),
+        "failed": failed_count,
+        "skipped": skipped_count,
+        "missing": len(expected_set - seen_expected),
+    }
+    passed = (
+        counts["passed"] == len(APPROVAL_DAEMON_CHECK_NAMES)
+        and counts["failed"] == 0
+        and counts["skipped"] == 0
+        and counts["missing"] == 0
+        and len(results) == len(APPROVAL_DAEMON_CHECK_NAMES)
+        and not lingering_pids
+    )
+    return {
+        "passed": passed,
+        "duration_seconds": round(elapsed, 3),
+        "expected_checks": list(APPROVAL_DAEMON_CHECK_NAMES),
+        "counts": counts,
+        "checks": results,
+        "lingering_daemon_pids": lingering_pids,
+    }
+
+
+def validate_proof_artifacts(
+    proof_dir: Path,
+    expected_artifacts: tuple[str, ...] = EXPECTED_PROOF_ARTIFACTS,
+) -> tuple[list[str], list[str]]:
+    """Return `(missing, invalid)` artifact diagnostics for durable proof files."""
+    missing: list[str] = []
+    invalid: list[str] = []
+    expected_check_set = set(APPROVAL_DAEMON_CHECK_NAMES)
+    expected_check_count = len(APPROVAL_DAEMON_CHECK_NAMES)
+
+    for name in expected_artifacts:
+        path = proof_dir / name
+        if not path.is_file() or path.stat().st_size == 0:
+            missing.append(name)
+            continue
+        if not name.endswith(".json"):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            invalid.append(f"{name}: malformed JSON ({exc})")
+            continue
+        if not isinstance(data, dict):
+            invalid.append(f"{name}: malformed JSON (expected object)")
+            continue
+        if data.get("passed") is not True:
+            invalid.append(f"{name}: passed is not true")
+            continue
+        if name == "approval_daemon.json":
+            checks = data.get("checks")
+            if not isinstance(checks, list) or len(checks) != expected_check_count:
+                invalid.append("approval_daemon.json: checks list does not match expected checks")
+            elif any(
+                not isinstance(entry, dict) or entry.get("status") != "passed" for entry in checks
+            ) or {entry.get("name") for entry in checks} != expected_check_set:
+                invalid.append("approval_daemon.json: not all expected checks passed")
+            expected_counts = {
+                "expected": expected_check_count,
+                "passed": expected_check_count,
+                "failed": 0,
+                "skipped": 0,
+                "missing": 0,
+            }
+            if data.get("counts") != expected_counts:
+                invalid.append("approval_daemon.json: counts mismatch")
+            if data.get("lingering_daemon_pids") != []:
+                invalid.append("approval_daemon.json: lingering daemon PIDs present")
+
+    return missing, invalid
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Launch isolated DataOps-Harness verification, capture proofs, and clean up."
@@ -812,6 +1282,7 @@ def main(argv: list[str] | None = None) -> int:
     ablation_summary: dict[str, Any] = {}
     external_duck_proof: dict[str, Any] = {}
     external_pg_proof: dict[str, Any] = {}
+    approval_daemon_proof: dict[str, Any] = {}
 
     try:
         doctor_proof = run_doctor_checks()
@@ -849,6 +1320,12 @@ def main(argv: list[str] | None = None) -> int:
         external_pg_proof = drive_external_postgres_e2e(
             isolated_root, skip_postgres=args.skip_postgres
         )
+        approval_daemon_proof = drive_approval_daemon_e2e(isolated_root)
+        (proof_dir / "approval_daemon.json").write_text(
+            json.dumps(approval_daemon_proof, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        if not approval_daemon_proof["passed"]:
+            raise RuntimeError(f"Approval daemon proof failed: {approval_daemon_proof}")
     finally:
         if isolated_root.exists():
             shutil.rmtree(isolated_root)
@@ -896,26 +1373,28 @@ def main(argv: list[str] | None = None) -> int:
             f"`pr_action={external_pg_proof.get('after_approve', {}).get('pr_action')}` "
             "([external_e2e.json](external_e2e.json))"
         ),
+        (
+            f"- **Approval Daemon (`src.cli serve` + Feishu Emulator)**: "
+            f"`passed={approval_daemon_proof.get('passed')}`, "
+            f"`checks_passed={approval_daemon_proof.get('counts', {}).get('passed', 0)}"
+            f"/{approval_daemon_proof.get('counts', {}).get('expected', 0)}`, "
+            f"`duration_seconds={approval_daemon_proof.get('duration_seconds')}` "
+            "([approval_daemon.json](approval_daemon.json))"
+        ),
         "",
     ]
     (proof_dir / "verification_summary.md").write_text(
         "\n".join(summary_lines), encoding="utf-8"
     )
 
-    expected_artifacts = (
-        "doctor.json",
-        "cli_lifecycle.json",
-        "formal_check.json",
-        "ablation_report.md",
-        "external_e2e.json",
-        "verification_summary.md",
+    missing, invalid = validate_proof_artifacts(proof_dir, EXPECTED_PROOF_ARTIFACTS)
+    passed = (
+        isolated_removed
+        and not missing
+        and not invalid
+        and bool(approval_daemon_proof.get("passed"))
+        and bool(external_proof["passed"])
     )
-    missing = [
-        name
-        for name in expected_artifacts
-        if not (proof_dir / name).is_file() or (proof_dir / name).stat().st_size == 0
-    ]
-    passed = isolated_removed and not missing and bool(external_proof["passed"])
     print(
         json.dumps(
             {
@@ -923,10 +1402,12 @@ def main(argv: list[str] | None = None) -> int:
                 "proof_dir": str(proof_dir),
                 "isolated_root": str(isolated_root),
                 "isolated_removed": isolated_removed,
-                "artifacts": list(expected_artifacts),
+                "artifacts": list(EXPECTED_PROOF_ARTIFACTS),
                 "missing_artifacts": missing,
+                "invalid_artifacts": invalid,
                 "ablation_summary": ablation_summary,
                 "external_e2e": external_proof,
+                "approval_daemon": approval_daemon_proof,
             },
             indent=2,
             ensure_ascii=False,
