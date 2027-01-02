@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import http.client
-import io
 import json
 import math
 import os
@@ -15,7 +14,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 import yaml
 from pydantic import BaseModel, Field
@@ -26,6 +25,14 @@ from src.adapters._dbt_utils import (
     resolve_dbt_executable,
     resolve_dbt_subdir,
     run_dbt_subset_commands,
+)
+from src.adapters._http_transport import (
+    _DeadlineSocket,
+    loads_finite_json_object,
+    read_bounded,
+)
+from src.adapters._http_transport import (
+    redact_secret as _redact_secret,
 )
 from src.adapters._shadow_models import ShadowContext, ShadowExecutionResult
 from src.adapters.base import (
@@ -136,154 +143,6 @@ def _sql_string_literal(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace("'", "\\'")
     return f"'{escaped}'"
 
-
-def _redact_secret(text: str, secret: str) -> str:
-    if not text or not secret:
-        return text
-    parts: list[str] = []
-    for ch in secret:
-        options = [re.escape(ch)]
-        json_char = json.dumps(ch)[1:-1]
-        if json_char != ch:
-            if re.fullmatch(r"\\u[0-9A-Fa-f]{4}", json_char):
-                options.append(rf"\\u(?i:{json_char[2:]})")
-            else:
-                options.append(re.escape(json_char))
-        if ch == "/":
-            options.append(r"\\/")
-        elif ch == "'":
-            options.append(r"\\'")
-        elif ch == " ":
-            options.append(r"\+")
-        encoded = quote(ch, safe="")
-        if encoded != ch:
-            options.append(
-                re.sub(r"%([0-9A-Fa-f]{2})", lambda m: f"(?i:%{m.group(1)})", re.escape(encoded))
-            )
-        deduped = list(dict.fromkeys(options))
-        parts.append(deduped[0] if len(deduped) == 1 else "(?:" + "|".join(deduped) + ")")
-    pattern = re.compile("".join(parts))
-    replacement = "" if secret in "[REDACTED]" else "[REDACTED]"
-    return pattern.sub(lambda _: replacement, text)
-
-
-def _reject_non_finite_json(value: str) -> Any:
-    raise ValueError(f"Non-finite JSON constant is not allowed: {value}")
-
-
-def _parse_finite_float(raw: str) -> float:
-    value = float(raw)
-    if not math.isfinite(value):
-        raise ValueError(f"Non-finite JSON float is not allowed: {raw}")
-    return value
-
-
-class _DeadlineRawIO(io.RawIOBase):
-    def __init__(self, owner: _DeadlineSocket) -> None:
-        self._owner = owner
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buffer: Any) -> int:
-        return self._owner.recv_into(buffer)
-
-    def close(self) -> None:
-        if not self.closed:
-            super().close()
-            self._owner.close()
-
-
-class _DeadlineSocket:
-    def __init__(self, sock: Any, deadline: float) -> None:
-        self._sock = sock
-        self._deadline = deadline
-        self._refs = 1
-        self._closed = False
-
-    def _remaining(self) -> float:
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("ClickHouse HTTP request exceeded deadline.")
-        self._sock.settimeout(remaining)
-        return remaining
-
-    def _check_after(self) -> None:
-        if time.monotonic() >= self._deadline:
-            raise TimeoutError("ClickHouse HTTP request exceeded deadline.")
-
-    def recv_into(self, buffer: Any) -> int:
-        self._remaining()
-        received = self._sock.recv_into(buffer)
-        self._check_after()
-        return received
-
-    def sendall(self, data: Any) -> None:
-        view = memoryview(data)
-        while view:
-            self._remaining()
-            sent = self._sock.send(view)
-            self._check_after()
-            if sent == 0:
-                raise OSError("Socket connection broken while sending request.")
-            view = view[sent:]
-
-    def send(self, data: Any) -> int:
-        self._remaining()
-        sent = self._sock.send(data)
-        self._check_after()
-        return sent
-
-    def makefile(self, mode: str = "rb", buffering: int = -1) -> io.BufferedReader:
-        if mode != "rb":
-            raise ValueError(f"Unsupported makefile mode: {mode!r}")
-        self._refs += 1
-        return io.BufferedReader(
-            _DeadlineRawIO(self), buffering if buffering > 0 else io.DEFAULT_BUFFER_SIZE
-        )
-
-    def close(self) -> None:
-        if self._closed or self._refs <= 0:
-            return
-        self._refs -= 1
-        if self._refs == 0:
-            self._closed = True
-            self._sock.close()
-
-    def force_close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._refs = 0
-            self._sock.close()
-
-
-def _read_bounded(
-    response: http.client.HTTPResponse,
-    *,
-    limit: int,
-    deadline: float,
-    limit_message: str,
-) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while not response.isclosed():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("ClickHouse response body exceeded deadline.")
-        want = min(_CH_READ_CHUNK_BYTES, limit + 1 - total)
-        chunk = response.read1(want)
-        if not chunk:
-            if not response.chunked and response.length not in (None, 0):
-                raise http.client.IncompleteRead(b"".join(chunks), response.length)
-            break
-        total += len(chunk)
-        if total > limit:
-            raise ClickHouseError(limit_message)
-        chunks.append(chunk)
-        if not response.chunked and response.length == 0:
-            break
-    if time.monotonic() >= deadline:
-        raise TimeoutError("ClickHouse response body exceeded deadline.")
-    return b"".join(chunks)
 
 
 def _sanitize_connection_metadata(info: ClickHouseConnectionInfo) -> dict[str, Any]:
@@ -709,15 +568,22 @@ def _default_http_query(
         conn.timeout = remaining
         conn.connect()
         if conn.sock is not None:
-            deadline_sock = _DeadlineSocket(conn.sock, deadline)
+            deadline_sock = _DeadlineSocket(
+                conn.sock,
+                deadline,
+                timeout_message="ClickHouse HTTP request exceeded deadline.",
+            )
             conn.sock = deadline_sock
         conn.request("POST", endpoint, body=sql_text.encode("utf-8"), headers=headers)
         with conn.getresponse() as resp:
-            raw = _read_bounded(
+            raw = read_bounded(
                 resp,
                 limit=_CH_RESPONSE_LIMIT,
                 deadline=deadline,
                 limit_message="ClickHouse HTTP response exceeded 32 MiB.",
+                limit_error_type=ClickHouseError,
+                timeout_message="ClickHouse response body exceeded deadline.",
+                chunk_bytes=_CH_READ_CHUNK_BYTES,
             )
             if not (200 <= resp.status < 300):
                 decoded = raw.decode("utf-8", errors="replace")
@@ -742,17 +608,12 @@ def _default_http_query(
 
     if not raw.strip():
         return {"meta": [], "data": [], "rows": 0}
-    try:
-        payload = json.loads(
-            raw,
-            parse_constant=_reject_non_finite_json,
-            parse_float=_parse_finite_float,
-        )
-    except ValueError as exc:
-        raise ClickHouseError("ClickHouse returned invalid JSON.") from exc
-    if not isinstance(payload, dict):
-        raise ClickHouseError("ClickHouse JSON response must be an object.")
-    return payload
+    return loads_finite_json_object(
+        raw,
+        error_type=ClickHouseError,
+        invalid_json_message="ClickHouse returned invalid JSON.",
+        non_object_message="ClickHouse JSON response must be an object.",
+    )
 
 
 def _estimate_query_cost(

@@ -9,9 +9,11 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 import duckdb
@@ -1388,7 +1390,99 @@ class NoOpShadowBackend:
             shutil.rmtree(ctx.shadow_root, ignore_errors=True)
 
 
+@dataclass(frozen=True)
+class _BuiltinShadowBackendSpec:
+    factory: ShadowBackendFactory
+    allow_dialect_inference: bool = True
+
+
+def _build_spark_backend(
+    project: ResolvedProject,
+    *,
+    lineage_adapter: LineageAdapterBase | None = None,
+    spark_runner: SparkJobRunner | None = None,
+    dbt_executor: DbtExecutor | None = None,
+    lock_timeout_seconds: float = 30.0,
+) -> ShadowBackend:
+    del dbt_executor, lock_timeout_seconds
+    return SparkSubprocessBackend(
+        project,
+        lineage_adapter=lineage_adapter,
+        spark_runner=spark_runner,
+    )
+
+
+def _build_duckdb_backend(
+    project: ResolvedProject,
+    *,
+    lineage_adapter: LineageAdapterBase | None = None,
+    spark_runner: SparkJobRunner | None = None,
+    dbt_executor: DbtExecutor | None = None,
+    lock_timeout_seconds: float = 30.0,
+) -> ShadowBackend:
+    del spark_runner
+    return DuckDBShadowBackend(
+        project,
+        lineage_adapter=lineage_adapter,
+        dbt_executor=dbt_executor,
+        lock_timeout_seconds=lock_timeout_seconds,
+    )
+
+
+def _build_postgres_backend(
+    project: ResolvedProject,
+    *,
+    lineage_adapter: LineageAdapterBase | None = None,
+    spark_runner: SparkJobRunner | None = None,
+    dbt_executor: DbtExecutor | None = None,
+    lock_timeout_seconds: float = 30.0,
+) -> ShadowBackend:
+    del spark_runner, lock_timeout_seconds
+    return PostgresShadowBackend(
+        project,
+        lineage_adapter=lineage_adapter,
+        dbt_executor=dbt_executor,  # type: ignore[arg-type]
+    )
+
+
+def _build_clickhouse_backend(
+    project: ResolvedProject,
+    *,
+    lineage_adapter: LineageAdapterBase | None = None,
+    spark_runner: SparkJobRunner | None = None,
+    dbt_executor: DbtExecutor | None = None,
+    lock_timeout_seconds: float = 30.0,
+) -> ShadowBackend:
+    del spark_runner, lock_timeout_seconds
+    return ClickHouseShadowBackend(
+        project,
+        lineage_adapter=lineage_adapter,
+        dbt_executor=dbt_executor,  # type: ignore[arg-type]
+    )
+
+
+BUILTIN_SHADOW_BACKENDS: Mapping[str, _BuiltinShadowBackendSpec] = MappingProxyType(
+    {
+        "spark": _BuiltinShadowBackendSpec(_build_spark_backend, allow_dialect_inference=False),
+        "duckdb": _BuiltinShadowBackendSpec(_build_duckdb_backend, allow_dialect_inference=False),
+        "postgres": _BuiltinShadowBackendSpec(_build_postgres_backend),
+        "clickhouse": _BuiltinShadowBackendSpec(_build_clickhouse_backend),
+    }
+)
+
 SHADOW_BACKEND_REGISTRY: dict[str, ShadowBackendFactory] = {}
+
+
+def _lookup_shadow_backend_factory(
+    name: str, *, for_dialect: bool = False
+) -> ShadowBackendFactory | None:
+    custom = SHADOW_BACKEND_REGISTRY.get(name)
+    if custom is not None:
+        return custom
+    spec = BUILTIN_SHADOW_BACKENDS.get(name)
+    if spec is None or (for_dialect and not spec.allow_dialect_inference):
+        return None
+    return spec.factory
 
 
 def register_shadow_backend(name: str, factory: ShadowBackendFactory) -> None:
@@ -1448,38 +1542,14 @@ def create_shadow_backend(
         key = requested.strip().lower()
         if key == "none":
             return NoOpShadowBackend()
-        if key in SHADOW_BACKEND_REGISTRY:
-            return SHADOW_BACKEND_REGISTRY[key](
+        factory = _lookup_shadow_backend_factory(key)
+        if factory is not None:
+            return factory(
                 project,
                 lineage_adapter=lineage_adapter,
                 spark_runner=spark_runner,
                 dbt_executor=dbt_executor,
                 lock_timeout_seconds=lock_timeout_seconds,
-            )
-        if key == "spark":
-            return SparkSubprocessBackend(
-                project,
-                lineage_adapter=lineage_adapter,
-                spark_runner=spark_runner,
-            )
-        if key == "duckdb":
-            return DuckDBShadowBackend(
-                project,
-                lineage_adapter=lineage_adapter,
-                dbt_executor=dbt_executor,
-                lock_timeout_seconds=lock_timeout_seconds,
-            )
-        if key == "postgres":
-            return PostgresShadowBackend(
-                project,
-                lineage_adapter=lineage_adapter,
-                dbt_executor=dbt_executor,  # type: ignore[arg-type]
-            )
-        if key == "clickhouse":
-            return ClickHouseShadowBackend(
-                project,
-                lineage_adapter=lineage_adapter,
-                dbt_executor=dbt_executor,  # type: ignore[arg-type]
             )
         raise NotImplementedError(
             f"Shadow backend {requested!r} is not implemented or registered."
@@ -1491,25 +1561,14 @@ def create_shadow_backend(
         and dialect not in ("", "duckdb")
         and not (has_spark and dialect == "spark" and not _dbt_declares_non_duckdb(project))
     ):
-        if dialect in SHADOW_BACKEND_REGISTRY:
-            return SHADOW_BACKEND_REGISTRY[dialect](
+        factory = _lookup_shadow_backend_factory(dialect, for_dialect=True)
+        if factory is not None:
+            return factory(
                 project,
                 lineage_adapter=lineage_adapter,
                 spark_runner=spark_runner,
                 dbt_executor=dbt_executor,
                 lock_timeout_seconds=lock_timeout_seconds,
-            )
-        if dialect == "postgres":
-            return PostgresShadowBackend(
-                project,
-                lineage_adapter=lineage_adapter,
-                dbt_executor=dbt_executor,  # type: ignore[arg-type]
-            )
-        if dialect == "clickhouse":
-            return ClickHouseShadowBackend(
-                project,
-                lineage_adapter=lineage_adapter,
-                dbt_executor=dbt_executor,  # type: ignore[arg-type]
             )
         raise NotImplementedError(
             f"No ShadowBackend registered for discovered SQL dialect {dialect!r}. "
@@ -1545,6 +1604,7 @@ def create_shadow_backend(
 
 
 __all__ = [
+    "BUILTIN_SHADOW_BACKENDS",
     "SHADOW_BACKEND_REGISTRY",
     "ClickHouseShadowBackend",
     "CompositeShadowBackend",
