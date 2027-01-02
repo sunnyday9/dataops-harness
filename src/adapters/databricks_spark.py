@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import http.client
-import io
 import ipaddress
 import json
 import math
@@ -14,8 +13,15 @@ from dataclasses import dataclass
 from io import StringIO
 from threading import Lock
 from typing import Any
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
+from src.adapters._http_transport import (
+    _DeadlineSocket,
+    build_redaction_pattern,
+    loads_finite_json_object,
+    read_bounded,
+    redaction_replacement,
+)
 from src.adapters.remote_spark import (
     RemoteSparkArtifacts,
     RemoteSparkJobHandle,
@@ -31,7 +37,6 @@ _RUN_ENDPOINTS = frozenset({f"{_JOBS}/get", f"{_JOBS}/get-output", f"{_JOBS}/can
 _TASK = "spark"
 _METRICS = "DATAOPS_SPARK_METRICS="
 _RESPONSE_LIMIT = 32 * 1024 * 1024
-_READ_CHUNK_BYTES = 65536
 _ERROR_BODY_LIMIT = 16 * 1024
 _RETRYABLE = {429, 500, 502, 503, 504}
 _PENDING = {"BLOCKED", "PENDING", "QUEUED", "WAITING", "WAITING_FOR_RETRY"}
@@ -86,153 +91,14 @@ def _positive_seconds(value: float, label: str) -> float:
     return value
 
 
-def _reject_nonfinite(_: str) -> None:
-    raise ValueError("Non-finite JSON constant.")
-
-
-def _parse_finite_float(raw: str) -> float:
-    value = float(raw)
-    if not math.isfinite(value):
-        raise ValueError("Non-finite JSON number.")
-    return value
-
-
 def _object(raw: bytes | str) -> dict[str, Any]:
-    try:
-        value = json.loads(
-            raw, parse_constant=_reject_nonfinite, parse_float=_parse_finite_float
-        )
-    except (ValueError, RecursionError):
-        raise DatabricksJobsError("Databricks returned invalid JSON.") from None
-    if not isinstance(value, dict):
-        raise DatabricksJobsError("Databricks JSON must be an object.")
-    return value
+    return loads_finite_json_object(
+        raw,
+        error_type=DatabricksJobsError,
+        invalid_json_message="Databricks returned invalid JSON.",
+        non_object_message="Databricks JSON must be an object.",
+    )
 
-
-def _build_redaction_pattern(token: str) -> re.Pattern[str]:
-    parts: list[str] = []
-    for ch in token:
-        options = [re.escape(ch)]
-        json_char = json.dumps(ch)[1:-1]
-        if json_char != ch:
-            options.append(re.escape(json_char))
-        if ch == "/":
-            options.extend((r"\\/", r"(?i:\\u002f)"))
-        encoded = quote(ch, safe="")
-        if encoded != ch:
-            options.append(
-                re.sub(r"%([0-9A-Fa-f]{2})", lambda m: f"(?i:%{m.group(1)})", re.escape(encoded))
-            )
-        parts.append(options[0] if len(options) == 1 else "(?:" + "|".join(options) + ")")
-    return re.compile("".join(parts))
-
-
-class _DeadlineRawIO(io.RawIOBase):
-    def __init__(self, owner: _DeadlineSocket) -> None:
-        self._owner = owner
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buffer: Any) -> int:
-        return self._owner.recv_into(buffer)
-
-    def close(self) -> None:
-        if not self.closed:
-            super().close()
-            self._owner.close()
-
-
-class _DeadlineSocket:
-    def __init__(self, sock: Any, deadline: float) -> None:
-        self._sock = sock
-        self._deadline = deadline
-        self._refs = 1
-        self._closed = False
-
-    def _remaining(self) -> float:
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Databricks HTTP request exceeded deadline.")
-        self._sock.settimeout(remaining)
-        return remaining
-
-    def _check_after(self) -> None:
-        if time.monotonic() >= self._deadline:
-            raise TimeoutError("Databricks HTTP request exceeded deadline.")
-
-    def recv_into(self, buffer: Any) -> int:
-        self._remaining()
-        received = self._sock.recv_into(buffer)
-        self._check_after()
-        return received
-
-    def sendall(self, data: Any) -> None:
-        view = memoryview(data)
-        while view:
-            self._remaining()
-            sent = self._sock.send(view)
-            self._check_after()
-            if sent == 0:
-                raise OSError("Socket connection broken while sending request.")
-            view = view[sent:]
-
-    def send(self, data: Any) -> int:
-        self._remaining()
-        sent = self._sock.send(data)
-        self._check_after()
-        return sent
-
-    def makefile(self, mode: str = "rb", buffering: int = -1) -> io.BufferedReader:
-        if mode != "rb":
-            raise ValueError(f"Unsupported makefile mode: {mode!r}")
-        self._refs += 1
-        return io.BufferedReader(
-            _DeadlineRawIO(self), buffering if buffering > 0 else io.DEFAULT_BUFFER_SIZE
-        )
-
-    def close(self) -> None:
-        if self._closed or self._refs <= 0:
-            return
-        self._refs -= 1
-        if self._refs == 0:
-            self._closed = True
-            self._sock.close()
-
-    def force_close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._refs = 0
-            self._sock.close()
-
-
-def _read_bounded(
-    response: http.client.HTTPResponse,
-    *,
-    limit: int,
-    deadline: float,
-    limit_message: str,
-) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while not response.isclosed():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Databricks response body exceeded deadline.")
-        want = min(_READ_CHUNK_BYTES, limit + 1 - total)
-        chunk = response.read1(want)
-        if not chunk:
-            if not response.chunked and response.length not in (None, 0):
-                raise http.client.IncompleteRead(b"".join(chunks), response.length)
-            break
-        total += len(chunk)
-        if total > limit:
-            raise DatabricksJobsError(limit_message)
-        chunks.append(chunk)
-        if not response.chunked and response.length == 0:
-            break
-    if time.monotonic() >= deadline:
-        raise TimeoutError("Databricks response body exceeded deadline.")
-    return b"".join(chunks)
 
 
 class DatabricksJobsClient:
@@ -261,8 +127,8 @@ class DatabricksJobsClient:
         self._max_attempts = max_attempts
         self._retry_delay = retry_delay
         self._token = token
-        self._redaction = _build_redaction_pattern(token)
-        self._replacement = "" if token in "[REDACTED]" else "[REDACTED]"
+        self._redaction = build_redaction_pattern(token)
+        self._replacement = redaction_replacement(token)
 
     def redact(self, value: str) -> str:
         return self._redaction.sub(lambda _: self._replacement, value)
@@ -301,17 +167,23 @@ class DatabricksJobsClient:
             retry_after = 0.0
             try:
                 connection.connect()
-                deadline_sock = _DeadlineSocket(connection.sock, attempt_deadline)
+                deadline_sock = _DeadlineSocket(
+                    connection.sock,
+                    attempt_deadline,
+                    timeout_message="Databricks HTTP request exceeded deadline.",
+                )
                 connection.sock = deadline_sock
                 connection.request(method, endpoint, body=raw_body, headers=headers)
                 with connection.getresponse() as response:
                     status = response.status
                     if 200 <= status < 300:
-                        raw = _read_bounded(
+                        raw = read_bounded(
                             response,
                             limit=_RESPONSE_LIMIT,
                             deadline=attempt_deadline,
                             limit_message="Databricks response exceeded 32 MiB.",
+                            limit_error_type=DatabricksJobsError,
+                            timeout_message="Databricks response body exceeded deadline.",
                         )
                         return _object(raw) if raw else {}
                     if allow_missing and self._is_missing(
@@ -357,11 +229,13 @@ class DatabricksJobsClient:
         if response.status not in (400, 404):
             return False
         try:
-            raw = _read_bounded(
+            raw = read_bounded(
                 response,
                 limit=_ERROR_BODY_LIMIT,
                 deadline=deadline,
                 limit_message="Databricks error response exceeded 16 KiB.",
+                limit_error_type=DatabricksJobsError,
+                timeout_message="Databricks response body exceeded deadline.",
             )
             payload = _object(raw)
         except DatabricksJobsError:
