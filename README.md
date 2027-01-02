@@ -185,7 +185,7 @@ The local signed emulator tests in [tests/test_feishu_adapter.py](tests/test_fei
 The approval daemon ships as a single image defined by [Dockerfile](Dockerfile) and a Kubernetes Deployment plus Service in [deploy/k8s/daemon.yaml](deploy/k8s/daemon.yaml). The image runs as non-root UID/GID `10001` and expects `/data/runs` and `/data/workspace` from PersistentVolumeClaims; the Kubernetes Deployment runs it with a read-only root filesystem and dropped capabilities, and probes both readiness and liveness through `GET /healthz`.
 
 ```bash
-docker build --tag dataops-harness:0.3.3 .
+docker build --tag dataops-harness:0.4.0 .
 docker run --rm -p 8787:8787 \
   -v "$PWD/runs:/data/runs" \
   -v "$PWD/workspace:/data/workspace" \
@@ -195,7 +195,7 @@ docker run --rm -p 8787:8787 \
   --env FEISHU_VERIFICATION_TOKEN \
   --env FEISHU_ENCRYPT_KEY \
   --env FEISHU_APPROVAL_CHAT_ID \
-  dataops-harness:0.3.3
+  dataops-harness:0.4.0
 ```
 
 For Kubernetes, create the Secret `dataops-harness-approval-secrets` and the PersistentVolumeClaims `dataops-harness-runs` and `dataops-harness-workspace`, optionally set `FEISHU_API_BASE_URL` through ConfigMap `dataops-harness-approval-config`, then deploy:
@@ -221,7 +221,7 @@ For Spark workloads that should run outside the local worktree, [remote_spark.py
 Build the image and apply the namespace-scoped RBAC manifest:
 
 ```bash
-docker build --tag dataops-harness:0.3.3 .
+docker build --tag dataops-harness:0.4.0 .
 kubectl apply -f deploy/k8s/spark-rbac.yaml
 ```
 
@@ -240,10 +240,10 @@ Create a kind cluster, load the runtime image, and run the live gate (requires `
 
 ```bash
 kind create cluster --name dataops-kubernetes-spark
-kind load docker-image dataops-harness:0.3.3 --name dataops-kubernetes-spark
+kind load docker-image dataops-harness:0.4.0 --name dataops-kubernetes-spark
 uv run python tests/kind_kubernetes_spark_e2e.py \
   --cluster dataops-kubernetes-spark \
-  --image dataops-harness:0.3.3 \
+  --image dataops-harness:0.4.0 \
   --rbac-manifest deploy/k8s/spark-rbac.yaml \
   --fixture-dir deploy/k8s/kind/kubernetes-spark-fixture \
   --artifact-dir .kind-kubernetes-spark-evidence \
