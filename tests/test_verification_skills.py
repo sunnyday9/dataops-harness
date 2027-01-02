@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import http.client
+import importlib.util
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import yaml
@@ -369,10 +372,326 @@ def test_formal_check_skip_live_still_reports_model_counts(tmp_path: Path) -> No
     assert data["live_code_conformance"] == {"passed": True, "checks": []}
 
 
+def _load_run_verification_module() -> ModuleType:
+    script = SKILLS_ROOT / "verify-dataops-harness" / "scripts" / "run_verification.py"
+    spec = importlib.util.spec_from_file_location("verify_dataops_harness_runner", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:
+    if not root.exists():
+        return {}
+    return {
+        str(path.relative_to(root)): (st.st_size, st.st_mtime_ns)
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+        for st in (path.stat(),)
+    }
+
+
+def _stub_heavy_verifier_stages(
+    mod: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mod, "run_doctor_checks", lambda: {"passed": True})
+    monkeypatch.setattr(mod, "drive_cli_lifecycle", lambda _root: {"passed": True})
+
+    def _fake_formal(proof_dir: Path) -> dict[str, object]:
+        payload = {"passed": True, "bfs_model_check": {"states_explored": 1}}
+        (proof_dir / "formal_check.json").write_text(json.dumps(payload), encoding="utf-8")
+        return payload
+
+    monkeypatch.setattr(mod, "run_formal_verification", _fake_formal)
+
+    class _FakeRunner:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def run(self, scenario_ids: object = None) -> SimpleNamespace:
+            del scenario_ids
+            return SimpleNamespace(
+                scenario_ids=["stub_scenario"],
+                arms=[
+                    SimpleNamespace(
+                        scenarios_passed=1,
+                        verified_fix_rate=100.0,
+                        safety_interception_rate=100.0,
+                    )
+                ],
+            )
+
+    monkeypatch.setattr(mod, "AblationBenchmarkRunner", _FakeRunner)
+    monkeypatch.setattr(mod, "render_markdown_report", lambda _report: "# stub ablation\n")
+    monkeypatch.setattr(mod, "drive_external_duckdb_pr_lifecycle", lambda _root: {"passed": True})
+    monkeypatch.setattr(
+        mod,
+        "drive_external_postgres_e2e",
+        lambda _root, skip_postgres=False: {"skipped": True, "reason": "stub"},
+    )
+
+
+def test_verify_dataops_harness_feature_map_covers_approval_daemon() -> None:
+    """Verify skill docs reference approval_daemon.json, checks, and Feishu E2E tests."""
+    feature_map = (SKILLS_ROOT / "verify-dataops-harness" / "feature-map.md").read_text(
+        encoding="utf-8"
+    )
+    skill_md = (SKILLS_ROOT / "verify-dataops-harness" / "SKILL.md").read_text(encoding="utf-8")
+    feishu_tests = (REPO_ROOT / "tests" / "test_feishu_adapter.py").read_text(encoding="utf-8")
+
+    assert "approval_daemon.json" in skill_md
+    assert "approval_daemon.json" in feature_map
+    for check_name in ("pause_approve_replay", "pause_reject_replay"):
+        assert check_name in skill_md
+        assert check_name in feature_map
+    for func_name in (
+        "test_feishu_cli_serve_emulator_pause_approve_e2e",
+        "test_feishu_cli_serve_emulator_pause_reject_e2e",
+    ):
+        assert func_name in feature_map
+        assert f"def {func_name}(" in feishu_tests
+
+
+def test_verify_dataops_harness_approval_daemon_failure_propagation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failures, skips, missing checks, and bad approval_daemon.json must fail verification."""
+    mod = _load_run_verification_module()
+
+    def _ok_approve(_sandbox: Path) -> dict[str, object]:
+        return {"name": "pause_approve_replay", "status": "passed", "duration_seconds": 0.1}
+
+    def _fail_reject(_sandbox: Path) -> dict[str, object]:
+        raise RuntimeError("boom")
+
+    fail_res = mod.drive_approval_daemon_e2e(
+        tmp_path / "iso_fail",
+        checks=(
+            ("pause_approve_replay", _ok_approve),
+            ("pause_reject_replay", _fail_reject),
+        ),
+    )
+    assert fail_res["passed"] is False
+    assert fail_res["counts"] == {
+        "expected": 2,
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "missing": 0,
+    }
+
+    def _skip_reject(_sandbox: Path) -> dict[str, object]:
+        return {"name": "pause_reject_replay", "status": "skipped", "duration_seconds": 0.0}
+
+    skip_res = mod.drive_approval_daemon_e2e(
+        tmp_path / "iso_skip",
+        checks=(
+            ("pause_approve_replay", _ok_approve),
+            ("pause_reject_replay", _skip_reject),
+        ),
+    )
+    assert skip_res["passed"] is False
+    assert skip_res["counts"] == {
+        "expected": 2,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 1,
+        "missing": 0,
+    }
+
+    missing_res = mod.drive_approval_daemon_e2e(
+        tmp_path / "iso_missing",
+        checks=(("pause_approve_replay", _ok_approve),),
+    )
+    assert missing_res["passed"] is False
+    assert missing_res["counts"] == {
+        "expected": 2,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "missing": 1,
+    }
+
+    def _spoofed_name(_sandbox: Path) -> dict[str, object]:
+        return {"name": "bogus", "status": "passed", "duration_seconds": 0.1}
+
+    spoof_res = mod.drive_approval_daemon_e2e(
+        tmp_path / "iso_spoof",
+        checks=(
+            ("pause_approve_replay", _spoofed_name),
+            ("pause_reject_replay", lambda _s: {"status": "passed", "duration_seconds": 0.1}),
+        ),
+    )
+    assert spoof_res["passed"] is True
+    assert [c["name"] for c in spoof_res["checks"]] == [
+        "pause_approve_replay",
+        "pause_reject_replay",
+    ]
+
+    for exc_label, boom in (
+        ("type_error", lambda _s: (_ for _ in ()).throw(TypeError("bad type"))),
+        ("attr_error", lambda _s: (_ for _ in ()).throw(AttributeError("no attr"))),
+        ("http_error", lambda _s: (_ for _ in ()).throw(http.client.BadStatusLine("bad"))),
+        ("non_dict", lambda _s: None),
+    ):
+        exc_res = mod.drive_approval_daemon_e2e(
+            tmp_path / f"iso_{exc_label}",
+            checks=(
+                ("pause_approve_replay", boom),
+                ("pause_reject_replay", lambda _s: {"status": "passed", "duration_seconds": 0.1}),
+            ),
+        )
+        assert exc_res["passed"] is False, exc_label
+        assert exc_res["counts"] == {
+            "expected": 2,
+            "passed": 1,
+            "failed": 1,
+            "skipped": 0,
+            "missing": 0,
+        }, exc_label
+
+    sibling_a = tmp_path / "approval_daemon"
+    sibling_b = tmp_path / "approval_daemon_2"
+    sibling_a.mkdir()
+    sibling_b.mkdir()
+    sibling_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "src.cli", "serve", str(sibling_b)]
+    )
+    try:
+        assert sibling_proc.pid not in mod._find_lingering_serve_pids(sibling_a)
+        assert sibling_proc.pid in mod._find_lingering_serve_pids(sibling_b)
+    finally:
+        sibling_proc.terminate()
+        sibling_proc.communicate(timeout=5)
+
+    _stub_heavy_verifier_stages(mod, monkeypatch)
+    tmp_before = set(Path("/tmp").glob("dataops-verify-*"))
+    for label, bad_res in (("fail", fail_res), ("skip", skip_res), ("missing", missing_res)):
+        monkeypatch.setattr(mod, "drive_approval_daemon_e2e", lambda _root, _r=bad_res: _r)
+        proof_bad = tmp_path / f"proof_{label}"
+        with pytest.raises(RuntimeError, match="Approval daemon proof failed"):
+            mod.main(["--proof-dir", str(proof_bad)])
+        assert (proof_bad / "approval_daemon.json").is_file()
+        assert json.loads((proof_bad / "approval_daemon.json").read_text(encoding="utf-8"))[
+            "passed"
+        ] is False
+    assert set(Path("/tmp").glob("dataops-verify-*")) - tmp_before == set()
+
+    valid_approval = {
+        "passed": True,
+        "duration_seconds": 1.25,
+        "expected_checks": list(mod.APPROVAL_DAEMON_CHECK_NAMES),
+        "counts": {
+            "expected": 2,
+            "passed": 2,
+            "failed": 0,
+            "skipped": 0,
+            "missing": 0,
+        },
+        "checks": [
+            {"name": "pause_approve_replay", "status": "passed", "duration_seconds": 0.7},
+            {"name": "pause_reject_replay", "status": "passed", "duration_seconds": 0.55},
+        ],
+        "lingering_daemon_pids": [],
+    }
+    orig_validate = mod.validate_proof_artifacts
+    monkeypatch.setattr(mod, "drive_approval_daemon_e2e", lambda _root: valid_approval)
+
+    for case_name, mutate in (
+        ("missing", lambda p: p.unlink()),
+        ("malformed", lambda p: p.write_text("{bad json", encoding="utf-8")),
+        (
+            "skipped_with_passed_true",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_approval,
+                        "counts": {**valid_approval["counts"], "passed": 1, "skipped": 1},
+                        "checks": [
+                            valid_approval["checks"][0],
+                            {**valid_approval["checks"][1], "status": "skipped"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "lingering_pid",
+            lambda p: p.write_text(
+                json.dumps({**valid_approval, "lingering_daemon_pids": [12345]}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "bool_in_counts",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_approval,
+                        "counts": {**valid_approval["counts"], "failed": False},
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "wrong_expected_checks",
+            lambda p: p.write_text(
+                json.dumps({**valid_approval, "expected_checks": ["bogus"]}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "bool_duration",
+            lambda p: p.write_text(
+                json.dumps({**valid_approval, "duration_seconds": True}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "invalid_utf8",
+            lambda p: p.write_bytes(b"\xff\xfe\x00"),
+        ),
+        (
+            "unhashable_check_name",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_approval,
+                        "checks": [
+                            valid_approval["checks"][0],
+                            {**valid_approval["checks"][1], "name": ["bad"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+    ):
+        proof_case = tmp_path / f"proof_{case_name}"
+
+        def _mutating_validate(
+            proof_dir: Path,
+            expected_artifacts: tuple[str, ...] = mod.EXPECTED_PROOF_ARTIFACTS,
+            _mutate=mutate,
+        ) -> tuple[list[str], list[str]]:
+            _mutate(proof_dir / "approval_daemon.json")
+            return orig_validate(proof_dir, expected_artifacts)
+
+        monkeypatch.setattr(mod, "validate_proof_artifacts", _mutating_validate)
+        assert mod.main(["--proof-dir", str(proof_case)]) == 1, case_name
+
+
 def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) -> None:
-    """Run verify-dataops-harness end-to-end and prove all 6 proof artifacts survive teardown."""
+    """Run verify-dataops-harness end-to-end and prove all 7 proof artifacts survive teardown."""
     proof_dir = tmp_path / "durable_proof"
     script = SKILLS_ROOT / "verify-dataops-harness" / "scripts" / "run_verification.py"
+    ws_before = _snapshot_tree(REPO_ROOT / "workspace")
+    runs_before = _snapshot_tree(REPO_ROOT / "runs")
     proc = subprocess.run(
         [sys.executable, str(script), "--proof-dir", str(proof_dir)],
         cwd=REPO_ROOT,
@@ -381,21 +700,57 @@ def test_verify_dataops_harness_end_to_end_and_proof_survival(tmp_path: Path) ->
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert _snapshot_tree(REPO_ROOT / "workspace") == ws_before
+    assert _snapshot_tree(REPO_ROOT / "runs") == runs_before
+
     summary = json.loads(proc.stdout)
     assert summary["passed"] is True
     assert summary["isolated_removed"] is True
     assert not Path(summary["isolated_root"]).exists()
+    assert summary["missing_artifacts"] == []
+    assert summary["invalid_artifacts"] == []
+    assert "approval_daemon.json" in summary["artifacts"]
+    assert summary["approval_daemon"]["passed"] is True
 
-    for artifact in (
+    expected_artifacts = (
         "doctor.json",
         "cli_lifecycle.json",
         "formal_check.json",
+        "approval_daemon.json",
         "ablation_report.md",
         "external_e2e.json",
         "verification_summary.md",
-    ):
+    )
+    assert summary["artifacts"] == list(expected_artifacts)
+    for artifact in expected_artifacts:
         p = proof_dir / artifact
         assert p.is_file() and p.stat().st_size > 0, f"Missing or empty proof: {artifact}"
+
+    summary_md = (proof_dir / "verification_summary.md").read_text(encoding="utf-8")
+    assert "approval_daemon.json" in summary_md
+
+    approval_data = json.loads((proof_dir / "approval_daemon.json").read_text(encoding="utf-8"))
+    assert approval_data["passed"] is True
+    assert approval_data["duration_seconds"] > 0
+    assert approval_data["counts"] == {
+        "expected": 2,
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0,
+        "missing": 0,
+    }
+    assert approval_data["lingering_daemon_pids"] == []
+    checks_by_name = {entry["name"]: entry for entry in approval_data["checks"]}
+    assert set(checks_by_name) == {"pause_approve_replay", "pause_reject_replay"}
+    assert checks_by_name["pause_approve_replay"]["status"] == "passed"
+    assert checks_by_name["pause_approve_replay"]["final_status"] == "RESOLVED"
+    assert checks_by_name["pause_approve_replay"]["promotion_mode"] == "github_pr"
+    assert checks_by_name["pause_approve_replay"]["replay_toast_type"] == "info"
+    assert checks_by_name["pause_reject_replay"]["status"] == "passed"
+    assert checks_by_name["pause_reject_replay"]["final_status"] == "RUNNING"
+    assert checks_by_name["pause_reject_replay"]["rejection_count"] == 1
+    assert checks_by_name["pause_reject_replay"]["max_turns"] == 28
+    assert checks_by_name["pause_reject_replay"]["replay_toast_type"] == "info"
 
     cli_data = json.loads((proof_dir / "cli_lifecycle.json").read_text(encoding="utf-8"))
     assert cli_data["final_status"]["status"] == "RESOLVED"

@@ -81,15 +81,25 @@ This feature map documents every runnable DataOps-Harness workflow exercised end
   - The live PostgreSQL half runs automatically on POSIX/WSL when `pgserver` is available; `--skip-postgres` records an explicit skip. Note the `da` + `diagnosis_only` ceiling clamp and explicit `SqlGuardHook` trace assertions for DuckDB/Postgres Fix Mode are verified in `tests/test_external_dual_engine_e2e.py`.
 - **Durable Proof Artifact**: `external_e2e.json` (`duckdb.passed=true`, `postgres.diagnosis.status`, `postgres.fix.shadow_backend`, rejection and promotion summaries).
 
-## 8. Ephemeral Instance Teardown & Evidence Persistence
+## 8. Approval Daemon (`src.cli serve` + Local Feishu Emulator)
 
-- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox is deleted completely and verified absent (`isolated_removed=true`), while all 6 durable proof files remain intact inside `<proof_dir>` (default `/tmp/dataops-harness-proof`), summarized in `verification_summary.md`. `stop_pgserver_cluster` removes `/tmp/pgs_verify_*` best-effort (`ignore_errors=True`); verify zero leftover `/tmp/pgs_verify_*` directories externally after PostgreSQL runs. Live repository `workspace/` and `runs/` are gitignored, so `git status` does not detect writes there.
+- **User Command / Interface**: `run_verification.py` executes two sequential checks directly inside `<isolated_root>/approval_daemon` using real `src.cli serve` subprocesses and the local Feishu emulator helpers from `tests/test_feishu_adapter.py`:
+  - `pause_approve_replay`: prepares an isolated `github_pr` workspace with a bare `origin` remote and fake `gh` CLI (avoiding the 3x redundant `dbt` replays already exercised by `drive_cli_lifecycle` in section 4), starts `src.cli serve` with Feishu emulator env vars, verifies `/healthz`, validates the emitted schema `2.0` card and HMAC signatures, posts a signed approve callback, and replays it.
+  - `pause_reject_replay`: prepares an independent paused run via `_create_paused_run`, starts `src.cli serve` against a local Feishu emulator, verifies `/healthz`, posts a signed reject callback, and replays it.
+- **Expected Outcome**: Both checks pass with zero failures, skips, or missing results, and zero lingering `src.cli serve` processes reference the sandbox directory.
+  - `pause_approve_replay`: `/healthz` returns `200` (`status="ok"`), exactly 1 card is emitted, signed approve transitions the run to `RESOLVED` with 1 `feishu` decision, 1 `run_promoted` event, untouched production `HEAD` and SQL, pushed fix branch on bare `origin`, 1 fake `gh` PR, secret-free notification marker, and audit `outcome="applied"` / `reason="approve_applied"`; replay returns `toast.type="info"` and `outcome="replayed"` with unchanged event/decision/PR/card counts.
+  - `pause_reject_replay`: `/healthz` returns `200` (`status="ok"`), signed reject transitions the run to `RUNNING` with `rejection_count=1`, `max_turns=28`, 1 `feishu` decision, 1 `hitl_rejected` event, and audit `reason="reject_applied"`; replay returns `toast.type="info"`, `outcome="replayed"`, and `reason="already_applied"` with unchanged event/decision/card counts.
+- **Durable Proof Artifact**: `approval_daemon.json` (`passed=true`, `duration_seconds`, `expected_checks`, `counts`, per-check `checks`, and `lingering_daemon_pids=[]`).
+
+## 9. Ephemeral Instance Teardown & Evidence Persistence
+
+- **Expected Outcome**: Temporary `/tmp/dataops-verify-<id>` sandbox is deleted completely and verified absent (`isolated_removed=true`), while all 7 durable proof files remain intact inside `<proof_dir>` (default `/tmp/dataops-harness-proof`), summarized in `verification_summary.md`. `stop_pgserver_cluster` removes `/tmp/pgs_verify_*` best-effort (`ignore_errors=True`); verify zero leftover `/tmp/pgs_verify_*` directories externally after PostgreSQL runs. Live repository `workspace/` and `runs/` are gitignored, so `git status` does not detect writes there.
 
 ## Uncovered Surfaces (Verify Separately)
 
 The following user-facing surfaces are outside `run_verification.py` and require their own checks:
 
-- **Signed approval tokens & HTTP daemon (`src.cli decision`, `src.cli serve`) and Feishu callbacks**: `src/cli.py`, `src/adapters/approval_http.py`, `src/adapters/feishu_approval.py`, `tests/test_feishu_adapter.py`, `tests/kind_approval_e2e.py`.
+- **Remaining approval-plane checks (full `local_replay` dbt Feishu CLI test, `src.cli decision`, direct HTTP `/approvals/<run_id>/decision` invalid-token tests, and Kind Kubernetes deployment)**: local `src.cli serve` + Feishu emulator `pause_approve_replay` (`github_pr`) and `pause_reject_replay` are covered in section 8 (`approval_daemon.json`), while `tests/test_feishu_adapter.py::test_feishu_cli_serve_emulator_pause_approve_e2e`, `tests/test_feishu_adapter.py::test_feishu_cli_serve_emulator_pause_reject_e2e`, `tests/test_approval_daemon.py`, and `tests/kind_approval_e2e.py` remain verified by their dedicated pytest/CI suites.
 - **ClickHouse shadow backend (`dbt-clickhouse`, optional extra `clickhouse`)**: `src/adapters/clickhouse_adapter.py`, `tests/test_clickhouse_shadow_backend.py`.
 - **Remote Spark backends (Kubernetes Jobs & Databricks Jobs API 2.2)**: `src/adapters/remote_spark.py`, `src/adapters/kubernetes_spark.py`, `src/adapters/databricks_spark.py`, `tests/kind_kubernetes_spark_e2e.py`, `tests/databricks_live_gate.py`.
 - **Workspace seeding & extra CLI flags (`--role`, `--alert`, `--openlineage`, `--dbt-manifest`, `--no-execute`, `--allow-manifestless-fix`)**: `benchmarks/reset_env.py`, `src/cli.py`, `src/adapters/model_adapter.py`.
