@@ -37,6 +37,7 @@ REMOTE_SPARK_WATCHED_PATHS = (
     "src/adapters/databricks_spark.py",
 )
 CLICKHOUSE_WATCHED_PATHS = ("src/adapters/clickhouse_adapter.py",)
+HTTP_TRANSPORT_WATCHED_PATHS = ("src/adapters/_http_transport.py",)
 FORMAL_WATCHED_PATHS = (
     "src/core/context.py",
     "src/core/loop.py",
@@ -51,6 +52,7 @@ FORMAL_WATCHED_PATHS = (
     *APPROVAL_PLANE_WATCHED_PATHS,
     *REMOTE_SPARK_WATCHED_PATHS,
     *CLICKHOUSE_WATCHED_PATHS,
+    *HTTP_TRANSPORT_WATCHED_PATHS,
     "configs/policies.yaml",
 )
 
@@ -98,6 +100,9 @@ def test_project_skills_frontmatter_zero_placeholders_and_runtime_playbooks_inta
     for clickhouse_path in CLICKHOUSE_WATCHED_PATHS:
         assert clickhouse_path in FORMAL_WATCHED_PATHS
         assert clickhouse_path in formal_md
+    for transport_path in HTTP_TRANSPORT_WATCHED_PATHS:
+        assert transport_path in FORMAL_WATCHED_PATHS
+        assert transport_path in formal_md
 
 
 def _assert_formal_verification_sync_commit(repo_root: Path) -> str:
