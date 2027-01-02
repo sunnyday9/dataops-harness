@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -833,12 +835,18 @@ def _find_lingering_serve_pids(sandbox_dir: Path) -> list[int]:
         except OSError:
             continue
         args = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
-        if (
-            "src.cli" in args
-            and "serve" in args
-            and any(target in arg for target in targets for arg in args)
-        ):
-            lingering.append(pid)
+        if "src.cli" in args and "serve" in args:
+            matched = False
+            for arg in args:
+                candidate = arg.split("=", 1)[1] if "=" in arg else arg
+                if any(
+                    candidate == target or candidate.startswith(f"{target}{os.sep}")
+                    for target in targets
+                ):
+                    matched = True
+                    break
+            if matched:
+                lingering.append(pid)
     return sorted(lingering)
 
 
@@ -928,6 +936,8 @@ def _run_approval_daemon_approve_check(sandbox_dir: Path) -> dict[str, Any]:
 
             approve_value = _extract_button_value(card, "approve")
             reject_value = _extract_button_value(card, "reject")
+            if approve_value.get("run_id") != run_id or reject_value.get("run_id") != run_id:
+                raise RuntimeError("Feishu card button payload run_id mismatch")
             verify_feishu_action_value(approve_value, secret=APPROVAL_SECRET)
             verify_feishu_action_value(reject_value, secret=APPROVAL_SECRET)
 
@@ -970,6 +980,9 @@ def _run_approval_daemon_approve_check(sandbox_dir: Path) -> dict[str, Any]:
             if not marker_path.is_file():
                 raise RuntimeError(f"Missing notification marker: {marker_path}")
             marker_text = marker_path.read_text(encoding="utf-8")
+            marker_data = json.loads(marker_text)
+            if marker_data.get("run_id") != run_id:
+                raise RuntimeError(f"Unexpected marker run_id: {marker_data!r}")
             for secret in (APP_SECRET, VERIFICATION_TOKEN, ENCRYPT_KEY, APPROVAL_SECRET):
                 if secret in marker_text:
                     raise RuntimeError("Secret leaked into Feishu notification marker")
@@ -1139,16 +1152,22 @@ def drive_approval_daemon_e2e(
     for check_name, check_fn in selected_checks:
         check_started = time.monotonic()
         try:
-            entry = dict(check_fn(sandbox_dir))
-            entry.setdefault("name", check_name)
+            raw_entry = check_fn(sandbox_dir)
+            if not isinstance(raw_entry, dict):
+                raise TypeError(f"Check {check_name!r} must return a dict, got {type(raw_entry).__name__}")
+            entry = dict(raw_entry)
+            entry["name"] = check_name
             entry.setdefault("duration_seconds", round(time.monotonic() - check_started, 3))
             status = entry.get("status")
         except (
             AssertionError,
+            AttributeError,
+            http.client.HTTPException,
             KeyError,
             OSError,
             RuntimeError,
             subprocess.SubprocessError,
+            TypeError,
             ValueError,
         ) as exc:
             entry = {
@@ -1215,7 +1234,7 @@ def validate_proof_artifacts(
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             invalid.append(f"{name}: malformed JSON ({exc})")
             continue
         if not isinstance(data, dict):
@@ -1225,12 +1244,25 @@ def validate_proof_artifacts(
             invalid.append(f"{name}: passed is not true")
             continue
         if name == "approval_daemon.json":
+            if data.get("expected_checks") != list(APPROVAL_DAEMON_CHECK_NAMES):
+                invalid.append("approval_daemon.json: expected_checks mismatch")
+            duration = data.get("duration_seconds")
+            if (
+                isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or duration < 0
+            ):
+                invalid.append("approval_daemon.json: invalid duration_seconds")
             checks = data.get("checks")
             if not isinstance(checks, list) or len(checks) != expected_check_count:
                 invalid.append("approval_daemon.json: checks list does not match expected checks")
             elif any(
-                not isinstance(entry, dict) or entry.get("status") != "passed" for entry in checks
-            ) or {entry.get("name") for entry in checks} != expected_check_set:
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("name"), str)
+                or entry.get("status") != "passed"
+                for entry in checks
+            ) or {entry["name"] for entry in checks} != expected_check_set:
                 invalid.append("approval_daemon.json: not all expected checks passed")
             expected_counts = {
                 "expected": expected_check_count,
@@ -1239,7 +1271,12 @@ def validate_proof_artifacts(
                 "skipped": 0,
                 "missing": 0,
             }
-            if data.get("counts") != expected_counts:
+            counts = data.get("counts")
+            if (
+                not isinstance(counts, dict)
+                or set(counts) != set(expected_counts)
+                or any(type(counts[k]) is not int or counts[k] != v for k, v in expected_counts.items())
+            ):
                 invalid.append("approval_daemon.json: counts mismatch")
             if data.get("lingering_daemon_pids") != []:
                 invalid.append("approval_daemon.json: lingering daemon PIDs present")
@@ -1320,8 +1357,11 @@ def main(argv: list[str] | None = None) -> int:
         external_pg_proof = drive_external_postgres_e2e(
             isolated_root, skip_postgres=args.skip_postgres
         )
+        approval_proof_path = proof_dir / "approval_daemon.json"
+        if approval_proof_path.exists():
+            approval_proof_path.unlink()
         approval_daemon_proof = drive_approval_daemon_e2e(isolated_root)
-        (proof_dir / "approval_daemon.json").write_text(
+        approval_proof_path.write_text(
             json.dumps(approval_daemon_proof, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         if not approval_daemon_proof["passed"]:

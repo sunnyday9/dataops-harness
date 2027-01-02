@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import json
 import re
@@ -514,9 +515,61 @@ def test_verify_dataops_harness_approval_daemon_failure_propagation(
         "missing": 1,
     }
 
+    def _spoofed_name(_sandbox: Path) -> dict[str, object]:
+        return {"name": "bogus", "status": "passed", "duration_seconds": 0.1}
+
+    spoof_res = mod.drive_approval_daemon_e2e(
+        tmp_path / "iso_spoof",
+        checks=(
+            ("pause_approve_replay", _spoofed_name),
+            ("pause_reject_replay", lambda _s: {"status": "passed", "duration_seconds": 0.1}),
+        ),
+    )
+    assert spoof_res["passed"] is True
+    assert [c["name"] for c in spoof_res["checks"]] == [
+        "pause_approve_replay",
+        "pause_reject_replay",
+    ]
+
+    for exc_label, boom in (
+        ("type_error", lambda _s: (_ for _ in ()).throw(TypeError("bad type"))),
+        ("attr_error", lambda _s: (_ for _ in ()).throw(AttributeError("no attr"))),
+        ("http_error", lambda _s: (_ for _ in ()).throw(http.client.BadStatusLine("bad"))),
+        ("non_dict", lambda _s: None),
+    ):
+        exc_res = mod.drive_approval_daemon_e2e(
+            tmp_path / f"iso_{exc_label}",
+            checks=(
+                ("pause_approve_replay", boom),
+                ("pause_reject_replay", lambda _s: {"status": "passed", "duration_seconds": 0.1}),
+            ),
+        )
+        assert exc_res["passed"] is False, exc_label
+        assert exc_res["counts"] == {
+            "expected": 2,
+            "passed": 1,
+            "failed": 1,
+            "skipped": 0,
+            "missing": 0,
+        }, exc_label
+
+    sibling_a = tmp_path / "approval_daemon"
+    sibling_b = tmp_path / "approval_daemon_2"
+    sibling_a.mkdir()
+    sibling_b.mkdir()
+    sibling_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "src.cli", "serve", str(sibling_b)]
+    )
+    try:
+        assert sibling_proc.pid not in mod._find_lingering_serve_pids(sibling_a)
+        assert sibling_proc.pid in mod._find_lingering_serve_pids(sibling_b)
+    finally:
+        sibling_proc.terminate()
+        sibling_proc.communicate(timeout=5)
+
     _stub_heavy_verifier_stages(mod, monkeypatch)
     tmp_before = set(Path("/tmp").glob("dataops-verify-*"))
-    for label, bad_res in (("fail", fail_res), ("skip", skip_res)):
+    for label, bad_res in (("fail", fail_res), ("skip", skip_res), ("missing", missing_res)):
         monkeypatch.setattr(mod, "drive_approval_daemon_e2e", lambda _root, _r=bad_res: _r)
         proof_bad = tmp_path / f"proof_{label}"
         with pytest.raises(RuntimeError, match="Approval daemon proof failed"):
@@ -570,6 +623,51 @@ def test_verify_dataops_harness_approval_daemon_failure_propagation(
             "lingering_pid",
             lambda p: p.write_text(
                 json.dumps({**valid_approval, "lingering_daemon_pids": [12345]}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "bool_in_counts",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_approval,
+                        "counts": {**valid_approval["counts"], "failed": False},
+                    }
+                ),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "wrong_expected_checks",
+            lambda p: p.write_text(
+                json.dumps({**valid_approval, "expected_checks": ["bogus"]}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "bool_duration",
+            lambda p: p.write_text(
+                json.dumps({**valid_approval, "duration_seconds": True}),
+                encoding="utf-8",
+            ),
+        ),
+        (
+            "invalid_utf8",
+            lambda p: p.write_bytes(b"\xff\xfe\x00"),
+        ),
+        (
+            "unhashable_check_name",
+            lambda p: p.write_text(
+                json.dumps(
+                    {
+                        **valid_approval,
+                        "checks": [
+                            valid_approval["checks"][0],
+                            {**valid_approval["checks"][1], "name": ["bad"]},
+                        ],
+                    }
+                ),
                 encoding="utf-8",
             ),
         ),

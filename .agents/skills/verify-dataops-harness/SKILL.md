@@ -28,7 +28,7 @@ See [feature-map.md](feature-map.md) for user-POV commands, assertions, and dura
   ```
 - When launching WSL verification from a Windows checkout or Windows git worktree, create a clean Linux ext4 clone inside `/tmp` rather than `tar`-copying NTFS CRLF files or running WSL `git` directly on a Windows worktree (linked Windows worktrees have a `.git` file pointing to an `F:/...` path that WSL rejects with exit `128`). Either clone the primary Windows checkout directly or export a bundle (`git -C <checkout-or-worktree> bundle create <space-free-bundle> HEAD <branch>`) and run `git clone <bundle> /tmp/<clone>`. For uncommitted local edits, export a UTF-8 patch via `git diff --output=<patch>` (never PowerShell `>` redirection), apply it inside `/tmp/<clone>` with `git apply`, and seed `workspace/` if absent (`uv run python benchmarks/reset_env.py --seed 42 --orders 6000 --users 1000`).
 - Execute PySpark and dbt test suites or ablation runs **sequentially** (never launch overlapping heavy JVM processes in parallel).
-- Run `run_verification.py` and `check_run_state_machine.py` on POSIX/WSL: `src/core/approval_store.py` imports POSIX-only `fcntl`, and live `dbt-postgres` verification requires `pgserver`.
+- Run `run_verification.py` and `check_run_state_machine.py` on POSIX/WSL with dev dependencies synced (`uv sync --locked`): `src/core/approval_store.py` imports POSIX-only `fcntl`, live `dbt-postgres` verification requires `pgserver`, and the local Feishu emulator helpers imported from `tests/test_feishu_adapter.py` require `pytest`.
 - Use `grep` rather than `rg` when searching repository files in this shell environment.
 
 ## Run End-to-End Verification
