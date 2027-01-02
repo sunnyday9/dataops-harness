@@ -19,7 +19,9 @@ from src.adapters.base import (
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
 from src.adapters.shadow_backend import (
+    BUILTIN_SHADOW_BACKENDS,
     SHADOW_BACKEND_REGISTRY,
+    ClickHouseShadowBackend,
     CompositeShadowBackend,
     DuckDBShadowBackend,
     NoOpShadowBackend,
@@ -814,3 +816,67 @@ def test_shadow_backend_registry_factory_and_promotion_decoupling(tmp_path: Path
     finally:
         con_p.close()
     assert isinstance(LineageAdapter.from_project(discover_project(ext_repo)), LineageAdapterBase)
+
+
+def test_builtin_shadow_backend_registry_lookup_override_and_dialect_guards(
+    tmp_path: Path,
+) -> None:
+    """Built-in backends live in an immutable registry, respect overrides, and guard dialect lookup."""
+    assert set(BUILTIN_SHADOW_BACKENDS) == {"spark", "duckdb", "postgres", "clickhouse"}
+    with pytest.raises(TypeError):
+        BUILTIN_SHADOW_BACKENDS["custom"] = BUILTIN_SHADOW_BACKENDS["duckdb"]  # type: ignore[index]
+
+    with pytest.raises(ValueError, match="reserved"):
+        register_shadow_backend("none", lambda *_a, **_kw: NoOpShadowBackend())
+
+    expected_types = {
+        "none": NoOpShadowBackend,
+        "spark": SparkSubprocessBackend,
+        "duckdb": DuckDBShadowBackend,
+        "postgres": PostgresShadowBackend,
+        "clickhouse": ClickHouseShadowBackend,
+    }
+    for name, expected_cls in expected_types.items():
+        repo_dir = tmp_path / f"explicit_{name}"
+        repo_dir.mkdir()
+        (repo_dir / "dataops-harness.yaml").write_text(
+            f"version: 1\nshadow:\n  backend: {name}\n",
+            encoding="utf-8",
+        )
+        assert isinstance(create_shadow_backend(discover_project(repo_dir)), expected_cls)
+
+    unknown_repo = tmp_path / "unknown_explicit"
+    unknown_repo.mkdir()
+    unknown_project = discover_project(unknown_repo)
+    unknown_shadow = unknown_project.manifest.shadow.model_copy(update={"backend": "bigquery"})
+    unknown_manifest = unknown_project.manifest.model_copy(update={"shadow": unknown_shadow})
+    unknown_project = unknown_project.model_copy(update={"manifest": unknown_manifest})
+    with pytest.raises(NotImplementedError, match="not implemented or registered"):
+        create_shadow_backend(unknown_project)
+
+    # Spark dbt project without Spark assets must not infer SparkSubprocessBackend from dialect.
+    dbt_spark_repo = tmp_path / "dbt_spark_only"
+    dbt_spark_repo.mkdir()
+    (dbt_spark_repo / "dbt_project.yml").write_text(
+        "name: spark_dbt\nprofile: spark_prof\n",
+        encoding="utf-8",
+    )
+    (dbt_spark_repo / "profiles.yml").write_text(
+        "spark_prof:\n  target: dev\n  outputs:\n    dev:\n      type: spark\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        NotImplementedError,
+        match="No ShadowBackend registered for discovered SQL dialect 'spark'",
+    ):
+        create_shadow_backend(discover_project(dbt_spark_repo))
+
+    # Custom override takes precedence and popping it restores the built-in backend.
+    pg_repo = tmp_path / "explicit_postgres"
+    override_stub = NoOpShadowBackend()
+    register_shadow_backend("postgres", lambda *_a, **_kw: override_stub)
+    try:
+        assert create_shadow_backend(discover_project(pg_repo)) is override_stub
+    finally:
+        SHADOW_BACKEND_REGISTRY.pop("postgres", None)
+    assert isinstance(create_shadow_backend(discover_project(pg_repo)), PostgresShadowBackend)
