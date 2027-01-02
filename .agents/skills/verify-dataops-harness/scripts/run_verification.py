@@ -18,8 +18,10 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import duckdb
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(REPO_ROOT) not in sys.path:
@@ -27,7 +29,18 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks.ablation_runner import AblationBenchmarkRunner, render_markdown_report
 from benchmarks.scenarios import get_scenario
-from src.adapters.base import LakehousePaths
+from src.adapters.base import AffectedSubgraph, LakehousePaths
+from src.adapters.clickhouse_adapter import (
+    ClickHouseAdapter,
+    ClickHouseCostGuard,
+    ClickHouseCostGuardError,
+    ClickHouseError,
+    ClickHouseShadowBackend,
+    _default_http_query,
+    _redact_secret,
+    _sanitize_connection_metadata,
+    resolve_clickhouse_connection,
+)
 from src.adapters.github_pr import build_incident_branch_name
 from src.adapters.lineage_adapter import LineageAdapter
 from src.adapters.model_adapter import FakeReplayModelAdapter, TurnResponse
@@ -119,12 +132,35 @@ REMOTE_SPARK_SUCCESS_EVENTS: list[str] = [
     "fetch_metrics",
     "teardown",
 ]
+CLICKHOUSE_CHECK_NAMES: tuple[str, ...] = (
+    "cost_guard_precheck",
+    "shadow_lifecycle_teardown",
+)
+CLICKHOUSE_SKIP_REASONS: dict[str, str] = {
+    "flag": "--skip-clickhouse requested",
+    "env_unset": "DATAOPS_CLICKHOUSE_URL is not set",
+}
+CLICKHOUSE_TOTAL_LIMIT_SECONDS: float = 180.0
+CLICKHOUSE_TEARDOWN_LIMIT_SECONDS: float = 30.0
+_CLICKHOUSE_ERROR_TYPES = (
+    AssertionError,
+    AttributeError,
+    ClickHouseError,
+    IndexError,
+    KeyError,
+    OSError,
+    RuntimeError,
+    subprocess.SubprocessError,
+    TypeError,
+    ValueError,
+)
 EXPECTED_PROOF_ARTIFACTS: tuple[str, ...] = (
     "doctor.json",
     "cli_lifecycle.json",
     "formal_check.json",
     "approval_daemon.json",
     "remote_spark_e2e.json",
+    "clickhouse_e2e.json",
     "ablation_report.md",
     "external_e2e.json",
     "verification_summary.md",
@@ -1554,6 +1590,562 @@ def drive_remote_spark_e2e(
     }
 
 
+
+def _redact_clickhouse_text(text: str, raw_url: str, password: str = "") -> str:
+    """Redact ClickHouse passwords and credential-bearing URLs from diagnostic text."""
+    result = text
+    if password:
+        result = _redact_secret(result, password)
+    stripped_url = raw_url.strip()
+    if stripped_url:
+        try:
+            parsed = urlsplit(stripped_url)
+            if parsed.password:
+                result = _redact_secret(result, parsed.password)
+                decoded_password = unquote(parsed.password)
+                if decoded_password:
+                    result = _redact_secret(result, decoded_password)
+        except ValueError:
+            pass
+        if "@" in stripped_url:
+            result = _redact_secret(result, stripped_url)
+    return re.sub(r"(://)[^/@\s]+:[^/@\s]*@", r"\1[REDACTED]@", result)
+
+
+def _with_clickhouse_database(raw_url: str, database: str) -> str:
+    """Return `raw_url` with its path database replaced by `database`."""
+    parsed = urlsplit(raw_url.strip())
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            f"/{quote(database, safe='')}",
+            parsed.query,
+            parsed.fragment,
+        )
+    )
+
+
+def _write_clickhouse_verify_repo(repo: Path) -> None:
+    """Write a minimal isolated dbt-clickhouse project for verifier E2E checks."""
+    (repo / "models" / "staging").mkdir(parents=True, exist_ok=True)
+    (repo / "models" / "marts").mkdir(parents=True, exist_ok=True)
+    (repo / "dbt_project.yml").write_text(
+        """name: ch_shop
+version: "1.0.0"
+config-version: 2
+profile: ch_shop
+
+model-paths: ["models"]
+target-path: "target"
+""",
+        encoding="utf-8",
+    )
+    (repo / "dataops-harness.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "sql_dialect": "clickhouse",
+                "shadow": {
+                    "schema_prefix": "shadow_",
+                    "backend": "clickhouse",
+                    "max_scan_rows": 100_000,
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (repo / "models" / "staging" / "stg_orders.sql").write_text(
+        "SELECT order_id, customer_id, amount FROM {{ target.schema }}.raw_orders\n",
+        encoding="utf-8",
+    )
+    (repo / "models" / "marts" / "mart_revenue.sql").write_text(
+        """{{ config(materialized='table', order_by='customer_id') }}
+SELECT
+    customer_id,
+    toInt64(sum(amount)) AS total_amount
+FROM {{ ref('stg_orders') }}
+GROUP BY customer_id
+""",
+        encoding="utf-8",
+    )
+    (repo / "models" / "marts" / "schema.yml").write_text(
+        """version: 2
+models:
+  - name: mart_revenue
+    columns:
+      - name: customer_id
+        tests:
+          - not_null
+          - unique
+""",
+        encoding="utf-8",
+    )
+
+
+def _clickhouse_skip_proof(skip_code: str) -> dict[str, Any]:
+    return {
+        "passed": False,
+        "skipped": True,
+        "skip_code": skip_code,
+        "reason": CLICKHOUSE_SKIP_REASONS[skip_code],
+        "duration_seconds": 0.0,
+        "expected_checks": list(CLICKHOUSE_CHECK_NAMES),
+        "counts": {
+            "expected": len(CLICKHOUSE_CHECK_NAMES),
+            "passed": 0,
+            "failed": 0,
+            "skipped": len(CLICKHOUSE_CHECK_NAMES),
+            "missing": 0,
+        },
+        "checks": [],
+        "leaked_shadow_databases": [],
+    }
+
+
+def _is_clickhouse_result_ok(proof: dict[str, Any], *, require_live: bool) -> bool:
+    if proof.get("passed") is True and proof.get("skipped") is False:
+        return True
+    skip_code = proof.get("skip_code")
+    return (
+        proof.get("skipped") is True
+        and proof.get("passed") is False
+        and isinstance(skip_code, str)
+        and skip_code in CLICKHOUSE_SKIP_REASONS
+        and proof.get("reason") == CLICKHOUSE_SKIP_REASONS[skip_code]
+        and not require_live
+    )
+
+
+def _collect_clickhouse_checks(
+    selected_checks: tuple[tuple[str, Callable[[Path], dict[str, Any]]], ...],
+    sandbox_dir: Path,
+    *,
+    redact_fn: Callable[[str], str],
+) -> tuple[list[dict[str, Any]], dict[str, int], list[str], bool]:
+    results: list[dict[str, Any]] = []
+    expected_set = set(CLICKHOUSE_CHECK_NAMES)
+    seen_expected: set[str] = set()
+    passed_expected: set[str] = set()
+    failed_count = 0
+    skipped_count = 0
+    leaked_dbs: list[str] = []
+
+    for check_name, check_fn in selected_checks:
+        check_started = time.monotonic()
+        try:
+            raw_entry = check_fn(sandbox_dir)
+            if not isinstance(raw_entry, dict):
+                raise TypeError(
+                    f"Check {check_name!r} must return a dict, got {type(raw_entry).__name__}"
+                )
+            entry = dict(raw_entry)
+            entry["name"] = check_name
+            entry.setdefault("duration_seconds", round(time.monotonic() - check_started, 3))
+            if "leaked_shadow_databases" in entry:
+                raw_leaked = entry["leaked_shadow_databases"]
+                if not isinstance(raw_leaked, list) or any(
+                    not isinstance(item, str) for item in raw_leaked
+                ):
+                    raise TypeError(
+                        f"Check {check_name!r} field 'leaked_shadow_databases' "
+                        "must be a list of strings"
+                    )
+                for item in raw_leaked:
+                    if item not in leaked_dbs:
+                        leaked_dbs.append(item)
+            status = entry.get("status")
+        except _CLICKHOUSE_ERROR_TYPES as exc:
+            entry = {
+                "name": check_name,
+                "status": "failed",
+                "duration_seconds": round(time.monotonic() - check_started, 3),
+                "error": redact_fn(str(exc)),
+            }
+            status = "failed"
+
+        results.append(entry)
+        if check_name in expected_set:
+            seen_expected.add(check_name)
+        if status == "passed" and check_name in expected_set:
+            passed_expected.add(check_name)
+        elif status == "skipped":
+            skipped_count += 1
+        elif status != "passed":
+            failed_count += 1
+
+    leaked_dbs.sort()
+    counts = {
+        "expected": len(CLICKHOUSE_CHECK_NAMES),
+        "passed": len(passed_expected),
+        "failed": failed_count,
+        "skipped": skipped_count,
+        "missing": len(expected_set - seen_expected),
+    }
+    passed = (
+        counts["passed"] == len(CLICKHOUSE_CHECK_NAMES)
+        and counts["failed"] == 0
+        and counts["skipped"] == 0
+        and counts["missing"] == 0
+        and len(results) == len(CLICKHOUSE_CHECK_NAMES)
+        and not leaked_dbs
+    )
+    return results, counts, leaked_dbs, passed
+
+
+def drive_clickhouse_e2e(
+    isolated_root: Path,
+    *,
+    skip_clickhouse: bool = False,
+    clickhouse_url: str | None = None,
+    query_fn: Any = None,
+    dbt_executor: Any = None,
+    checks: tuple[tuple[str, Callable[[Path], dict[str, Any]]], ...] | None = None,
+) -> dict[str, Any]:
+    """Run optional ClickHouseShadowBackend E2E checks against an ephemeral database."""
+    if skip_clickhouse:
+        return _clickhouse_skip_proof("flag")
+
+    raw_url = (
+        clickhouse_url if clickhouse_url is not None else os.environ.get("DATAOPS_CLICKHOUSE_URL", "")
+    ).strip()
+    if not raw_url and checks is None:
+        return _clickhouse_skip_proof("env_unset")
+
+    sandbox_dir = isolated_root / "clickhouse"
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+
+    if checks is not None:
+        results, counts, leaked_dbs, passed = _collect_clickhouse_checks(
+            checks,
+            sandbox_dir,
+            redact_fn=lambda text: _redact_clickhouse_text(text, raw_url),
+        )
+        return {
+            "passed": passed,
+            "skipped": False,
+            "duration_seconds": round(time.monotonic() - started, 3),
+            "expected_checks": list(CLICKHOUSE_CHECK_NAMES),
+            "counts": counts,
+            "checks": results,
+            "leaked_shadow_databases": leaked_dbs,
+        }
+
+    ch_repo = sandbox_dir / "ch_repo"
+    runs_dir = sandbox_dir / "runs"
+    verify_prod_db = f"verify_ch_prod_{uuid.uuid4().hex[:8]}"
+    effective_query_fn = query_fn or _default_http_query
+    password = ""
+    info: Any = None
+    connection_meta: dict[str, Any] | None = None
+    tracked_dbs: list[str] = []
+    results = []
+    counts = {
+        "expected": len(CLICKHOUSE_CHECK_NAMES),
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "missing": len(CLICKHOUSE_CHECK_NAMES),
+    }
+    leaked_dbs = []
+    setup_error: str | None = None
+    cleanup_errors: list[str] = []
+    suite_passed = False
+
+    def _redact(text: str) -> str:
+        return _redact_clickhouse_text(text, raw_url, password)
+
+    def _exec(
+        sql_text: str,
+        *,
+        database: str = verify_prod_db,
+        readonly: bool = False,
+    ) -> dict[str, Any]:
+        return effective_query_fn(
+            info,
+            sql_text,
+            database=database,
+            settings={"readonly": 1} if readonly else None,
+            timeout_seconds=30.0,
+        )
+
+    def _prod_snapshot() -> dict[str, Any]:
+        tbls = _exec(
+            f"SELECT name FROM system.tables WHERE database = '{verify_prod_db}' ORDER BY name",
+            database="system",
+            readonly=True,
+        )["data"]
+        mart = _exec(
+            f"SELECT customer_id, total_amount FROM `{verify_prod_db}`.`mart_revenue` "
+            "ORDER BY customer_id",
+            readonly=True,
+        )["data"]
+        orders_cnt = _exec(
+            f"SELECT count() AS cnt FROM `{verify_prod_db}`.`raw_orders`",
+            readonly=True,
+        )["data"]
+        return {"tables": tbls, "mart": mart, "orders_cnt": orders_cnt}
+
+    try:
+        _write_clickhouse_verify_repo(ch_repo)
+        project = discover_project(ch_repo)
+        info = resolve_clickhouse_connection(
+            project, url=raw_url, prod_database=verify_prod_db
+        )
+        password = info.password
+        connection_meta = _sanitize_connection_metadata(info)
+        # ClickHouseAdapter treats prod_database as a fallback when the URL includes a path DB.
+        adapter_url = _with_clickhouse_database(raw_url, verify_prod_db)
+
+        _exec(
+            f"CREATE DATABASE IF NOT EXISTS `{verify_prod_db}` ENGINE = Atomic",
+            database="default",
+        )
+        _exec(f"DROP TABLE IF EXISTS `{verify_prod_db}`.`raw_orders` SYNC")
+        _exec(f"DROP TABLE IF EXISTS `{verify_prod_db}`.`mart_revenue` SYNC")
+        _exec(
+            f"CREATE TABLE `{verify_prod_db}`.`raw_orders` "
+            "(order_id UInt64, customer_id UInt64, amount Int64) "
+            "ENGINE = MergeTree ORDER BY order_id"
+        )
+        _exec(
+            f"INSERT INTO `{verify_prod_db}`.`raw_orders` "
+            "SELECT number AS order_id, toUInt64((number % 5) + 1) AS customer_id, "
+            "toInt64(10) AS amount FROM numbers(10000)"
+        )
+        _exec(
+            f"CREATE TABLE `{verify_prod_db}`.`mart_revenue` "
+            "(customer_id UInt64, total_amount Int64) "
+            "ENGINE = MergeTree ORDER BY customer_id"
+        )
+        _exec(
+            f"INSERT INTO `{verify_prod_db}`.`mart_revenue` VALUES "
+            "(1, 19999), (2, 19999), (3, 20000), (4, 20000), (5, 20000)"
+        )
+        before = _prod_snapshot()
+
+        def _check_cost_guard(_sandbox: Path) -> dict[str, Any]:
+            check_started = time.monotonic()
+            stats: dict[str, int] = {}
+            for label, guard, match in (
+                ("rows", ClickHouseCostGuard(max_rows=500), "estimated rows"),
+                ("bytes", ClickHouseCostGuard(max_bytes=1), "estimated bytes"),
+            ):
+                probe_tag = f"cost_guard_{label}_{uuid.uuid4().hex}"
+                guarded_adapter = ClickHouseAdapter(
+                    adapter_url,
+                    prod_database=verify_prod_db,
+                    cost_guard=guard,
+                    query_fn=effective_query_fn,
+                )
+                blocked = False
+                try:
+                    guarded_adapter.execute_readonly(
+                        f"SELECT /* {probe_tag} */ sum(amount) FROM `{verify_prod_db}`.`raw_orders`"
+                    )
+                except ClickHouseCostGuardError as exc:
+                    if match not in str(exc).lower():
+                        raise RuntimeError(
+                            f"Cost guard {label} error did not mention {match!r}: {exc}"
+                        ) from exc
+                    blocked = True
+                if not blocked:
+                    raise RuntimeError(f"Over-budget {label} query was not blocked by cost guard")
+
+                _exec("SYSTEM FLUSH LOGS", database="system")
+                qlog = _exec(
+                    "SELECT "
+                    "countIf(NOT startsWith(trimLeft(query), 'EXPLAIN ')) AS executed_cnt, "
+                    "countIf(startsWith(trimLeft(query), 'EXPLAIN ')) AS explain_cnt "
+                    "FROM system.query_log "
+                    f"WHERE type = 'QueryFinish' AND query LIKE '%{probe_tag}%'",
+                    database="system",
+                    readonly=True,
+                )["data"]
+                executed_cnt = int(qlog[0]["executed_cnt"])
+                explain_cnt = int(qlog[0]["explain_cnt"])
+                if executed_cnt != 0:
+                    raise RuntimeError(f"Over-budget {label} query executed! {qlog}")
+                if explain_cnt < 1:
+                    raise RuntimeError(f"Missing EXPLAIN ESTIMATE audit row for {label}! {qlog}")
+                stats[f"{label}_executed"] = executed_cnt
+                stats[f"{label}_explain"] = explain_cnt
+
+            return {
+                "name": "cost_guard_precheck",
+                "status": "passed",
+                "rows_blocked": True,
+                "bytes_blocked": True,
+                "rows_executed": stats["rows_executed"],
+                "bytes_executed": stats["bytes_executed"],
+                "rows_explain": stats["rows_explain"],
+                "bytes_explain": stats["bytes_explain"],
+                "duration_seconds": round(time.monotonic() - check_started, 3),
+            }
+
+        def _check_shadow_lifecycle(_sandbox: Path) -> dict[str, Any]:
+            check_started = time.monotonic()
+            backend = ClickHouseShadowBackend(
+                project,
+                url=raw_url,
+                prod_database=verify_prod_db,
+                query_fn=effective_query_fn,
+                dbt_executor=dbt_executor,
+            )
+            run_id = f"ch_e2e_{uuid.uuid4().hex[:8]}"
+            ctx = None
+            shadow_db_name: str | None = None
+            teardown_elapsed = 0.0
+            total_start = time.monotonic()
+            try:
+                ctx = backend.prepare_shadow(run_id, ch_repo, runs_dir)
+                if not ctx.shadow_schema:
+                    raise RuntimeError("ClickHouse prepare_shadow did not assign shadow_schema")
+                shadow_db_name = ctx.shadow_schema
+                tracked_dbs.append(shadow_db_name)
+                exec_result = backend.execute_subset(
+                    ctx,
+                    changed_files=[
+                        "models/staging/stg_orders.sql",
+                        "models/marts/mart_revenue.sql",
+                    ],
+                    affected=AffectedSubgraph(
+                        changed_paths=[
+                            "models/staging/stg_orders.sql",
+                            "models/marts/mart_revenue.sql",
+                        ],
+                        spark_jobs=[],
+                        dbt_models=["stg_orders", "mart_revenue"],
+                        affected_assets=["stg_orders", "mart_revenue"],
+                    ),
+                )
+                if not exec_result.passed:
+                    raise RuntimeError(
+                        f"dbt shadow failed: {exec_result.failure_reasons} "
+                        f"stdout={exec_result.dbt_stdout} stderr={exec_result.dbt_stderr}"
+                    )
+                diffs = backend.diff_against_prod(ctx)
+                mart_diffs = [diff for diff in diffs if diff.table_name == "mart_revenue"]
+                if len(mart_diffs) != 1:
+                    raise RuntimeError(f"Expected 1 mart_revenue diff, got {len(mart_diffs)}")
+                mart_diff = mart_diffs[0]
+                if (
+                    mart_diff.changed_keys != ["1", "2"]
+                    or mart_diff.added_keys != []
+                    or mart_diff.removed_keys != []
+                    or mart_diff.is_identical
+                ):
+                    raise RuntimeError(f"Unexpected mart_revenue diff: {mart_diff}")
+            finally:
+                teardown_start = time.monotonic()
+                if ctx is not None:
+                    backend.teardown(ctx)
+                    teardown_elapsed = time.monotonic() - teardown_start
+                total_elapsed = time.monotonic() - total_start
+
+            total_seconds = round(total_elapsed, 3)
+            teardown_seconds = round(teardown_elapsed, 3)
+            if (
+                total_elapsed >= CLICKHOUSE_TOTAL_LIMIT_SECONDS
+                or total_seconds >= CLICKHOUSE_TOTAL_LIMIT_SECONDS
+            ):
+                raise RuntimeError(
+                    f"ClickHouse shadow lifecycle exceeded {CLICKHOUSE_TOTAL_LIMIT_SECONDS}s: "
+                    f"{total_elapsed:.3f}s"
+                )
+            if (
+                teardown_elapsed >= CLICKHOUSE_TEARDOWN_LIMIT_SECONDS
+                or teardown_seconds >= CLICKHOUSE_TEARDOWN_LIMIT_SECONDS
+            ):
+                raise RuntimeError(
+                    f"ClickHouse teardown exceeded {CLICKHOUSE_TEARDOWN_LIMIT_SECONDS}s: "
+                    f"{teardown_elapsed:.3f}s"
+                )
+            if shadow_db_name is None:
+                raise RuntimeError("Missing shadow_database name after teardown")
+            dbs = _exec(
+                f"SELECT name FROM system.databases WHERE name = '{shadow_db_name}'",
+                database="system",
+                readonly=True,
+            )["data"]
+            if dbs:
+                raise RuntimeError(f"Shadow database still exists after teardown: {dbs}")
+            if ctx is None or ctx.shadow_root.exists():
+                raise RuntimeError("ClickHouse shadow_root was not removed on teardown")
+            if _prod_snapshot() != before:
+                raise RuntimeError("Ephemeral ClickHouse prod database mutated during shadow run")
+
+            return {
+                "name": "shadow_lifecycle_teardown",
+                "status": "passed",
+                "shadow_database": shadow_db_name,
+                "dbt_passed": True,
+                "diff_changed_keys": list(mart_diff.changed_keys),
+                "diff_added_keys": list(mart_diff.added_keys),
+                "diff_removed_keys": list(mart_diff.removed_keys),
+                "prod_snapshot_unchanged": True,
+                "shadow_database_removed": True,
+                "total_seconds": total_seconds,
+                "teardown_seconds": teardown_seconds,
+                "duration_seconds": round(time.monotonic() - check_started, 3),
+            }
+
+        results, counts, leaked_dbs, suite_passed = _collect_clickhouse_checks(
+            (
+                ("cost_guard_precheck", _check_cost_guard),
+                ("shadow_lifecycle_teardown", _check_shadow_lifecycle),
+            ),
+            sandbox_dir,
+            redact_fn=_redact,
+        )
+    except _CLICKHOUSE_ERROR_TYPES as exc:
+        setup_error = _redact(str(exc))
+    finally:
+        if info is not None:
+            try:
+                _exec(f"DROP DATABASE IF EXISTS `{verify_prod_db}` SYNC", database="default")
+            except _CLICKHOUSE_ERROR_TYPES as exc:
+                cleanup_errors.append(_redact(f"cleanup drop {verify_prod_db}: {exc}"))
+
+            candidate_dbs = list(dict.fromkeys([*tracked_dbs, verify_prod_db]))
+            quoted_candidates = ", ".join(f"'{db}'" for db in candidate_dbs)
+            try:
+                resp = _exec(
+                    f"SELECT name FROM system.databases WHERE name IN ({quoted_candidates}) "
+                    "ORDER BY name",
+                    database="system",
+                    readonly=True,
+                )
+                present = [
+                    str(row["name"])
+                    for row in (resp.get("data") or [])
+                    if isinstance(row, dict) and row.get("name") in candidate_dbs
+                ]
+                leaked_dbs = sorted(set(leaked_dbs).union(present))
+            except _CLICKHOUSE_ERROR_TYPES as exc:
+                cleanup_errors.append(_redact(f"leak check failed: {exc}"))
+
+    elapsed = time.monotonic() - started
+    all_errors = [err for err in (setup_error, *cleanup_errors) if err]
+    passed = suite_passed and setup_error is None and not cleanup_errors and not leaked_dbs
+    payload: dict[str, Any] = {
+        "passed": passed,
+        "skipped": False,
+        "duration_seconds": round(elapsed, 3),
+        "expected_checks": list(CLICKHOUSE_CHECK_NAMES),
+        "counts": counts,
+        "checks": results,
+        "leaked_shadow_databases": leaked_dbs,
+    }
+    if connection_meta is not None:
+        payload["connection"] = connection_meta
+    if all_errors:
+        payload["error"] = "; ".join(all_errors)
+    return payload
+
+
 def _is_non_negative_finite_number(value: Any) -> bool:
     return (
         not isinstance(value, bool)
@@ -1627,9 +2219,131 @@ def _validate_check_suite_proof(
     return errors
 
 
+def _validate_clickhouse_proof(data: dict[str, Any], *, require_live: bool = False) -> list[str]:
+    name = "clickhouse_e2e.json"
+    passed = data.get("passed")
+    skipped = data.get("skipped")
+    if type(passed) is not bool or type(skipped) is not bool:
+        return [f"{name}: passed and skipped must be booleans"]
+    if skipped and passed:
+        return [f"{name}: skipped proof cannot have passed=true"]
+    if not skipped and not passed:
+        return [f"{name}: passed is not true"]
+
+    if skipped:
+        errors: list[str] = []
+        if require_live:
+            errors.append(
+                f"{name}: skipped is not allowed when DATAOPS_CLICKHOUSE_URL is set"
+            )
+        skip_code = data.get("skip_code")
+        if not isinstance(skip_code, str) or skip_code not in CLICKHOUSE_SKIP_REASONS:
+            errors.append(f"{name}: invalid skip_code")
+        elif data.get("reason") != CLICKHOUSE_SKIP_REASONS[skip_code]:
+            errors.append(f"{name}: reason does not match skip_code")
+        if not _is_non_negative_finite_number(data.get("duration_seconds")):
+            errors.append(f"{name}: invalid duration_seconds")
+        if data.get("expected_checks") != list(CLICKHOUSE_CHECK_NAMES):
+            errors.append(f"{name}: expected_checks mismatch")
+        expected_skip_counts = {
+            "expected": len(CLICKHOUSE_CHECK_NAMES),
+            "passed": 0,
+            "failed": 0,
+            "skipped": len(CLICKHOUSE_CHECK_NAMES),
+            "missing": 0,
+        }
+        counts = data.get("counts")
+        if (
+            not isinstance(counts, dict)
+            or set(counts) != set(expected_skip_counts)
+            or any(
+                type(counts[k]) is not int or counts[k] != v
+                for k, v in expected_skip_counts.items()
+            )
+        ):
+            errors.append(f"{name}: counts mismatch")
+        if data.get("checks") != []:
+            errors.append(f"{name}: checks must be empty when skipped")
+        if data.get("leaked_shadow_databases") != []:
+            errors.append(f"{name}: non-empty or invalid leaked_shadow_databases")
+        return errors
+
+    errors = _validate_check_suite_proof(
+        name,
+        data,
+        CLICKHOUSE_CHECK_NAMES,
+        empty_list_fields=("leaked_shadow_databases",),
+    )
+    conn = data.get("connection")
+    expected_conn_keys = {"host", "port", "secure", "prod_database"}
+    if (
+        not isinstance(conn, dict)
+        or set(conn) != expected_conn_keys
+        or not isinstance(conn["host"], str)
+        or not conn["host"].strip()
+        or type(conn["port"]) is not int
+        or conn["port"] <= 0
+        or type(conn["secure"]) is not bool
+        or not isinstance(conn["prod_database"], str)
+        or not conn["prod_database"].strip()
+    ):
+        errors.append(f"{name}: invalid connection metadata")
+
+    checks = data.get("checks")
+    expected_set = set(CLICKHOUSE_CHECK_NAMES)
+    if (
+        isinstance(checks, list)
+        and len(checks) == len(CLICKHOUSE_CHECK_NAMES)
+        and all(
+            isinstance(entry, dict) and isinstance(entry.get("name"), str)
+            for entry in checks
+        )
+        and {entry["name"] for entry in checks} == expected_set
+    ):
+        checks_by_name = {entry["name"]: entry for entry in checks}
+        cg = checks_by_name["cost_guard_precheck"]
+        if (
+            cg.get("rows_blocked") is not True
+            or cg.get("bytes_blocked") is not True
+            or type(cg.get("rows_executed")) is not int
+            or cg["rows_executed"] != 0
+            or type(cg.get("bytes_executed")) is not int
+            or cg["bytes_executed"] != 0
+            or type(cg.get("rows_explain")) is not int
+            or cg["rows_explain"] < 1
+            or type(cg.get("bytes_explain")) is not int
+            or cg["bytes_explain"] < 1
+        ):
+            errors.append(f"{name}: cost_guard_precheck fields mismatch")
+
+        sl = checks_by_name["shadow_lifecycle_teardown"]
+        shadow_db = sl.get("shadow_database")
+        total_seconds = sl.get("total_seconds")
+        teardown_seconds = sl.get("teardown_seconds")
+        if (
+            not isinstance(shadow_db, str)
+            or not shadow_db.startswith("shadow_")
+            or sl.get("dbt_passed") is not True
+            or sl.get("diff_changed_keys") != ["1", "2"]
+            or sl.get("diff_added_keys") != []
+            or sl.get("diff_removed_keys") != []
+            or sl.get("prod_snapshot_unchanged") is not True
+            or sl.get("shadow_database_removed") is not True
+            or not _is_non_negative_finite_number(total_seconds)
+            or total_seconds >= CLICKHOUSE_TOTAL_LIMIT_SECONDS
+            or not _is_non_negative_finite_number(teardown_seconds)
+            or teardown_seconds >= CLICKHOUSE_TEARDOWN_LIMIT_SECONDS
+        ):
+            errors.append(f"{name}: shadow_lifecycle_teardown fields mismatch")
+
+    return errors
+
+
 def validate_proof_artifacts(
     proof_dir: Path,
     expected_artifacts: tuple[str, ...] = EXPECTED_PROOF_ARTIFACTS,
+    *,
+    clickhouse_require_live: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Return `(missing, invalid)` artifact diagnostics for durable proof files."""
     missing: list[str] = []
@@ -1648,6 +2362,9 @@ def validate_proof_artifacts(
             continue
         if not isinstance(data, dict):
             invalid.append(f"{name}: malformed JSON (expected object)")
+            continue
+        if name == "clickhouse_e2e.json":
+            invalid.extend(_validate_clickhouse_proof(data, require_live=clickhouse_require_live))
             continue
         if data.get("passed") is not True:
             invalid.append(f"{name}: passed is not true")
@@ -1694,7 +2411,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip the live PostgreSQL external-engine E2E proof (dbt-postgres via pgserver).",
     )
+    parser.add_argument(
+        "--skip-clickhouse",
+        action="store_true",
+        help=(
+            "Skip the optional ClickHouseShadowBackend E2E proof even when "
+            "DATAOPS_CLICKHOUSE_URL is set."
+        ),
+    )
     args = parser.parse_args(argv)
+    clickhouse_url = os.environ.get("DATAOPS_CLICKHOUSE_URL", "").strip()
+    clickhouse_require_live = bool(clickhouse_url) and not args.skip_clickhouse
 
     proof_dir = args.proof_dir.resolve()
     proof_dir.mkdir(parents=True, exist_ok=True)
@@ -1711,6 +2438,7 @@ def main(argv: list[str] | None = None) -> int:
     external_pg_proof: dict[str, Any] = {}
     approval_daemon_proof: dict[str, Any] = {}
     remote_spark_proof: dict[str, Any] = {}
+    clickhouse_proof: dict[str, Any] = {}
 
     try:
         doctor_proof = run_doctor_checks()
@@ -1765,6 +2493,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not remote_spark_proof["passed"]:
             raise RuntimeError(f"Remote Spark proof failed: {remote_spark_proof}")
+
+        clickhouse_proof_path = proof_dir / "clickhouse_e2e.json"
+        clickhouse_proof_path.unlink(missing_ok=True)
+        clickhouse_proof = drive_clickhouse_e2e(
+            isolated_root,
+            skip_clickhouse=args.skip_clickhouse,
+            clickhouse_url=clickhouse_url,
+        )
+        clickhouse_proof_path.write_text(
+            json.dumps(clickhouse_proof, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        if not _is_clickhouse_result_ok(clickhouse_proof, require_live=clickhouse_require_live):
+            raise RuntimeError(
+                _redact_clickhouse_text(
+                    f"ClickHouse proof failed: {clickhouse_proof}", clickhouse_url
+                )
+            )
     finally:
         if isolated_root.exists():
             shutil.rmtree(isolated_root)
@@ -1828,19 +2573,42 @@ def main(argv: list[str] | None = None) -> int:
             f"`duration_seconds={remote_spark_proof.get('duration_seconds')}` "
             "([remote_spark_e2e.json](remote_spark_e2e.json))"
         ),
+        (
+            f"- **ClickHouse Shadow Backend (`ClickHouseShadowBackend`)**: "
+            f"`passed={clickhouse_proof.get('passed')}`, "
+            f"`skipped={clickhouse_proof.get('skipped', False)}`, "
+            + (
+                f"`skip_code={clickhouse_proof.get('skip_code')}`, "
+                f"`reason={clickhouse_proof.get('reason')}`, "
+                if clickhouse_proof.get("skipped") is True
+                else ""
+            )
+            + f"`checks_passed={clickhouse_proof.get('counts', {}).get('passed', 0)}"
+            f"/{clickhouse_proof.get('counts', {}).get('expected', 0)}`, "
+            f"`duration_seconds={clickhouse_proof.get('duration_seconds')}` "
+            "([clickhouse_e2e.json](clickhouse_e2e.json))"
+        ),
         "",
     ]
     (proof_dir / "verification_summary.md").write_text(
         "\n".join(summary_lines), encoding="utf-8"
     )
 
-    missing, invalid = validate_proof_artifacts(proof_dir, EXPECTED_PROOF_ARTIFACTS)
+    missing, invalid = validate_proof_artifacts(
+        proof_dir,
+        EXPECTED_PROOF_ARTIFACTS,
+        clickhouse_require_live=clickhouse_require_live,
+    )
+    clickhouse_ok = _is_clickhouse_result_ok(
+        clickhouse_proof, require_live=clickhouse_require_live
+    )
     passed = (
         isolated_removed
         and not missing
         and not invalid
         and bool(approval_daemon_proof.get("passed"))
         and bool(remote_spark_proof.get("passed"))
+        and clickhouse_ok
         and bool(external_proof["passed"])
     )
     print(
@@ -1857,6 +2625,7 @@ def main(argv: list[str] | None = None) -> int:
                 "external_e2e": external_proof,
                 "approval_daemon": approval_daemon_proof,
                 "remote_spark": remote_spark_proof,
+                "clickhouse": clickhouse_proof,
             },
             indent=2,
             ensure_ascii=False,
