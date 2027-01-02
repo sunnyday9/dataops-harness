@@ -776,6 +776,7 @@ def test_readme_release_notes_and_version_metadata() -> None:
         "docs/releases/v0.3.1.md",
         "docs/releases/v0.3.2.md",
         "docs/releases/v0.3.3.md",
+        "docs/releases/v0.4.0.md",
         "docker build --tag dataops-harness:0.4.0 .",
         "kubectl apply -f deploy/k8s/daemon.yaml",
         "deploy/k8s/spark-rbac.yaml",
@@ -1069,3 +1070,42 @@ def test_clickhouse_adr_runbook_release_notes_and_drift_watch() -> None:
         encoding="utf-8"
     )
     assert "src/adapters/clickhouse_adapter.py" in formal_md
+
+
+def test_v040_release_notes_and_verifier_docs() -> None:
+    release_path = REPO_ROOT / "docs/releases/v0.4.0.md"
+    assert release_path.is_file()
+    release_text = release_path.read_text(encoding="utf-8")
+    for term in (
+        "v0.4.0",
+        "ed1d5be",
+        "opencode_go_ds_max",
+        "verify-dataops-harness",
+        "approval_daemon.json",
+        "remote_spark_e2e.json",
+        "clickhouse_e2e.json",
+        "--skip-clickhouse",
+        "#97",
+        "#100",
+        "#101",
+        "#103",
+        "#104",
+        "#105",
+        "#106",
+    ):
+        assert term in release_text, f"v0.4.0 release notes missing: {term}"
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for term in (
+        "docs/releases/v0.4.0.md",
+        "doctor.json",
+        "cli_lifecycle.json",
+        "formal_check.json",
+        "approval_daemon.json",
+        "remote_spark_e2e.json",
+        "clickhouse_e2e.json",
+        "ablation_report.md",
+        "external_e2e.json",
+        "verification_summary.md",
+    ):
+        assert term in readme_text, f"README missing v0.4.0 verifier/release term: {term}"
